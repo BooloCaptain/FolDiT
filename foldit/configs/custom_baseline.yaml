@@ -1,0 +1,84 @@
+# Machine-specific baseline using /mnt/d storage.
+data:
+  dataset_dir: /mnt/d/proteinflow_data/proteinflow_20230102_stable
+  train_split: train
+  val_split: valid
+  val_max_proteins: 174
+  min_len: 30
+  max_len: 512
+  monomers_only: false
+  crop_len: 128
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  val_monomers_only: true
+  val_max_len: 128
+  val_crop_len: 0
+  pad_to_max_len: true
+  parsed_dir: /mnt/d/foldit_data/parsed
+  store_max_len: 512
+  prepare_splits: [train, valid, test]
+  prepare_workers: 8
+  num_workers: 2
+  pin_memory: true
+
+cache:
+  enabled: true
+  dir: /mnt/d/foldit_data/esm_cache
+  embedder: esmc_600m
+  drop_pages: true
+
+model:
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  use_pair_bias: false
+  use_qk_norm: true
+  use_chiral_pair_bias: false
+  use_chiral_1d: false
+  dropout: 0.05
+  esm_dropout: 0.10
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.2
+  t_logit_sigma: 1.4
+  use_rigid_align: true
+  lambda_lddt: 1.5
+  lddt_schedule: constant
+  lambda_chiral: 0.0
+  chiral_schedule: t
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+training:
+  seed: 42
+  resume: false
+  total_steps: 50000
+  warmup_steps: 2000
+  lr: 1.0e-4
+  weight_decay: 5.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 0.1
+  batch_size: 16
+  num_copies: 8
+  amp: true
+  compile: true
+  log_interval: 100
+  val_interval: 2500
+  checkpoint_interval: 5000
+  keep_checkpoints: 0
+  output_dir: /mnt/d/foldit_data/runs/pure_simplefold_50k
+
+evaluation:
+  split: valid
+  max_proteins: 174
+  num_samples: 10
+  sampler: sde
+  tau: 0.01
+  save_samples: true
