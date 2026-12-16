@@ -16,7 +16,8 @@ def random_proper_rotation(B: int, device, dtype: torch.dtype = torch.float32,
                            ) -> torch.Tensor:
     g = torch.randn(B, 3, 3, device=device, dtype=dtype, generator=generator)
     q, r = torch.linalg.qr(g)
-    d = torch.diagonal(r, dim1=-2, dim2=-1).sign()
+    diag = torch.diagonal(r, dim1=-2, dim2=-1)
+    d = torch.where(diag >= 0, 1.0, -1.0).to(q.dtype)
     q = q * d[:, None, :]
     det = torch.linalg.det(q)
     sign = torch.where(det < 0, -1.0, 1.0).to(q.dtype)
@@ -89,7 +90,8 @@ def sample_timesteps(B: int, device, cfg,
             torch.full((B,), float(fl.t_beta_b), device=device),
             generator=generator)
         core = x / (x + y)
-    t = fl.t_unif_mix * u + (1.0 - fl.t_unif_mix) * core
+    use_unif = torch.rand(B, device=device, generator=generator) < fl.t_unif_mix
+    t = torch.where(use_unif, u, core)
     return t.clamp(fl.t_eps, 1.0 - fl.t_eps).float()
 
 
@@ -238,7 +240,9 @@ def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
             v_target = batch["v_target"]
         l_vel = velocity_mse_loss(v_pred, v_target, valid)
         pred_ang = x1_hat * cfg.data.coord_scale
-        true_ang = coords_ang.float().repeat_interleave(B_c, dim=0)
+        # Reuse the sanitized, zero-CoM, multi-copy target; raw coords may
+        # contain NaNs on invalid (valid == 0) residues.
+        true_ang = batch["x1"] * cfg.data.coord_scale
         l_lddt = smooth_lddt_loss(pred_ang, true_ang, valid,
                                   cutoff=fl.lddt_cutoff,
                                   thresholds=tuple(fl.lddt_thresholds))
