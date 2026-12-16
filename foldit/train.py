@@ -142,12 +142,48 @@ class CsvLogger:
 def lr_multiplier_at(step: int, warmup: int, total: int,
                      min_ratio: float) -> float:
     if step < warmup:
-        return step / max(1, warmup)
+        return (step + 1) / max(1, warmup)
     if step >= total:
         return min_ratio
     progress = (step - warmup) / max(1, total - warmup)
     return min_ratio + (1.0 - min_ratio) * 0.5 * (
         1.0 + math.cos(math.pi * progress))
+
+
+def build_optimizer(model: torch.nn.Module, cfg: Config
+                    ) -> torch.optim.AdamW:
+    decay, no_decay = [], []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim >= 2:
+            decay.append(p)
+        else:
+            no_decay.append(p)
+    return torch.optim.AdamW(
+        [{"params": decay, "weight_decay": cfg.training.weight_decay},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=cfg.training.lr)
+
+
+class TokenMeter:
+    """Accumulate token counts without draining at checkpoint boundaries."""
+
+    def __init__(self, device):
+        self.total = 0
+        self.acc = torch.zeros((), device=device)
+
+    def add(self, n_tokens: torch.Tensor) -> None:
+        self.acc = self.acc + n_tokens
+
+    def drain(self) -> int:
+        n = int(self.acc.item())
+        self.total += n
+        self.acc = torch.zeros((), device=self.acc.device)
+        return n
+
+    def peek_total(self) -> int:
+        return self.total + int(self.acc.item())
 
 
 def build_lr_scheduler(opt, cfg: Config):
@@ -180,7 +216,14 @@ def load_resume_checkpoint(path, model, ema, opt, scheduler) -> Dict:
     ema.load_state_dict(strip_orig_mod(ckpt["ema_state"]))
     dev = next(model.parameters()).device
     ema.shadow = {k: v.to(dev) for k, v in ema.shadow.items()}
-    opt.load_state_dict(ckpt["opt_state"])
+    try:
+        opt.load_state_dict(ckpt["opt_state"])
+    except ValueError as e:
+        raise RuntimeError(
+            "Resume checkpoint optimizer state is incompatible with the "
+            "current parameter groups (e.g. an old single-group AdamW "
+            "last.pt from before the decay/no-decay split). Start a fresh "
+            "run or archive that last.pt.") from e
     if ckpt.get("scheduler_state"):
         scheduler.load_state_dict(ckpt["scheduler_state"])
     return {"step": int(ckpt["step"]),
@@ -192,6 +235,29 @@ def save_snapshot(path, model, ema, step: int, val_tm: float) -> None:
     torch.save({"model_state": model.state_dict(),
                 "ema_state": ema.state_dict(),
                 "step": int(step), "val_tm": float(val_tm)}, path)
+
+
+def load_existing_snapshots(out_dir: Path, resume: bool) -> List[Path]:
+    return sorted(out_dir.glob("step_*.pt")) if resume else []
+
+
+def prune_snapshots(snapshots: List[Path], keep: int) -> None:
+    if keep <= 0:
+        return
+    while len(snapshots) > keep:
+        snapshots.pop(0).unlink(missing_ok=True)
+
+
+def save_step_snapshot(out_dir: Path, step: int, model, ema,
+                       last_val_tm: float, snapshots: List[Path],
+                       keep: int) -> Optional[Path]:
+    if keep == 0:
+        return None
+    snap = out_dir / f"step_{step:07d}.pt"
+    save_snapshot(snap, model, ema, step, last_val_tm)
+    snapshots.append(snap)
+    prune_snapshots(snapshots, keep)
+    return snap
 
 
 def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
@@ -269,8 +335,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
 
     train_loader = build_train_loader(train_ds, cfg)
     val_loader = build_val_loader(val_ds, cfg)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.training.lr,
-                            weight_decay=cfg.training.weight_decay)
+    opt = build_optimizer(model, cfg)
     scheduler = build_lr_scheduler(opt, cfg)
     ema = EMA(model, cfg.training.ema_decay)
     train_logger = CsvLogger(
@@ -286,6 +351,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         append=cfg.training.resume)
 
     best_tm = -float("inf")
+    last_val_tm = float("nan")
     best_path = out_dir / "best.pt"
     last_path = out_dir / "last.pt"
     snapshots: List[Path] = []
@@ -297,14 +363,18 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         print(f"[TRAIN] resumed step {step}, best val_tm {best_tm:.4f}.")
         if step >= cfg.training.total_steps:
             return best_path
+    if cfg.training.resume:
+        snapshots = load_existing_snapshots(out_dir, True)
 
     val_seed = cfg.training.seed + 1000
     model.train()
     time_acc = data_wait_acc = 0.0
     steps_since_log = 0
     active_train_s = 0.0
-    tok_acc = torch.zeros((), device=device)
+    tok_meter = TokenMeter(device)
+    tok_meter.total = tokens_seen
     zero = torch.zeros((), device=device)
+    seg_t0 = time.time()
     acc: Dict[str, torch.Tensor] = {}
     LOG_KEYS = ("loss", "grad_norm", "loss_vel", "loss_lddt", "loss_chiral",
                 "t_mean")
@@ -325,7 +395,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     while step < cfg.training.total_steps:
         t_step0 = time.time()
         batch = to_device(next_batch())
-        t_data = time.time() - t_step0
+        data_wait_acc += time.time() - t_step0
         coords, valid = batch["coords"], batch["mask_1d"]
         esm_emb = batch["esm_emb"].view(torch.bfloat16)
         mc = build_multicopy_batch(run_model, coords, valid, esm_emb, cfg)
@@ -338,12 +408,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         opt.step()
         scheduler.step()
         ema.update(model, step)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        step_wall = time.time() - t_step0
-        active_train_s += step_wall
-        data_wait_acc += t_data
-        tok_acc = tok_acc + valid.sum() * cfg.training.num_copies
+        tok_meter.add(valid.sum() * cfg.training.num_copies)
         with torch.no_grad():
             acc["loss"] = acc.get("loss", zero) + loss.detach()
             acc["grad_norm"] = acc.get("grad_norm", zero) + grad_norm.detach()
@@ -351,11 +416,14 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
                 if k in out:
                     acc[k] = acc.get(k, zero) + out[k]
         steps_since_log += 1
-        time_acc += step_wall
 
         if (step + 1) % cfg.training.log_interval == 0:
-            n_tok = int(tok_acc.item())
-            tokens_seen += n_tok
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            dt = time.time() - seg_t0
+            active_train_s += dt
+            time_acc += dt
+            n_tok = tok_meter.drain()
             peak = (torch.cuda.max_memory_allocated() / 2**30
                     if device.type == "cuda" else 0.0)
             bad = {k: float(v.item()) for k, v in acc.items()
@@ -376,12 +444,18 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
             train_logger.log(row)
             print(f"[TRAIN] step {step + 1}/{cfg.training.total_steps} "
                   f"loss {row['loss']:.4f} active {active_train_s:.0f}s")
-            tok_acc = torch.zeros((), device=device)
             acc, steps_since_log = {}, 0
             time_acc = data_wait_acc = 0.0
+            seg_t0 = time.time()
 
         if ((step + 1) % cfg.training.val_interval == 0
                 or (step + 1) == cfg.training.total_steps):
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            dt = time.time() - seg_t0
+            if steps_since_log > 0:
+                active_train_s += dt
+                time_acc += dt
             eval_model = build_ema_eval_model(model, ema, device)
             metrics = validate_sampled(
                 eval_model, val_loader, cfg, device,
@@ -395,26 +469,29 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             tm = metrics["val_tm"]
+            last_val_tm = tm
             if tm == tm and tm > best_tm:
                 best_tm = tm
                 save_snapshot(best_path, model, ema, step + 1, tm)
                 print(f"[VAL] new best val_tm={tm:.4f}")
             del eval_model
+            seg_t0 = time.time()
 
         if (step + 1) % cfg.training.checkpoint_interval == 0:
-            tokens_seen += int(tok_acc.item())
-            tok_acc = torch.zeros((), device=device)
             save_resume_checkpoint(last_path, model, ema, opt, scheduler,
-                                   step + 1, tokens_seen, best_tm)
-            snap = out_dir / f"step_{step + 1:07d}.pt"
-            save_snapshot(snap, model, ema, step + 1, best_tm)
-            snapshots.append(snap)
-            keep = int(cfg.training.keep_checkpoints)
-            while keep > 0 and len(snapshots) > keep:
-                snapshots.pop(0).unlink(missing_ok=True)
+                                   step + 1, tok_meter.peek_total(), best_tm)
+            save_step_snapshot(out_dir, step + 1, model, ema, last_val_tm,
+                               snapshots,
+                               int(cfg.training.keep_checkpoints))
         step += 1
 
-    tokens_seen += int(tok_acc.item())
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    dt = time.time() - seg_t0
+    if steps_since_log > 0:
+        active_train_s += dt
+        time_acc += dt
+    tokens_seen = tok_meter.peek_total()
     save_resume_checkpoint(last_path, model, ema, opt, scheduler, step,
                            tokens_seen, best_tm)
     print(f"[TRAIN] done. best val_tm={best_tm:.4f}; best -> {best_path}")

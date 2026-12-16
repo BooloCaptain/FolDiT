@@ -15,8 +15,9 @@ from conftest import esm_dim_for, make_batch, make_cfg
 
 
 def test_lr_schedule_warmup_and_cosine():
-    assert lr_multiplier_at(0, 100, 1000, 0.05) == 0.0
-    assert abs(lr_multiplier_at(50, 100, 1000, 0.05) - 0.5) < 1e-9
+    assert abs(lr_multiplier_at(0, 100, 1000, 0.05) - 0.01) < 1e-9
+    assert abs(lr_multiplier_at(49, 100, 1000, 0.05) - 0.5) < 1e-9
+    assert abs(lr_multiplier_at(99, 100, 1000, 0.05) - 1.0) < 1e-9
     assert abs(lr_multiplier_at(100, 100, 1000, 0.05) - 1.0) < 1e-9
     assert abs(lr_multiplier_at(550, 100, 1000, 0.05)
                - (0.05 + 0.95 * 0.5)) < 1e-9
