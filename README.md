@@ -1,7 +1,8 @@
 # FolDiT
 
 Flow-matching protein structure generation: a C-alpha backbone DiT trunk with
-pair bias, chiral features, and frozen ESM-2 embeddings.
+pair bias, chiral features, and frozen protein-language-model embeddings
+(ESM-2 3B by default, or selectable ESM-C models).
 
 ## Install
 
@@ -23,10 +24,13 @@ The config covers:
   train/val split names, filtering, cropped training length, batching, and the
   `prepare_data` defaults (`prepare_splits`, `store_max_len`,
   `prepare_workers`).
-- **`cache`** — frozen ESM-2 embedding cache directory and page-cache
-  eviction (`drop_pages`). Cache filenames are derived automatically from
-  the split, effective dataset filters, and ESM model info, so changing
-  filters cannot silently reuse an incompatible cache.
+- **`cache`** — embedding cache directory, `embedder` selector
+  (`esm2_3b` default, `esmc_300m`, `esmc_600m`, or `esmc_6b`), and
+  page-cache eviction (`drop_pages`). Cache filenames are derived
+  automatically from the split, effective dataset filters, and embedder
+  identity/layer/width, so changing any of them cannot silently reuse an
+  incompatible cache. The model's ESM projection width is derived
+  automatically from `cache.embedder`.
 - **`model`**, **`flow`**, **`training`** — architecture, flow-matching loss /
   sampling, optimizer, schedule, checkpoints, and `output_dir`.
 - **`evaluation`** — eval sampling settings, `checkpoint_path`, `split` (must
@@ -48,19 +52,23 @@ Reads `data.dataset_dir` and writes compact sidecar arrays
 (`{split}_meta.json`, `{split}_coords.bin`, `{split}_mask.bin`) into
 `data.parsed_dir`.
 
-### 2. Build the ESM-2 embedding cache
+### 2. Build the embedding cache
 
 ```bash
 python -m foldit.cache
 ```
 
-Extracts the configured train and validation splits into `cache.dir`. Each
-cache file is named automatically from the split, effective filters, and ESM
-model info (for example `train_multi_L30-512_mf0.1_<hash>.bin`); extraction is
+Extracts the configured train and validation splits into `cache.dir` using
+the model selected by `cache.embedder` (`esm2_3b` by default; ESM-C models
+require `transformers>=5.16.0`). Each cache file is named automatically from
+the split, effective filters, and embedder identity
+(for example `train_multi_L30-512_mf0.1_<hash>.bin`); extraction is
 resumable and skips pools that already exist. This is a large, long-running
-step and needs the ESM-2 3B checkpoint (~GBs). On machines with limited
-system-disk space, point `TORCH_HOME` at a roomy drive so ESM weights are not
-downloaded to `~/.cache/torch`.
+step and needs the selected model's checkpoint (~GBs). Model weights follow
+the standard cache environment variables: `TORCH_HOME` controls the ESM-2
+checkpoint (`$TORCH_HOME/hub/checkpoints`) and `HF_HOME` controls the Hugging
+Face cache used for ESM-C. On machines with a limited system disk, point both
+at a roomy drive (e.g. `/mnt/d/models/torch` and `/mnt/d/models/huggingface`).
 
 ### 3. Train
 

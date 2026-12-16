@@ -11,8 +11,9 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from .cache import EMBED_DIM, DedupESMCacheReader, sequence_checksum
+from .cache import DedupESMCacheReader, sequence_checksum
 from .config import resolve_split_filters
+from .embedders import DEFAULT_EMBED_DIM
 
 BOND_MIN, BOND_MAX = 2.0, 4.5
 
@@ -159,7 +160,7 @@ def collate_fn(batch: List[Dict], pad_multiple: int = 32,
     segment_ids = torch.zeros((B, L_max), dtype=torch.long)
     has_emb = any("esm_emb" in item for item in batch)
     esm_dim = next((item["esm_emb"].shape[1] for item in batch
-                    if "esm_emb" in item), EMBED_DIM)
+                    if "esm_emb" in item), DEFAULT_EMBED_DIM)
     esm_emb = torch.zeros((B, L_max, esm_dim), dtype=torch.uint16)
     for i, item in enumerate(batch):
         L = lengths[i]

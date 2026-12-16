@@ -19,6 +19,7 @@ from .cache import (DedupESMCacheReader, cache_pool_name,
 from .config import DEFAULT_CONFIG_PATH, Config, load_config, save_config
 from .data import (ProteinFlowMonomerDataset, build_train_loader,
                    build_val_loader)
+from .embedders import resolve_embedder_spec
 from .flow import build_multicopy_batch, sample, training_step
 from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
                       calculate_tm_score, chirality_right_pct,
@@ -214,6 +215,13 @@ def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
             f"{str(stored_sig)[:8] if stored_sig else 'none'}. Re-extract "
             f"with `python -m foldit.cache --config <config> --split "
             f"{split} --overwrite`.")
+    spec = resolve_embedder_spec(cfg)
+    if reader.embed_dim != spec.embed_dim:
+        raise ValueError(
+            f"ESM cache '{name}' embed_dim ({reader.embed_dim}) does not "
+            f"match cache.embedder '{spec.name}' ({spec.embed_dim}). "
+            f"Re-extract with `python -m foldit.cache --config <config> "
+            f"--split {split} --overwrite`.")
     missing = [i for i in range(len(dataset))
                if sequence_checksum(dataset.sequence(i)) not in reader]
     if missing:

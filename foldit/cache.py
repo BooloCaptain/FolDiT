@@ -1,13 +1,11 @@
-"""Frozen ESM-2 sequence-embedding cache (sequence-deduplicated memmap)."""
+"""Frozen protein-language-model embedding cache (sequence-deduplicated)."""
 
 from __future__ import annotations
 
 import argparse
-import gc
 import hashlib
 import json
 import os
-import re
 import shutil
 import time
 from pathlib import Path
@@ -18,9 +16,9 @@ import torch
 
 from .config import (DEFAULT_CONFIG_PATH, load_config,
                      resolve_split_filters)
+from .embedders import (DEFAULT_EMBED_DIM, EmbedderSpec, ProteinEmbedder,
+                        load_embedder, resolve_embedder_spec)
 
-EMBED_DIM = 2560
-REPR_LAYER = 36
 CACHE_FORMAT = "esm-dedup-v1"
 LEGACY_FORMAT = "esm2-3b-layer36-bf16-int16-dedup-apc-uint8-v1"
 
@@ -55,7 +53,11 @@ def check_disk_space(cache_dir: str, needed_bytes: int,
 
 
 class DedupESMCacheWriter:
-    def __init__(self, cache_dir: str, pool: str, resume: bool = True):
+    def __init__(self, cache_dir: str, pool: str,
+                 embed_dim: int = DEFAULT_EMBED_DIM, resume: bool = True):
+        if int(embed_dim) <= 0:
+            raise ValueError(f"embed_dim must be positive, got {embed_dim}")
+        self.embed_dim = int(embed_dim)
         self.cache_dir = Path(cache_dir)
         self.pool = pool
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -73,14 +75,14 @@ class DedupESMCacheWriter:
                 entries = {str(k): [int(v[0]), int(v[1])]
                            for k, v in entries.items()}
                 rows = sum(v[1] for v in entries.values())
-                if self._tmp.stat().st_size >= rows * EMBED_DIM * 2:
+                if self._tmp.stat().st_size >= rows * self.embed_dim * 2:
                     self._entries, self._row_cursor = entries, rows
                     resumed = True
             except (OSError, KeyError, TypeError, ValueError):
                 pass
         if resumed:
             self._fh = open(self._tmp, "r+b")
-            self._fh.truncate(self._row_cursor * EMBED_DIM * 2)
+            self._fh.truncate(self._row_cursor * self.embed_dim * 2)
             self._fh.seek(0, os.SEEK_END)
         else:
             self._fh = open(self._tmp, "wb")
@@ -95,8 +97,8 @@ class DedupESMCacheWriter:
     def append(self, sha1: str, hidden: torch.Tensor) -> None:
         if sha1 in self._entries:
             raise ValueError(f"duplicate sequence {sha1[:8]}")
-        if hidden.ndim != 2 or hidden.shape[1] != EMBED_DIM:
-            raise ValueError(f"hidden must be [L, {EMBED_DIM}]")
+        if hidden.ndim != 2 or hidden.shape[1] != self.embed_dim:
+            raise ValueError(f"hidden must be [L, {self.embed_dim}]")
         rows = hidden.detach().to(torch.bfloat16).contiguous().view(torch.int16)
         self._fh.write(rows.cpu().numpy().tobytes())
         self._entries[sha1] = [self._row_cursor, int(hidden.shape[0])]
@@ -112,10 +114,9 @@ class DedupESMCacheWriter:
     def finalize(self, extra_meta: Optional[dict] = None) -> None:
         self._fh.flush()
         self._fh.close()
-        meta = {"format": CACHE_FORMAT, "embed_dim": EMBED_DIM,
+        meta = {"format": CACHE_FORMAT, "embed_dim": self.embed_dim,
                 "dtype": "bfloat16", "storage": "int16-memmap",
-                "layer": REPR_LAYER, "pool": self.pool,
-                "num_unique": len(self._entries),
+                "pool": self.pool, "num_unique": len(self._entries),
                 "total_rows": self._row_cursor, "entries": self._entries}
         if extra_meta:
             meta.update(extra_meta)
@@ -190,106 +191,6 @@ def open_cache_reader(cache_dir: str, name: str,
     return DedupESMCacheReader(cache_dir, name, drop_pages=drop_pages)
 
 
-ESM2_3B_NAME = "esm2_t36_3B_UR50D"
-ESM2_3B_URL = (
-    "https://dl.fbaipublicfiles.com/fair-esm/models/"
-    f"{ESM2_3B_NAME}.pt"
-)
-
-
-def _esm2_3b_checkpoint_path() -> Path:
-    ckpt_dir = Path(torch.hub.get_dir()) / "checkpoints"
-    path = ckpt_dir / f"{ESM2_3B_NAME}.pt"
-    if not path.exists():
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[CACHE] downloading ESM-2 3B weights -> {path}")
-        torch.hub.download_url_to_file(ESM2_3B_URL, str(path),
-                                       progress=False)
-    return path
-
-
-def _materialize_meta_tensors(module: torch.nn.Module) -> None:
-    """Replace leftover meta parameters/buffers (unused contact head)
-    with real zero tensors so the model can move to the target device.
-    """
-    for sub in module.modules():
-        for name, p in list(sub._parameters.items()):
-            if p is not None and p.is_meta:
-                sub._parameters[name] = torch.nn.Parameter(
-                    torch.zeros(p.shape, dtype=torch.float32),
-                    requires_grad=False)
-        for name, b in list(sub._buffers.items()):
-            if b is not None and b.is_meta:
-                sub._buffers[name] = torch.zeros(b.shape,
-                                                 dtype=torch.float32)
-
-
-def load_esm2_3b(device: torch.device):
-    """Load ESM-2 3B directly into bf16 without an fp32 CPU model.
-
-    The default fair-esm path builds the model in fp32 on CPU (~12 GiB) and
-    then loads a ~5.3 GiB fp16 checkpoint on top, which OOMs a 16-23 GiB
-    WSL VM. Instead, build the model on the meta device, assign the mmap'd
-    checkpoint tensors, and convert straight to bf16 on ``device``.
-    """
-    from esm.data import Alphabet
-    from esm.model.esm2 import ESM2
-
-    ckpt_path = _esm2_3b_checkpoint_path()
-    try:
-        model_data = torch.load(ckpt_path, map_location="cpu", mmap=True,
-                                weights_only=False)
-    except RuntimeError:
-        model_data = torch.load(ckpt_path, map_location="cpu",
-                                weights_only=False)
-    cfg = model_data["cfg"]["model"]
-    prefix = re.compile(r"^encoder\.sentence_encoder\.|^encoder\.")
-    state = {prefix.sub("", k): v for k, v in model_data["model"].items()}
-    alphabet = Alphabet.from_architecture("ESM-1b")
-    with torch.device("meta"):
-        model = ESM2(
-            num_layers=cfg.encoder_layers,
-            embed_dim=cfg.encoder_embed_dim,
-            attention_heads=cfg.encoder_attention_heads,
-            alphabet=alphabet,
-            token_dropout=cfg.token_dropout,
-        )
-    allowed_missing = {
-        "contact_head.regression.weight",
-        "contact_head.regression.bias",
-    }
-    expected = set(model.state_dict().keys())
-    found = set(state.keys())
-    unexpected = found - expected
-    missing = expected - found - allowed_missing
-    if unexpected or missing:
-        raise RuntimeError(
-            f"Unexpected ESM-2 state_dict keys: missing={sorted(missing)[:5]} "
-            f"unexpected={sorted(unexpected)[:5]}")
-    model.load_state_dict(state, strict=False, assign=True)
-    del model_data, state
-    gc.collect()
-    _materialize_meta_tensors(model)
-    model = model.eval().to(device=device, dtype=torch.bfloat16)
-    for p in model.parameters():
-        p.requires_grad_(False)
-    gc.collect()
-    return model, alphabet
-
-
-@torch.inference_mode()
-def _extract_batch(model, seqs: List[str], device: torch.device
-                   ) -> List[torch.Tensor]:
-    bc = model.alphabet.get_batch_converter()
-    _, _, tokens = bc([("p", s) for s in seqs])
-    tokens = tokens.to(device)
-    with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
-                        enabled=device.type == "cuda"):
-        out = model(tokens, repr_layers=[REPR_LAYER], return_contacts=False)
-    reps = out["representations"][REPR_LAYER].float()
-    return [reps[b, 1: 1 + len(s)] for b, s in enumerate(seqs)]
-
-
 def _pack_batches(lengths: List[int], max_batch_tokens: int,
                   max_attn_elems: int) -> List[List[int]]:
     order = sorted(range(len(lengths)), key=lambda i: lengths[i])
@@ -310,11 +211,16 @@ def _pack_batches(lengths: List[int], max_batch_tokens: int,
     return batches
 
 
+def cache_signature_for_spec(spec: EmbedderSpec, cfg, split: str) -> Dict:
+    """Canonical description of the embedder + filters for cached rows."""
+    return {"format": CACHE_FORMAT, "model": spec.model_id,
+            "layer": spec.repr_layer, "embed_dim": spec.embed_dim,
+            "split": split, **resolve_split_filters(cfg, split)}
+
+
 def cache_signature(cfg, split: str) -> Dict:
     """Canonical description of the config that determines cached rows."""
-    return {"format": CACHE_FORMAT, "model": ESM2_3B_NAME,
-            "layer": REPR_LAYER, "embed_dim": EMBED_DIM,
-            "split": split, **resolve_split_filters(cfg, split)}
+    return cache_signature_for_spec(resolve_embedder_spec(cfg), cfg, split)
 
 
 def _signature_digest(sig: Dict) -> str:
@@ -326,6 +232,11 @@ def cache_signature_hash(cfg, split: str) -> str:
     return _signature_digest(cache_signature(cfg, split))
 
 
+def cache_signature_hash_for_spec(spec: EmbedderSpec, cfg,
+                                  split: str) -> str:
+    return _signature_digest(cache_signature_for_spec(spec, cfg, split))
+
+
 def cache_pool_name(cfg, split: str) -> str:
     sig = cache_signature(cfg, split)
     digest = _signature_digest(sig)[:8]
@@ -335,18 +246,17 @@ def cache_pool_name(cfg, split: str) -> str:
             f"_mf{mf}_{digest}")
 
 
-def extract_pool(model, cfg, split: str, pool: Optional[str] = None,
-                 device: Optional[torch.device] = None,
+def extract_pool(embedder: ProteinEmbedder, cfg, split: str,
+                 pool: Optional[str] = None,
                  cache_dir: Optional[str] = None, overwrite: bool = False,
                  max_batch_tokens: int = 16384,
                  max_attn_elems: int = 20_000_000) -> None:
     from .data import ProteinFlowMonomerDataset
 
+    spec = embedder.spec
     if pool is None:
         pool = cache_pool_name(cfg, split)
-    if device is None:
-        device = torch.device(cfg.device if torch.cuda.is_available()
-                              or cfg.device == "cpu" else "cpu")
+    device = embedder.device
     ds = ProteinFlowMonomerDataset(cfg, split)
     if not len(ds):
         print(f"[CACHE] pool '{pool}': nothing to extract.")
@@ -360,11 +270,12 @@ def extract_pool(model, cfg, split: str, pool: Optional[str] = None,
         unique.setdefault(sequence_checksum(ds.sequence(i)), i)
     total = len(unique)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    writer = DedupESMCacheWriter(out_dir, pool, resume=not overwrite)
+    writer = DedupESMCacheWriter(out_dir, pool, embed_dim=spec.embed_dim,
+                                 resume=not overwrite)
     todo = [(sha, idx) for sha, idx in unique.items()
             if sha not in writer]
     rows_left = sum(ds.get_length(idx) for _, idx in todo)
-    needed = rows_left * EMBED_DIM * 2
+    needed = rows_left * spec.embed_dim * 2
     resume_note = (f", resuming at {len(writer)}" if len(writer) else "")
     print(f"[CACHE] pool '{pool}' (split '{split}'): {len(ds)} chains -> "
           f"{total} unique{resume_note}, {len(todo)} to extract, "
@@ -378,7 +289,7 @@ def extract_pool(model, cfg, split: str, pool: Optional[str] = None,
     for batch in batches:
         seqs = [ds.sequence(todo[i][1]) for i in batch]
         shas = [todo[i][0] for i in batch]
-        for sha, hidden in zip(shas, _extract_batch(model, seqs, device)):
+        for sha, hidden in zip(shas, embedder.embed_batch(seqs)):
             writer.append(sha, hidden)
         if time.time() - last_log >= 30.0:
             writer.checkpoint()
@@ -394,7 +305,9 @@ def extract_pool(model, cfg, split: str, pool: Optional[str] = None,
     writer.finalize(extra_meta={
         "split": split, "num_chains": len(ds),
         "filters": resolve_split_filters(cfg, split),
-        "signature": cache_signature_hash(cfg, split)})
+        "layer": spec.repr_layer, "model": spec.model_id,
+        "embedder": spec.name,
+        "signature": cache_signature_hash_for_spec(spec, cfg, split)})
     print(f"[CACHE] pool '{pool}' done: {total} unique "
           f"({time.time() - t0:.0f}s).")
 
@@ -424,10 +337,9 @@ def main() -> None:
         return
     device = torch.device(cfg.device if torch.cuda.is_available()
                           or cfg.device == "cpu" else "cpu")
-    print(f"[CACHE] loading frozen ESM-2 3B on {device} ...")
-    model, _ = load_esm2_3b(device)
+    embedder = load_embedder(cfg, device)
     for split, pool in jobs:
-        extract_pool(model, cfg, split, pool=pool, device=device,
+        extract_pool(embedder, cfg, split, pool=pool,
                      cache_dir=args.cache_dir, overwrite=args.overwrite,
                      max_batch_tokens=args.max_batch_tokens)
 

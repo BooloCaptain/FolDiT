@@ -9,12 +9,13 @@ import pytest
 import torch
 
 from foldit.cache import (
-    EMBED_DIM, DedupESMCacheReader, DedupESMCacheWriter, extract_pool,
+    DedupESMCacheReader, DedupESMCacheWriter, extract_pool,
     open_cache_reader, sequence_checksum,
 )
 from foldit.data import (
     ProteinFlowMonomerDataset, collate_fn, compute_masks_and_segments,
 )
+from foldit.embedders import EmbedderSpec, ProteinEmbedder
 from foldit.prepare_data import prepare_split
 
 from conftest import make_cfg, make_protein, write_sidecar
@@ -71,16 +72,19 @@ def test_compute_masks_and_segments_gap_cascade():
 
 
 def test_dedup_cache_roundtrip(tmp_path):
-    writer = DedupESMCacheWriter(str(tmp_path), "pool")
+    embed_dim = 24
+    writer = DedupESMCacheWriter(str(tmp_path), "pool",
+                                 embed_dim=embed_dim)
     seqs, hiddens = [], []
     for i in range(3):
         L = 8 + 4 * i
         seq = ("ACDEFGHIKLMNPQRSTVWY" * 10)[:L]
         seqs.append(seq)
-        hiddens.append(torch.randn(L, EMBED_DIM))
+        hiddens.append(torch.randn(L, embed_dim))
         writer.append(sequence_checksum(seq), hiddens[-1])
     writer.finalize()
     reader = DedupESMCacheReader(str(tmp_path), "pool")
+    assert reader.embed_dim == embed_dim
     for seq, ref in zip(seqs, hiddens):
         rows = reader.rows(sequence_checksum(seq))
         back = torch.from_numpy(np.array(rows, copy=True)).view(torch.bfloat16)
@@ -92,31 +96,27 @@ def test_dedup_cache_roundtrip(tmp_path):
 def test_extract_pool_with_mock_model(sidecar, tmp_path):
     cfg = _cfg(tmp_path)
     cache_dir = tmp_path / "cache"
+    embed_dim = 24
+    spec = EmbedderSpec(name="fake", model_id="fake-embedder",
+                        embed_dim=embed_dim, repr_layer=2, backend="fake")
 
-    class _Alphabet:
-        def get_batch_converter(self):
-            def convert(data):
-                L = max(len(s) for _, s in data)
-                return None, None, torch.zeros(len(data), L + 2,
-                                               dtype=torch.long)
-            return convert
+    class _FakeEmbedder(ProteinEmbedder):
+        def __init__(self, spec):
+            super().__init__(spec, torch.device("cpu"))
 
-    class _MockESM(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.alphabet = _Alphabet()
+        def embed_batch(self, seqs):
+            return [torch.randn(len(s), self.embed_dim) for s in seqs]
 
-        def forward(self, tokens, repr_layers, return_contacts):
-            B, T = tokens.shape
-            return {"representations": {36: torch.randn(B, T, EMBED_DIM)}}
-
-    extract_pool(_MockESM(), cfg, "train", "pool", torch.device("cpu"),
+    extract_pool(_FakeEmbedder(spec), cfg, "train", "pool",
                  cache_dir=str(cache_dir))
     reader = open_cache_reader(str(cache_dir), "pool")
+    assert reader.embed_dim == embed_dim
+    assert reader.meta["layer"] == 2
+    assert reader.meta["model"] == "fake-embedder"
     ds = ProteinFlowMonomerDataset(cfg, "train")
     for i in range(len(ds)):
         rows = reader.rows(sequence_checksum(ds.sequence(i)))
-        assert rows.shape == (ds.get_length(i), EMBED_DIM)
+        assert rows.shape == (ds.get_length(i), embed_dim)
 
 
 def test_prepare_data_roundtrip(tmp_path):

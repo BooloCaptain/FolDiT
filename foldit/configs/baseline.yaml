@@ -24,6 +24,7 @@ data:
 cache:
   enabled: true
   dir: data/esm2_3b_cache
+  embedder: esm2_3b
   drop_pages: true
 
 model:

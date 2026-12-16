@@ -47,11 +47,18 @@ class DataConfig:
 class CacheConfig:
     enabled: bool = True
     dir: str = "data/esm2_3b_cache"
+    # Selectable sequence embedder: "esm2_3b" (default), "esmc_300m",
+    # "esmc_600m", or "esmc_6b". See foldit/embedders.py.
+    embedder: str = "esm2_3b"
     min_free_gb: float = 8.0
     # Release memmap pages after each read. Without this the guest page cache
     # grows to the size of the cache file (77 GB here), which WSL does not
     # return to the host and eventually OOMs the VM.
     drop_pages: bool = True
+
+    def __post_init__(self) -> None:
+        from .embedders import validate_embedder_name
+        validate_embedder_name(self.embedder)
 
 
 @dataclass
