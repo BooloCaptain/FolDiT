@@ -10,7 +10,7 @@ from foldit.flow import (
 )
 from foldit.model import MiniSimpleFoldDiT, stride_chirality
 
-from conftest import make_cfg, make_protein
+from conftest import esm_dim_for, make_cfg, make_protein
 
 
 def _batch(L=40, B=3, seed=0):
@@ -83,7 +83,7 @@ def test_training_step_includes_chiral_loss():
     B, L = 2, 24
     coords = torch.rand(B, L, 3) * 10
     valid = torch.ones(B, L)
-    esm = torch.randn(B, L, cfg.model.esm_dim)
+    esm = torch.randn(B, L, esm_dim_for(cfg))
     seg = torch.zeros(B, L, dtype=torch.long)
     mc = build_multicopy_batch(model, coords, valid, esm, cfg)
     out = training_step(model, mc, coords, seg, cfg)

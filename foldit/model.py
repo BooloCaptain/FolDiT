@@ -9,6 +9,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .embedders import resolve_embedder_spec
+
 CHIRAL_STRIDES = (1, 2, 4)
 
 
@@ -275,7 +277,7 @@ class MiniSimpleFoldDiT(nn.Module):
         self.use_pair_bias = m.use_pair_bias
         self.use_chiral_pair_bias = bool(m.use_chiral_pair_bias)
         self.use_chiral_1d = bool(m.use_chiral_1d)
-        self.esm_dim = int(m.esm_dim)
+        self.esm_dim = int(resolve_embedder_spec(cfg).embed_dim)
         self.esm_norm = nn.LayerNorm(self.esm_dim)
         self.esm_proj = nn.Sequential(
             nn.Linear(self.esm_dim, d), nn.SiLU(), nn.Linear(d, d))

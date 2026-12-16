@@ -7,7 +7,7 @@ import torch
 from foldit.flow import build_multicopy_batch
 from foldit.model import MiniSimpleFoldDiT
 
-from conftest import make_batch, make_cfg
+from conftest import esm_dim_for, make_batch, make_cfg
 
 
 def _run(cfg):
@@ -15,7 +15,7 @@ def _run(cfg):
     B_p, L = 3, 32
     batch = make_batch([L] * B_p, pad_multiple=16)
     model = MiniSimpleFoldDiT(cfg).eval()
-    esm = torch.randn(B_p, L, cfg.model.esm_dim).to(torch.bfloat16)
+    esm = torch.randn(B_p, L, esm_dim_for(cfg)).to(torch.bfloat16)
     mc = build_multicopy_batch(model, batch["coords"], batch["mask_1d"], esm,
                                cfg, generator=torch.Generator())
     return mc, B_p, L
@@ -48,7 +48,7 @@ def test_rotations_preserve_radius_of_gyration():
     coords = torch.randn(B_p, L, 3)
     coords = coords - coords.mean(dim=1, keepdim=True)
     model = MiniSimpleFoldDiT(cfg).eval()
-    esm = torch.randn(B_p, L, cfg.model.esm_dim).to(torch.bfloat16)
+    esm = torch.randn(B_p, L, esm_dim_for(cfg)).to(torch.bfloat16)
     mc = build_multicopy_batch(model, coords, torch.ones(B_p, L), esm, cfg,
                                generator=torch.Generator())
     x1 = mc["x1"]

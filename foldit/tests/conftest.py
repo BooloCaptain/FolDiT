@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from foldit.config import Config  # noqa: E402
 from foldit.data import collate_fn  # noqa: E402
+from foldit.embedders import resolve_embedder_spec  # noqa: E402
 
 
 def make_cfg(use_pair_bias: bool = False, **flow_overrides) -> Config:
@@ -32,6 +33,10 @@ def make_cfg(use_pair_bias: bool = False, **flow_overrides) -> Config:
     for k, v in flow_overrides.items():
         setattr(cfg.flow, k, v)
     return cfg
+
+
+def esm_dim_for(cfg) -> int:
+    return int(resolve_embedder_spec(cfg).embed_dim)
 
 
 def make_protein(L: int, seed: int = 0, gap: int = None):

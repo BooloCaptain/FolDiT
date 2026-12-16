@@ -9,7 +9,7 @@ from foldit.evaluate import _aleatoric_spread, _protein_metrics
 from foldit.flow import sample
 from foldit.model import MiniSimpleFoldDiT
 
-from conftest import make_cfg, make_protein
+from conftest import esm_dim_for, make_cfg, make_protein
 
 
 def test_batched_k_sampling_finite():
@@ -18,7 +18,7 @@ def test_batched_k_sampling_finite():
     torch.manual_seed(0)
     model = MiniSimpleFoldDiT(cfg).to(device).eval()
     B, L = 3, 32
-    esm = torch.randn(B, L, cfg.model.esm_dim).to(torch.bfloat16).to(device)
+    esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16).to(device)
     valid = torch.ones(B, L, device=device)
     valid[0, -4:] = 0
     tokens = model.project_esm(esm)

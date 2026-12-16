@@ -11,7 +11,7 @@ from foldit.train import (
     save_resume_checkpoint,
 )
 
-from conftest import make_batch, make_cfg
+from conftest import esm_dim_for, make_batch, make_cfg
 
 
 def test_lr_schedule_warmup_and_cosine():
@@ -51,7 +51,7 @@ def test_full_resume_roundtrip(tmp_path):
     ema = EMA(model, decay=0.99)
     batch = make_batch([16, 24], pad_multiple=16)
     B, L = batch["coords"].shape[:2]
-    esm = torch.randn(B, L, cfg.model.esm_dim).to(torch.bfloat16)
+    esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
     for _ in range(2):
         mc = build_multicopy_batch(model, batch["coords"], batch["mask_1d"],
                                    esm, cfg)
@@ -84,7 +84,7 @@ def test_deterministic_validation_rng():
     torch.manual_seed(0)
     model = MiniSimpleFoldDiT(cfg).eval()
     B, L = 2, 24
-    esm = torch.randn(B, L, cfg.model.esm_dim).to(torch.bfloat16)
+    esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
     valid = torch.ones(B, L)
     tokens = model.project_esm(esm)
     state_before = torch.get_rng_state()

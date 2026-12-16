@@ -10,6 +10,7 @@ from foldit.config import CacheConfig
 from foldit.embedders import (
     EMBEDDER_SPECS, EmbedderSpec, ESMCEmbedder, resolve_embedder_spec,
 )
+from foldit.model import MiniSimpleFoldDiT
 
 from conftest import make_cfg
 
@@ -45,6 +46,13 @@ def test_embedder_selection_changes_cache_pool_name():
     sig = cache_signature(cfg, "train")
     assert sig["model"] == "biohub/ESMC-300M-hf"
     assert sig["embed_dim"] == 960 and sig["layer"] == 30
+
+
+def test_model_esm_width_follows_embedder_selection():
+    cfg = make_cfg()
+    assert MiniSimpleFoldDiT(cfg).esm_dim == 2560
+    cfg.cache.embedder = "esmc_300m"
+    assert MiniSimpleFoldDiT(cfg).esm_dim == 960
 
 
 def test_esmc_embed_batch_slices_special_tokens():

@@ -11,6 +11,8 @@ from foldit.flow import (
 )
 from foldit.model import MiniSimpleFoldDiT
 
+from conftest import esm_dim_for
+
 
 def _cloud(B, L, seed=0, device="cpu"):
     g = torch.Generator().manual_seed(seed)
@@ -101,7 +103,7 @@ def test_training_step_rigid_align_finite_grads():
     B_p, L = 2, 40
     coords = _cloud(B_p, L, seed=9) * 10.0
     valid = torch.ones(B_p, L)
-    esm = torch.randn(B_p, L, cfg.model.esm_dim)
+    esm = torch.randn(B_p, L, esm_dim_for(cfg))
     mc = build_multicopy_batch(model, coords, valid, esm, cfg)
     seg = torch.zeros(B_p, L, dtype=torch.long)
     out = training_step(model, mc, coords, seg, cfg)

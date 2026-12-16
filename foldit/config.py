@@ -78,7 +78,6 @@ class ModelConfig:
     use_qk_norm: bool = False
     use_chiral_pair_bias: bool = True
     use_chiral_1d: bool = True
-    esm_dim: int = 1280
     esm_dropout: float = 0.0
 
 

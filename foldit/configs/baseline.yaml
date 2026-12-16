@@ -35,7 +35,6 @@ model:
   use_qk_norm: true
   use_chiral_pair_bias: true
   use_chiral_1d: true
-  esm_dim: 2560
   dropout: 0.05
   esm_dropout: 0.10
 
