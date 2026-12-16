@@ -1,0 +1,280 @@
+"""K-sample evaluation on the validation split with 3D visualizations."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from .config import Config, load_config
+from .data import ProteinFlowMonomerDataset, collate_fn
+from .flow import per_residue_lddt, sample
+from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
+                      calculate_tm_score, chirality_right_pct,
+                      helix_labels_from_ca, kabsch_align, pairwise_tm,
+                      rmsd_after_alignment)
+from .model import MiniSimpleFoldDiT
+from .train import EMA, attach_cache, strip_orig_mod
+from .visualize import select_indices, write_protein_html
+
+
+def load_model_from_checkpoint(cfg: Config, checkpoint_path: str,
+                               device: torch.device) -> MiniSimpleFoldDiT:
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model = MiniSimpleFoldDiT(cfg)
+    model.load_state_dict(strip_orig_mod(ckpt["model_state"]))
+    if ckpt.get("ema_state"):
+        ema = EMA(model, decay=0.0)
+        ema.load_state_dict(strip_orig_mod(ckpt["ema_state"]))
+        ema.copy_to(model)
+    return model.to(device).eval()
+
+
+def _aleatoric_spread(samples: List[np.ndarray]) -> Dict[str, float]:
+    K = len(samples)
+    if K < 2:
+        return {"sigma_bar_d": float("nan"), "rmsf": float("nan")}
+    D = np.stack([np.linalg.norm(s[:, None] - s[None], axis=-1)
+                  for s in samples])
+    mean = np.stack(samples).mean(axis=0)
+    rmsf = float(np.sqrt(((np.stack(samples) - mean[None]) ** 2)
+                         .sum(-1).mean(axis=0)).mean())
+    return {"sigma_bar_d": float(D.std(axis=0).mean()), "rmsf": rmsf}
+
+
+def _residue_confidence(samples_full: List[np.ndarray],
+                        true_full: np.ndarray, valid: np.ndarray,
+                        aligned: List[np.ndarray]
+                        ) -> Tuple[np.ndarray, np.ndarray]:
+    """Return per-residue lDDT [K, L] vs truth and ensemble RMSF [L]."""
+    stack = np.stack(samples_full).astype(np.float32)
+    v = valid > 0
+    lddt = per_residue_lddt(
+        torch.from_numpy(stack),
+        torch.from_numpy(true_full.astype(np.float32))[None].expand(
+            len(samples_full), -1, -1),
+        torch.from_numpy(valid.astype(np.float32))[None].expand(
+            len(samples_full), -1)).numpy()
+    aligned_stack = np.stack(aligned).astype(np.float32)
+    rmsf_valid = np.sqrt(
+        ((aligned_stack - aligned_stack.mean(axis=0)) ** 2)
+        .sum(-1).mean(axis=0))
+    rmsf = np.zeros(len(v), dtype=np.float32)
+    rmsf[v] = rmsf_valid
+    lddt = np.where(v[None], lddt, 0.0).astype(np.float32)
+    return lddt, rmsf
+
+
+def _protein_metrics(samples_full: List[np.ndarray], true_full: np.ndarray,
+                     valid: np.ndarray) -> Tuple[Dict, Dict]:
+    """Scalar metrics plus per-residue confidence for one protein."""
+    v = valid > 0
+    t = true_full[v]
+    samples = [s[v] for s in samples_full]
+    tms = np.array([calculate_tm_score(kabsch_align(t, s), t)
+                    for s in samples])
+    tm_mat = pairwise_tm(samples)
+    medoid = int(np.argmax(tm_mat.sum(axis=1))) if len(samples) > 1 else 0
+    out = {"tm_mean": float(tms.mean()), "tm_medoid": float(tms[medoid]),
+           "tm_oracle": float(tms.max()),
+           "tm_std": float(tms.std()) if len(samples) > 1 else 0.0}
+    mir, flips = [], 0
+    for k, s in enumerate(samples):
+        tm_neg = calculate_tm_score(kabsch_align(t, -s), t)
+        mir.append(max(float(tms[k]), tm_neg))
+        flips += int(tm_neg > float(tms[k]))
+    out["tm_mirror_inv"] = float(np.mean(mir))
+    out["mirror_flip_pct"] = 100.0 * flips / len(samples)
+    s0 = kabsch_align(t, samples[medoid])
+    out["gdt_ts"] = calculate_gdt_ts(s0, t)
+    out["rmsd"] = rmsd_after_alignment(s0, t)
+    out["clash"] = calculate_steric_clashes(samples[medoid])
+    out["bond_len_err"] = bond_len_err(samples_full[medoid], valid)
+    out["chirality_right_pct"] = chirality_right_pct(
+        samples_full[medoid], v, helix_labels_from_ca(true_full, v))
+    aligned = [kabsch_align(samples[medoid], s) for s in samples]
+    out.update(_aleatoric_spread(aligned))
+    lddt, rmsf = _residue_confidence(samples_full, true_full, valid, aligned)
+    out["lddt_ca"] = float(lddt[medoid][v].mean()) if v.any() else float("nan")
+    extras = {"medoid": medoid, "lddt": lddt, "rmsf": rmsf, "tms": tms}
+    return out, extras
+
+
+@torch.no_grad()
+def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
+             num_samples: Optional[int] = None, sampler: Optional[str] = None,
+             tau: Optional[float] = None, sample_steps: Optional[int] = None,
+             device: Optional[torch.device] = None,
+             max_proteins: Optional[int] = None,
+             output_dir: Optional[str] = None,
+             save_samples: bool = False,
+             split: Optional[str] = None,
+             visualize_proteins: Optional[int] = None,
+             batch_size: int = 8) -> Dict:
+    device = device or torch.device(
+        cfg.device if torch.cuda.is_available() or cfg.device == "cpu"
+        else "cpu")
+    K = int(num_samples if num_samples is not None
+            else cfg.evaluation.num_samples)
+    sampler = sampler or (cfg.evaluation.sampler or cfg.flow.sampler)
+    tau = tau if tau is not None else (
+        cfg.evaluation.tau if cfg.evaluation.tau >= 0 else cfg.flow.tau)
+    steps = int(sample_steps if sample_steps is not None
+                else cfg.flow.eval_sample_steps)
+    split = split or cfg.data.eval_split or cfg.data.val_split
+    ckpt_path = checkpoint_path or cfg.evaluation.checkpoint_path or str(
+        Path(cfg.training.output_dir) / "best.pt")
+    model = load_model_from_checkpoint(cfg, ckpt_path, device)
+    ds = ProteinFlowMonomerDataset(cfg, split)
+    ds = attach_cache(ds, cfg, split)
+    if max_proteins is None:
+        max_proteins = cfg.evaluation.max_proteins
+    if max_proteins is not None:
+        ds.records = ds.records[:int(max_proteins)]
+    n_viz = (cfg.evaluation.visualize_proteins
+             if visualize_proteins is None else int(visualize_proteins))
+    viz_indices = set(select_indices(len(ds), n_viz))
+    tag = f"{sampler}_tau{tau:g}" if sampler == "sde" else sampler
+    out_dir = Path(output_dir or cfg.evaluation.output_dir or
+                   str(Path(cfg.training.output_dir) /
+                       f"eval_{tag}_S{steps}_M{K}"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[EVAL] split={split}, {len(ds)} proteins x K={K}, "
+          f"sampler={sampler}, tau={tau:g}, steps={steps} -> {out_dir}")
+
+    all_metrics: List[Dict] = []
+    viz_payload: Dict[int, Tuple] = {}
+    saved_preds, saved_valid, saved_true = [], [], []
+    saved_lddt, saved_rmsf, saved_medoid, saved_tm = [], [], [], []
+    t_all = time.time()
+    for start in range(0, len(ds), batch_size):
+        idxs = list(range(start, min(start + batch_size, len(ds))))
+        batch = collate_fn([ds[i] for i in idxs], cfg.data.pad_multiple)
+        esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
+        valid = batch["mask_1d"].to(device)
+        with torch.autocast(device_type=device.type, enabled=False):
+            tokens = model.project_esm(esm_emb)
+        pred = sample(model, tokens, valid, cfg, num_samples=K,
+                      sampler=sampler, tau=tau, steps=steps,
+                      segment_ids=batch["segment_ids"].to(device))
+        pred = pred.float().cpu().numpy()
+        for b in range(pred.shape[0]):
+            idx = start + b
+            L = batch["lengths"][b]
+            v = batch["mask_1d"][b, :L].numpy()
+            true = batch["coords"][b, :L].numpy()
+            samples_full = [pred[b, k, :L] for k in range(K)]
+            m, extras = _protein_metrics(samples_full, true, v)
+            m["id"] = ds.records[idx]["file"]
+            m["chain"] = ds.records[idx]["chain"]
+            m["length"] = int(L)
+            m["medoid"] = int(extras["medoid"])
+            all_metrics.append(m)
+            if save_samples:
+                saved_preds.append(pred[b, :, :L])
+                saved_valid.append(v > 0)
+                saved_true.append(true)
+                saved_lddt.append(extras["lddt"])
+                saved_rmsf.append(extras["rmsf"])
+                saved_medoid.append(extras["medoid"])
+                saved_tm.append(extras["tms"])
+            if idx in viz_indices:
+                viz_payload[idx] = (m, samples_full, true, v, extras)
+        print(f"[EVAL] {min(start + batch_size, len(ds))}/{len(ds)} "
+              f"({time.time() - t_all:.0f}s)")
+
+    if not all_metrics:
+        raise RuntimeError("No proteins were evaluated.")
+    meta_keys = {"id", "chain", "length", "medoid"}
+    keys = [k for k in all_metrics[0] if k not in meta_keys]
+    summary = {k: float(np.nanmean([m[k] for m in all_metrics]))
+               for k in keys}
+    summary.update({"n_proteins": len(all_metrics),
+                    "sampler": sampler, "tau": tau, "K": K, "steps": steps,
+                    "split": split, "checkpoint": str(ckpt_path),
+                    "seconds_per_protein": (time.time() - t_all)
+                    / max(len(all_metrics), 1)})
+    print("[EVAL] summary:")
+    for k in sorted(summary):
+        if isinstance(summary[k], float):
+            print(f"    {k:28s} {summary[k]:.4f}")
+    with open(out_dir / "summary.json", "w") as fh:
+        json.dump(summary, fh, indent=2)
+    with open(out_dir / "per_protein.json", "w") as fh:
+        json.dump(all_metrics, fh, indent=2)
+
+    if save_samples:
+        L_max = max(len(s) for s in saved_valid)
+        N = len(saved_preds)
+        coords = np.zeros((N, K, L_max, 3), dtype=np.float32)
+        valid_arr = np.zeros((N, L_max), dtype=np.float32)
+        true_arr = np.zeros((N, L_max, 3), dtype=np.float32)
+        lddt_arr = np.zeros((N, K, L_max), dtype=np.float32)
+        rmsf_arr = np.zeros((N, L_max), dtype=np.float32)
+        tm_arr = np.zeros((N, K), dtype=np.float32)
+        for i in range(N):
+            L = saved_preds[i].shape[1]
+            coords[i, :, :L] = saved_preds[i]
+            valid_arr[i, :L] = saved_valid[i]
+            true_arr[i, :L] = saved_true[i]
+            lddt_arr[i, :, :L] = saved_lddt[i]
+            rmsf_arr[i, :L] = saved_rmsf[i]
+            tm_arr[i] = saved_tm[i]
+        np.savez_compressed(
+            out_dir / "samples.npz", coords=coords, valid=valid_arr,
+            true=true_arr, lddt=lddt_arr, rmsf=rmsf_arr, tm=tm_arr,
+            medoid=np.asarray(saved_medoid, dtype=np.int32),
+            ids=np.array([m["id"] for m in all_metrics]),
+            chains=np.array([m["chain"] for m in all_metrics]),
+            lengths=np.array([m["length"] for m in all_metrics]),
+            checkpoint=str(ckpt_path))
+        print(f"[EVAL] saved {out_dir / 'samples.npz'}")
+
+    if viz_indices:
+        viz_dir = out_dir / "viz"
+        viz_dir.mkdir(parents=True, exist_ok=True)
+        for idx in sorted(viz_indices):
+            m, samples_full, true, v, extras = viz_payload[idx]
+            stem = Path(str(m["id"])).stem
+            path = viz_dir / f"{idx:03d}_{stem}_{m['chain']}.html"
+            write_protein_html(
+                path, np.stack(samples_full), true, v,
+                lddt=extras["lddt"], rmsf=extras["rmsf"],
+                medoid=extras["medoid"],
+                title=(f"{m['id']} chain {m['chain']}  L={m['length']}  "
+                       f"TM={m['tm_mean']:.3f}"))
+        print(f"[EVAL] wrote {len(viz_indices)} visualizations -> {viz_dir}")
+    print(f"[EVAL] saved summary + per_protein.json to {out_dir}")
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--checkpoint", default=None)
+    parser.add_argument("--num-samples", type=int, default=None)
+    parser.add_argument("--sampler", default=None, choices=["sde", "ode"])
+    parser.add_argument("--tau", type=float, default=None)
+    parser.add_argument("--sample-steps", type=int, default=None)
+    parser.add_argument("--split", default=None)
+    parser.add_argument("--max-proteins", type=int, default=None)
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--save-samples", action="store_true")
+    parser.add_argument("--viz-proteins", type=int, default=None)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    evaluate(cfg, checkpoint_path=args.checkpoint,
+             num_samples=args.num_samples, sampler=args.sampler,
+             tau=args.tau, sample_steps=args.sample_steps,
+             max_proteins=args.max_proteins, output_dir=args.output_dir,
+             save_samples=args.save_samples, split=args.split,
+             visualize_proteins=args.viz_proteins)
+
+
+if __name__ == "__main__":
+    main()

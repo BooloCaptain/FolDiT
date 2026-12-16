@@ -1,0 +1,197 @@
+"""Typed YAML configuration. Unknown keys are rejected."""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+import yaml
+
+
+@dataclass
+class DataConfig:
+    dataset_dir: str = "data/proteinflow_20230102_stable"
+    train_split: str = "train"
+    val_split: str = "valid"
+    eval_split: str = ""
+    min_len: int = 30
+    max_len: int = 128
+    monomers_only: bool = True
+    max_missing_frac: float = 0.10
+    min_bond_len: float = 2.0
+    max_bond_len: float = 4.5
+    coord_scale: float = 10.0
+    pad_multiple: int = 32
+    num_workers: int = 2
+    pin_memory: bool = True
+    crop_len: Optional[int] = None
+    cluster_balanced: bool = False
+    pool: str = ""
+    val_monomers_only: Optional[bool] = None
+    val_max_len: Optional[int] = None
+    val_crop_len: Optional[int] = None
+    parsed_dir: str = "data/parsed"
+    val_max_proteins: int = 32
+    pad_to_max_len: bool = False
+
+
+@dataclass
+class CacheConfig:
+    enabled: bool = True
+    dir: str = "data/esm2_3b_cache"
+    min_free_gb: float = 8.0
+    split: str = ""
+    # Release memmap pages after each read. Without this the guest page cache
+    # grows to the size of the cache file (77 GB here), which WSL does not
+    # return to the host and eventually OOMs the VM.
+    drop_pages: bool = True
+
+
+@dataclass
+class ModelConfig:
+    d_model: int = 384
+    n_layers: int = 8
+    n_heads: int = 12
+    ffn_mult: float = 2.667
+    dropout: float = 0.0
+    rope_base: float = 10000.0
+    n_freqs: int = 16
+    use_pair_bias: bool = False
+    rbf_bins: int = 20
+    rbf_max_dist: float = 30.0
+    rel_sep_clamp: int = 32
+    pair_hidden: int = 64
+    use_qk_norm: bool = False
+    use_chiral_pair_bias: bool = True
+    use_chiral_1d: bool = True
+    esm_dim: int = 1280
+    esm_dropout: float = 0.0
+
+
+@dataclass
+class FlowConfig:
+    t_dist: str = "logit_normal"
+    t_unif_mix: float = 0.02
+    t_logit_mu: float = 0.8
+    t_logit_sigma: float = 1.7
+    t_beta_a: float = 1.9
+    t_beta_b: float = 1.0
+    t_eps: float = 1e-4
+    use_rigid_align: bool = False
+    lambda_lddt: float = 1.0
+    lddt_schedule: str = "simplefold_finetune"
+    lambda_chiral: float = 2.0
+    chiral_schedule: str = "t"
+    lddt_cutoff: float = 15.0
+    lddt_thresholds: List[float] = field(
+        default_factory=lambda: [0.5, 1.0, 2.0, 4.0])
+    sampler: str = "sde"
+    sample_steps: int = 200
+    tau: float = 0.01
+    sde_eta: float = 0.05
+    sde_w_scale: float = 1.0
+    val_sample_steps: int = 100
+    eval_sample_steps: int = 200
+
+
+@dataclass
+class TrainConfig:
+    seed: int = 42
+    total_steps: int = 100000
+    warmup_steps: int = 1000
+    lr: float = 1e-4
+    weight_decay: float = 1e-2
+    grad_clip: float = 1.0
+    ema_decay: float = 0.999
+    min_lr_ratio: float = 0.05
+    batch_size: int = 8
+    num_copies: int = 8
+    amp: bool = True
+    log_interval: int = 10
+    val_interval: int = 500
+    checkpoint_interval: int = 500
+    keep_checkpoints: int = 0
+    best_metric: str = "val_tm"
+    output_dir: str = "runs/baseline"
+    resume: bool = False
+    compile: bool = False
+
+
+@dataclass
+class EvalConfig:
+    checkpoint_path: str = ""
+    num_samples: int = 5
+    sampler: str = ""
+    tau: float = -1.0
+    output_dir: str = ""
+    max_proteins: Optional[int] = None
+    visualize_proteins: int = 5
+
+
+@dataclass
+class Config:
+    device: str = "cuda"
+    data: DataConfig = field(default_factory=DataConfig)
+    cache: CacheConfig = field(default_factory=CacheConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    flow: FlowConfig = field(default_factory=FlowConfig)
+    training: TrainConfig = field(default_factory=TrainConfig)
+    evaluation: EvalConfig = field(default_factory=EvalConfig)
+
+    def __post_init__(self) -> None:
+        if self.flow.t_dist not in ("logit_normal", "beta"):
+            raise ValueError("flow.t_dist must be 'logit_normal' or 'beta'")
+        if self.flow.lddt_schedule not in (
+                "constant", "simplefold_finetune", "t_squared"):
+            raise ValueError("invalid flow.lddt_schedule")
+        if self.flow.chiral_schedule not in ("t", "constant", "t_squared"):
+            raise ValueError("invalid flow.chiral_schedule")
+        if self.flow.sampler not in ("sde", "ode"):
+            raise ValueError("flow.sampler must be 'sde' or 'ode'")
+        if self.training.best_metric != "val_tm":
+            raise ValueError("training.best_metric must be 'val_tm'")
+
+
+_SECTION_TYPES = {
+    "data": DataConfig,
+    "cache": CacheConfig,
+    "model": ModelConfig,
+    "flow": FlowConfig,
+    "training": TrainConfig,
+    "evaluation": EvalConfig,
+}
+
+
+def _build_section(cls: type, raw: Dict[str, Any], name: str) -> Any:
+    valid = {f.name for f in dataclasses.fields(cls)}
+    unknown = set(raw) - valid
+    if unknown:
+        raise ValueError(
+            f"Unknown config key(s) in section '{name}': {sorted(unknown)}")
+    return cls(**raw)
+
+
+def load_config(path: Union[str, Path]) -> Config:
+    with open(path) as fh:
+        raw = yaml.safe_load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config {path} must map onto sections.")
+    cfg = Config()
+    for name, section in raw.items():
+        if name == "device":
+            cfg.device = str(section)
+            continue
+        if name not in _SECTION_TYPES:
+            raise ValueError(
+                f"Unknown config section '{name}': {sorted(_SECTION_TYPES)}")
+        setattr(cfg, name, _build_section(_SECTION_TYPES[name], section, name))
+    if cfg.training.compile and "pad_to_max_len" not in raw.get("data", {}):
+        cfg.data.pad_to_max_len = True
+    return cfg
+
+
+def save_config(cfg: Config, path: Union[str, Path]) -> None:
+    with open(path, "w") as fh:
+        yaml.safe_dump(dataclasses.asdict(cfg), fh, sort_keys=False)
