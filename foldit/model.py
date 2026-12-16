@@ -109,11 +109,10 @@ class DiTBlock(nn.Module):
             q, k = self.qk_norm(q), self.qk_norm(k)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if attn_bias is None:
-            key_pad = valid <= 0
+            valid_bool = valid > 0
             eye = torch.eye(L, device=h.device, dtype=torch.bool)
-            pad_q = valid <= 0
-            mask = key_pad[:, None, :] & ~(pad_q[:, :, None] & eye[None])
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None])
+            allow = valid_bool[:, None, :] | ((~valid_bool)[:, :, None] & eye[None])
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=allow[:, None])
         else:
             out = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=attn_bias.to(q.dtype))
@@ -337,10 +336,11 @@ class MiniSimpleFoldDiT(nn.Module):
         shift, scale = self.ada_out(t_emb).chunk(2, dim=-1)
         h = self.norm_out(h) * (1.0 + scale[:, None, :]) + shift[:, None, :]
         latents = h * valid[..., None]
-        velocity = self.vel_head(h) * valid[..., None]
-        denom = valid.sum(dim=1).clamp(min=1.0)
-        mean_v = (velocity.sum(dim=1) / denom[:, None])[:, None, :]
-        velocity = (velocity - mean_v) * valid[..., None]
+        with torch.autocast(device_type=device.type, enabled=False):
+            v_mask = valid.float()[..., None]
+            velocity = self.vel_head(h.float()) * v_mask
+            denom = v_mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+            velocity = (velocity - velocity.sum(dim=1, keepdim=True) / denom) * v_mask
         return {"velocity": velocity, "latents": latents}
 
 
