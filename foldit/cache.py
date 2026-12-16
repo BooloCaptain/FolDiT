@@ -285,7 +285,6 @@ def extract_pool(embedder: ProteinEmbedder, cfg, split: str,
     lengths = [ds.get_length(idx) for _, idx in todo]
     batches = _pack_batches(lengths, max_batch_tokens, max_attn_elems)
     t0, last_log = time.time(), time.time()
-    start_done = len(writer)
     for batch in batches:
         seqs = [ds.sequence(todo[i][1]) for i in batch]
         shas = [todo[i][0] for i in batch]
@@ -296,9 +295,8 @@ def extract_pool(embedder: ProteinEmbedder, cfg, split: str,
             done = len(writer)
             elapsed = time.time() - t0
             frac = 100.0 * done / max(total, 1)
-            eta = elapsed * (total - done) / max(done - start_done, 1)
             print(f"[CACHE] pool '{pool}': {done}/{total} unique "
-                  f"({frac:.1f}%), {elapsed:.0f}s elapsed, ETA {eta:.0f}s")
+                  f"({frac:.1f}%), {elapsed:.0f}s elapsed")
             last_log = time.time()
         if device.type == "cuda":
             torch.cuda.empty_cache()
