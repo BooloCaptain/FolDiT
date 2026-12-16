@@ -48,7 +48,6 @@ class CacheConfig:
     enabled: bool = True
     dir: str = "data/esm2_3b_cache"
     min_free_gb: float = 8.0
-    split: str = ""
     # Release memmap pages after each read. Without this the guest page cache
     # grows to the size of the cache file (77 GB here), which WSL does not
     # return to the host and eventually OOMs the VM.
@@ -163,6 +162,22 @@ class Config:
             raise ValueError("flow.sampler must be 'sde' or 'ode'")
         if self.training.best_metric != "val_tm":
             raise ValueError("training.best_metric must be 'val_tm'")
+
+
+def resolve_split_filters(cfg: Config, split: str) -> Dict[str, Any]:
+    """Effective dataset filters for ``split`` (shared by data + cache)."""
+    d = cfg.data
+    max_len = int(d.max_len)
+    monomers_only = bool(d.monomers_only)
+    if split == d.val_split:
+        if d.val_monomers_only is not None:
+            monomers_only = bool(d.val_monomers_only)
+        if d.val_max_len is not None:
+            max_len = int(d.val_max_len)
+    return {"monomers_only": monomers_only,
+            "min_len": int(d.min_len),
+            "max_len": max_len,
+            "max_missing_frac": float(d.max_missing_frac)}
 
 
 _SECTION_TYPES = {

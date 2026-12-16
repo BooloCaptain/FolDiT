@@ -13,8 +13,9 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 
-from .cache import (DedupESMCacheReader, open_cache_reader,
-                    pool_name_for_split, sequence_checksum)
+from .cache import (DedupESMCacheReader, cache_pool_name,
+                    cache_signature_hash, open_cache_reader,
+                    sequence_checksum)
 from .config import DEFAULT_CONFIG_PATH, Config, load_config, save_config
 from .data import (ProteinFlowMonomerDataset, build_train_loader,
                    build_val_loader)
@@ -192,10 +193,6 @@ def save_snapshot(path, model, ema, step: int, val_tm: float) -> None:
                 "step": int(step), "val_tm": float(val_tm)}, path)
 
 
-def cache_pool_name(cfg: Config, split: str) -> str:
-    return pool_name_for_split(cfg, split)
-
-
 def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
                  cache_dir: Optional[str] = None) -> ProteinFlowMonomerDataset:
     if not cfg.cache.enabled:
@@ -208,6 +205,15 @@ def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
                                                        "drop_pages", True)))
     if not isinstance(reader, DedupESMCacheReader):
         raise RuntimeError("Expected a deduplicated ESM cache.")
+    expected_sig = cache_signature_hash(cfg, split)
+    stored_sig = reader.meta.get("signature")
+    if stored_sig != expected_sig:
+        raise ValueError(
+            f"ESM cache '{name}' does not match config for split '{split}': "
+            f"expected signature {expected_sig[:8]}, found "
+            f"{str(stored_sig)[:8] if stored_sig else 'none'}. Re-extract "
+            f"with `python -m foldit.cache --config <config> --split "
+            f"{split} --overwrite`.")
     missing = [i for i in range(len(dataset))
                if sequence_checksum(dataset.sequence(i)) not in reader]
     if missing:

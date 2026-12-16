@@ -16,7 +16,8 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 
-from .config import DEFAULT_CONFIG_PATH, load_config
+from .config import (DEFAULT_CONFIG_PATH, load_config,
+                     resolve_split_filters)
 
 EMBED_DIM = 2560
 REPR_LAYER = 36
@@ -309,19 +310,43 @@ def _pack_batches(lengths: List[int], max_batch_tokens: int,
     return batches
 
 
-def pool_name_for_split(cfg, split: str) -> str:
-    """Pool name used by training/eval for ``split``."""
-    if split == cfg.data.train_split:
-        return cfg.cache.split or split
-    return split
+def cache_signature(cfg, split: str) -> Dict:
+    """Canonical description of the config that determines cached rows."""
+    return {"format": CACHE_FORMAT, "model": ESM2_3B_NAME,
+            "layer": REPR_LAYER, "embed_dim": EMBED_DIM,
+            "split": split, **resolve_split_filters(cfg, split)}
 
 
-def extract_pool(model, cfg, split: str, pool: str, device: torch.device,
+def _signature_digest(sig: Dict) -> str:
+    blob = json.dumps(sig, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+def cache_signature_hash(cfg, split: str) -> str:
+    return _signature_digest(cache_signature(cfg, split))
+
+
+def cache_pool_name(cfg, split: str) -> str:
+    sig = cache_signature(cfg, split)
+    digest = _signature_digest(sig)[:8]
+    mono = "mono" if sig["monomers_only"] else "multi"
+    mf = f"{sig['max_missing_frac']:g}"
+    return (f"{split}_{mono}_L{sig['min_len']}-{sig['max_len']}"
+            f"_mf{mf}_{digest}")
+
+
+def extract_pool(model, cfg, split: str, pool: Optional[str] = None,
+                 device: Optional[torch.device] = None,
                  cache_dir: Optional[str] = None, overwrite: bool = False,
                  max_batch_tokens: int = 16384,
                  max_attn_elems: int = 20_000_000) -> None:
     from .data import ProteinFlowMonomerDataset
 
+    if pool is None:
+        pool = cache_pool_name(cfg, split)
+    if device is None:
+        device = torch.device(cfg.device if torch.cuda.is_available()
+                              or cfg.device == "cpu" else "cpu")
     ds = ProteinFlowMonomerDataset(cfg, split)
     if not len(ds):
         print(f"[CACHE] pool '{pool}': nothing to extract.")
@@ -368,10 +393,8 @@ def extract_pool(model, cfg, split: str, pool: str, device: torch.device,
             torch.cuda.empty_cache()
     writer.finalize(extra_meta={
         "split": split, "num_chains": len(ds),
-        "filters": {"monomers_only": bool(cfg.data.monomers_only),
-                    "min_len": int(cfg.data.min_len),
-                    "max_len": int(cfg.data.max_len),
-                    "max_missing_frac": float(cfg.data.max_missing_frac)}})
+        "filters": resolve_split_filters(cfg, split),
+        "signature": cache_signature_hash(cfg, split)})
     print(f"[CACHE] pool '{pool}' done: {total} unique "
           f"({time.time() - t0:.0f}s).")
 
@@ -379,27 +402,20 @@ def extract_pool(model, cfg, split: str, pool: str, device: torch.device,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
-    parser.add_argument("--pool", default=None,
-                        help="pool name (default: config cache.split for "
-                             "train split, else the split name)")
     parser.add_argument("--split", default=None,
-                        help="split or splits (default: train and val "
+                        help="split to extract (default: train and val "
                              "splits from config)")
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--max-batch-tokens", type=int, default=16384)
     args = parser.parse_args()
     cfg = load_config(args.config)
-    if args.split:
-        splits = [args.split]
-    elif args.pool:
-        splits = [cfg.data.train_split]
-    else:
-        splits = [cfg.data.train_split, cfg.data.val_split]
+    splits = ([args.split] if args.split else
+              [cfg.data.train_split, cfg.data.val_split])
     out_dir = args.cache_dir or cfg.cache.dir
     jobs = []
     for split in splits:
-        pool = args.pool or pool_name_for_split(cfg, split)
+        pool = cache_pool_name(cfg, split)
         if not args.overwrite and pool_exists(out_dir, pool):
             print(f"[CACHE] pool '{pool}' exists; skipping (use --overwrite).")
             continue
@@ -411,7 +427,7 @@ def main() -> None:
     print(f"[CACHE] loading frozen ESM-2 3B on {device} ...")
     model, _ = load_esm2_3b(device)
     for split, pool in jobs:
-        extract_pool(model, cfg, split, pool, device,
+        extract_pool(model, cfg, split, pool=pool, device=device,
                      cache_dir=args.cache_dir, overwrite=args.overwrite,
                      max_batch_tokens=args.max_batch_tokens)
 

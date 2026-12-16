@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from .cache import EMBED_DIM, DedupESMCacheReader, sequence_checksum
+from .config import resolve_split_filters
 
 BOND_MIN, BOND_MAX = 2.0, 4.5
 
@@ -43,18 +44,14 @@ class ProteinFlowMonomerDataset(Dataset):
         self.cfg = cfg
         self.split = split
         d = cfg.data
-        min_len, max_len = int(d.min_len), int(d.max_len)
-        monomers_only = bool(d.monomers_only)
+        filters = resolve_split_filters(cfg, split)
+        min_len, max_len = filters["min_len"], filters["max_len"]
+        monomers_only = filters["monomers_only"]
         crop_len = int(d.crop_len) if getattr(d, "crop_len", None) else 0
-        if split == d.val_split:
-            if d.val_monomers_only is not None:
-                monomers_only = bool(d.val_monomers_only)
-            if d.val_max_len is not None:
-                max_len = int(d.val_max_len)
-            if d.val_crop_len is not None:
-                crop_len = int(d.val_crop_len) or 0
+        if split == d.val_split and d.val_crop_len is not None:
+            crop_len = int(d.val_crop_len) or 0
         self.min_len, self.max_len = min_len, max_len
-        self.max_missing_frac = float(d.max_missing_frac)
+        self.max_missing_frac = filters["max_missing_frac"]
         self.monomers_only = monomers_only
         self.cache = cache_reader
         self.crop_len = crop_len

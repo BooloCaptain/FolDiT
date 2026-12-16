@@ -24,7 +24,6 @@ data:
 cache:
   enabled: true
   dir: data/esm2_3b_cache
-  split: pdb_crops_512
   drop_pages: true
 
 model:

@@ -23,8 +23,10 @@ The config covers:
   train/val split names, filtering, cropped training length, batching, and the
   `prepare_data` defaults (`prepare_splits`, `store_max_len`,
   `prepare_workers`).
-- **`cache`** — frozen ESM-2 embedding cache directory, train pool name
-  (`cache.split`), and page-cache eviction (`drop_pages`).
+- **`cache`** — frozen ESM-2 embedding cache directory and page-cache
+  eviction (`drop_pages`). Cache filenames are derived automatically from
+  the split, effective dataset filters, and ESM model info, so changing
+  filters cannot silently reuse an incompatible cache.
 - **`model`**, **`flow`**, **`training`** — architecture, flow-matching loss /
   sampling, optimizer, schedule, checkpoints, and `output_dir`.
 - **`evaluation`** — eval sampling settings, `checkpoint_path`, `split` (must
@@ -52,11 +54,13 @@ Reads `data.dataset_dir` and writes compact sidecar arrays
 python -m foldit.cache
 ```
 
-Extracts the configured train and validation splits into `cache.dir` using
-pool names `cache.split` for train and the split name for validation. This is a
-large, long-running step and needs the ESM-2 3B checkpoint (~GBs). On machines
-with limited system-disk space, point `TORCH_HOME` at a roomy drive so ESM
-weights are not downloaded to `~/.cache/torch`.
+Extracts the configured train and validation splits into `cache.dir`. Each
+cache file is named automatically from the split, effective filters, and ESM
+model info (for example `train_multi_L30-512_mf0.1_<hash>.bin`); extraction is
+resumable and skips pools that already exist. This is a large, long-running
+step and needs the ESM-2 3B checkpoint (~GBs). On machines with limited
+system-disk space, point `TORCH_HOME` at a roomy drive so ESM weights are not
+downloaded to `~/.cache/torch`.
 
 ### 3. Train
 
