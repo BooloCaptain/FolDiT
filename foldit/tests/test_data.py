@@ -30,6 +30,9 @@ def _cfg(tmp_path):
     cfg = make_cfg()
     cfg.data.parsed_dir = str(tmp_path / "parsed")
     cfg.data.min_len, cfg.data.max_len = 30, 128
+    # Mock-cache extraction writes only a few KB; do not gate it on host
+    # free-space thresholds in low-disk test environments.
+    cfg.cache.min_free_gb = 0.0
     return cfg
 
 
