@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from .config import Config, load_config
+from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .data import ProteinFlowMonomerDataset, collate_fn
 from .flow import per_residue_lddt, sample
 from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
@@ -25,6 +25,10 @@ from .visualize import select_indices, write_protein_html
 
 def load_model_from_checkpoint(cfg: Config, checkpoint_path: str,
                                device: torch.device) -> MiniSimpleFoldDiT:
+    if not Path(checkpoint_path).exists():
+        raise FileNotFoundError(
+            f"Checkpoint '{checkpoint_path}' not found. Run training first: "
+            f"python -m foldit.train --config <config>")
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = MiniSimpleFoldDiT(cfg)
     model.load_state_dict(strip_orig_mod(ckpt["model_state"]))
@@ -112,13 +116,15 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
              device: Optional[torch.device] = None,
              max_proteins: Optional[int] = None,
              output_dir: Optional[str] = None,
-             save_samples: bool = False,
+             save_samples: Optional[bool] = None,
              split: Optional[str] = None,
              visualize_proteins: Optional[int] = None,
              batch_size: int = 8) -> Dict:
     device = device or torch.device(
         cfg.device if torch.cuda.is_available() or cfg.device == "cpu"
         else "cpu")
+    if save_samples is None:
+        save_samples = bool(cfg.evaluation.save_samples)
     K = int(num_samples if num_samples is not None
             else cfg.evaluation.num_samples)
     sampler = sampler or (cfg.evaluation.sampler or cfg.flow.sampler)
@@ -126,7 +132,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
         cfg.evaluation.tau if cfg.evaluation.tau >= 0 else cfg.flow.tau)
     steps = int(sample_steps if sample_steps is not None
                 else cfg.flow.eval_sample_steps)
-    split = split or cfg.data.eval_split or cfg.data.val_split
+    split = (split or cfg.evaluation.split or cfg.data.eval_split
+             or cfg.data.val_split)
     ckpt_path = checkpoint_path or cfg.evaluation.checkpoint_path or str(
         Path(cfg.training.output_dir) / "best.pt")
     model = load_model_from_checkpoint(cfg, ckpt_path, device)
@@ -255,7 +262,7 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--sampler", default=None, choices=["sde", "ode"])
@@ -264,7 +271,9 @@ def main() -> None:
     parser.add_argument("--split", default=None)
     parser.add_argument("--max-proteins", type=int, default=None)
     parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--save-samples", action="store_true")
+    parser.add_argument("--save-samples",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="save samples.npz (default: evaluation.save_samples)")
     parser.add_argument("--viz-proteins", type=int, default=None)
     args = parser.parse_args()
     cfg = load_config(args.config)

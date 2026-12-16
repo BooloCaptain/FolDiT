@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
+from .config import DEFAULT_CONFIG_PATH, load_config
 from .metrics import calculate_tm_score, kabsch_align, rmsd_after_alignment
 
 
@@ -256,19 +257,49 @@ def write_samples(npz_path, output_dir, *, max_proteins=5) -> List[Path]:
     return paths
 
 
+def resolve_samples_path(cfg, samples: Optional[str] = None) -> Path:
+    """Resolve samples.npz from CLI arg, config, or newest eval run."""
+    if samples:
+        path = Path(samples)
+        return path / "samples.npz" if path.is_dir() else path
+    if cfg.evaluation.samples_path:
+        path = Path(cfg.evaluation.samples_path)
+        return path / "samples.npz" if path.is_dir() else path
+    if cfg.evaluation.output_dir:
+        return Path(cfg.evaluation.output_dir) / "samples.npz"
+    run_dir = Path(cfg.training.output_dir)
+    candidates = sorted(run_dir.glob("eval_*/samples.npz"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError(
+        f"No samples.npz found under '{run_dir}/eval_*/'. Run "
+        f"`python -m foldit.evaluate --save-samples` first or pass "
+        f"--samples / path via evaluation.samples_path.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--samples", required=True,
-                        help="samples.npz path or directory containing it")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--samples", default=None,
+                        help="samples.npz path or directory containing it "
+                             "(default: newest eval run from config)")
     parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--max-proteins", type=int, default=5,
-                        help="number of proteins to render (0 = all)")
+    parser.add_argument("--max-proteins", type=int, default=None,
+                        help="number of proteins to render, 0 = all "
+                             "(default: evaluation.visualize_proteins)")
     args = parser.parse_args()
-    samples = Path(args.samples)
-    if samples.is_dir():
-        samples = samples / "samples.npz"
-    out = Path(args.output_dir) if args.output_dir else samples.parent / "viz"
-    paths = write_samples(samples, out, max_proteins=args.max_proteins)
+    cfg = load_config(args.config)
+    samples = resolve_samples_path(cfg, args.samples)
+    if not samples.exists():
+        raise FileNotFoundError(
+            f"Samples file '{samples}' not found. Run "
+            f"`python -m foldit.evaluate --save-samples` first.")
+    max_proteins = (args.max_proteins if args.max_proteins is not None
+                    else int(cfg.evaluation.visualize_proteins))
+    out = (Path(args.output_dir) if args.output_dir
+           else samples.parent / "viz")
+    paths = write_samples(samples, out, max_proteins=max_proteins)
     print(f"[VIZ] wrote {len(paths)} files to {out}")
 
 

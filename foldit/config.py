@@ -9,6 +9,9 @@ from typing import Any, Dict, List, Optional, Union
 
 import yaml
 
+# Default config used by CLI entry points when --config is omitted.
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "baseline.yaml"
+
 
 @dataclass
 class DataConfig:
@@ -28,11 +31,14 @@ class DataConfig:
     pin_memory: bool = True
     crop_len: Optional[int] = None
     cluster_balanced: bool = False
-    pool: str = ""
     val_monomers_only: Optional[bool] = None
     val_max_len: Optional[int] = None
     val_crop_len: Optional[int] = None
     parsed_dir: str = "data/parsed"
+    # prepare_data defaults. ``store_max_len=None`` means use ``max_len``.
+    store_max_len: Optional[int] = None
+    prepare_splits: List[str] = field(default_factory=list)
+    prepare_workers: int = 8
     val_max_proteins: int = 32
     pad_to_max_len: bool = False
 
@@ -122,12 +128,17 @@ class TrainConfig:
 @dataclass
 class EvalConfig:
     checkpoint_path: str = ""
+    split: str = ""
     num_samples: int = 5
     sampler: str = ""
     tau: float = -1.0
     output_dir: str = ""
     max_proteins: Optional[int] = None
     visualize_proteins: int = 5
+    save_samples: bool = False
+    # Empty = use evaluation.output_dir, else the newest eval_*/samples.npz
+    # under training.output_dir.
+    samples_path: str = ""
 
 
 @dataclass

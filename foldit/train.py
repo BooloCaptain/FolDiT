@@ -13,8 +13,9 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 
-from .cache import DedupESMCacheReader, open_cache_reader, sequence_checksum
-from .config import Config, load_config, save_config
+from .cache import (DedupESMCacheReader, open_cache_reader,
+                    pool_name_for_split, sequence_checksum)
+from .config import DEFAULT_CONFIG_PATH, Config, load_config, save_config
 from .data import (ProteinFlowMonomerDataset, build_train_loader,
                    build_val_loader)
 from .flow import build_multicopy_batch, sample, training_step
@@ -192,15 +193,15 @@ def save_snapshot(path, model, ema, step: int, val_tm: float) -> None:
 
 
 def cache_pool_name(cfg: Config, split: str) -> str:
-    if split == cfg.data.train_split:
-        return cfg.cache.split or split
-    return split
+    return pool_name_for_split(cfg, split)
 
 
 def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
                  cache_dir: Optional[str] = None) -> ProteinFlowMonomerDataset:
     if not cfg.cache.enabled:
-        raise RuntimeError("ESM cache required; see cache module.")
+        raise RuntimeError(
+            "ESM cache is disabled in config; set cache.enabled: true and "
+            "extract it with `python -m foldit.cache`.")
     name = cache_pool_name(cfg, split)
     reader = open_cache_reader(cache_dir or cfg.cache.dir, name,
                                drop_pages=bool(getattr(cfg.cache,
@@ -408,7 +409,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--output-dir", default=None)

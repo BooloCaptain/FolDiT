@@ -65,7 +65,8 @@ class ProteinFlowMonomerDataset(Dataset):
         if not meta_path.exists():
             raise FileNotFoundError(
                 f"Missing parsed sidecar {meta_path}. Run "
-                f"python -m foldit.prepare_data")
+                f"`python -m foldit.prepare_data --config <config>` (or no "
+                f"arguments to use the default config).")
         with open(meta_path) as fh:
             meta = json.load(fh)
         if meta.get("format") != "mini-simplefold-parsed-sidecar-v1":

@@ -9,9 +9,11 @@ import pickle
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 import numpy as np
+
+from .config import DEFAULT_CONFIG_PATH, Config, load_config
 
 CA_IDX = 2
 BOND_MIN, BOND_MAX = 2.0, 4.5
@@ -141,18 +143,37 @@ def prepare_split(dataset_dir: str, split: str, parsed_dir: str,
     return out_dir
 
 
+def resolve_prepare_splits(cfg: Config) -> List[str]:
+    if cfg.data.prepare_splits:
+        return list(cfg.data.prepare_splits)
+    splits = [cfg.data.train_split, cfg.data.val_split]
+    if "test" not in splits:
+        splits.append("test")
+    return splits
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-dir",
-                        default="data/proteinflow_20230102_stable")
-    parser.add_argument("--splits", nargs="*", default=["train", "valid", "test"])
-    parser.add_argument("--parsed-dir", default="data/parsed")
-    parser.add_argument("--store-max-len", type=int, default=256)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--dataset-dir", default=None)
+    parser.add_argument("--splits", nargs="*", default=None)
+    parser.add_argument("--parsed-dir", default=None)
+    parser.add_argument("--store-max-len", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
     args = parser.parse_args()
-    for split in args.splits:
-        prepare_split(args.dataset_dir, split, args.parsed_dir,
-                      store_max_len=args.store_max_len, workers=args.workers)
+    cfg = load_config(args.config)
+    dataset_dir = args.dataset_dir or cfg.data.dataset_dir
+    parsed_dir = args.parsed_dir or cfg.data.parsed_dir
+    splits = list(args.splits) if args.splits else resolve_prepare_splits(cfg)
+    store_max_len = (args.store_max_len if args.store_max_len is not None
+                     else (cfg.data.store_max_len
+                           if cfg.data.store_max_len is not None
+                           else cfg.data.max_len))
+    workers = (args.workers if args.workers is not None
+               else cfg.data.prepare_workers)
+    for split in splits:
+        prepare_split(dataset_dir, split, parsed_dir,
+                      store_max_len=store_max_len, workers=workers)
 
 
 if __name__ == "__main__":
