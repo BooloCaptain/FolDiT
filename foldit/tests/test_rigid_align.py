@@ -91,12 +91,9 @@ def test_kabsch_arbitrary_atom_layout():
 def test_training_step_rigid_align_finite_grads():
     torch.manual_seed(0)
     cfg = Config()
-    cfg.flow.use_rigid_align = True
-    cfg.flow.lambda_chiral = 0.5
-    cfg.model.use_pair_bias = False
-    cfg.model.use_chiral_1d = False
     cfg.model.d_model = 64
-    cfg.model.n_layers = 2
+    cfg.model.n_enc_layers = 2
+    cfg.model.n_dec_layers = 2
     cfg.model.n_heads = 4
     cfg.training.num_copies = 2
     model = MiniSimpleFoldDiT(cfg)
@@ -105,8 +102,7 @@ def test_training_step_rigid_align_finite_grads():
     valid = torch.ones(B_p, L)
     esm = torch.randn(B_p, L, esm_dim_for(cfg))
     mc = build_multicopy_batch(model, coords, valid, esm, cfg)
-    seg = torch.zeros(B_p, L, dtype=torch.long)
-    out = training_step(model, mc, coords, seg, cfg)
+    out = training_step(model, mc, cfg)
     out["loss"].backward()
     assert torch.isfinite(out["loss"]) and torch.isfinite(out["loss_vel"])
     for p in model.parameters():

@@ -21,7 +21,7 @@ def test_batched_k_sampling_finite():
     esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16).to(device)
     valid = torch.ones(B, L, device=device)
     valid[0, -4:] = 0
-    tokens = model.project_esm(esm)
+    tokens = model.encode_sequence(esm, valid)
     for sampler in ("ode", "sde"):
         out = sample(model, tokens, valid, cfg, num_samples=4,
                      sampler=sampler, steps=10)

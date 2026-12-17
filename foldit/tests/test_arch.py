@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from foldit.flow import build_multicopy_batch, training_step
-from foldit.model import MiniSimpleFoldDiT
+from foldit.model import DiTBlock, MiniSimpleFoldDiT, QKNorm, SeqEncoderBlock
 
 from conftest import esm_dim_for, make_cfg
 
 
-@pytest.mark.parametrize("pair_bias", [False, True])
-def test_no_nan_and_gradient_cascade(pair_bias, mixed_batch):
-    cfg = make_cfg(use_pair_bias=pair_bias)
+def test_no_nan_and_gradient_cascade(mixed_batch):
+    cfg = make_cfg()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(0)
     model = MiniSimpleFoldDiT(cfg).to(device).train()
@@ -23,10 +21,9 @@ def test_no_nan_and_gradient_cascade(pair_bias, mixed_batch):
     esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16).to(device)
     coords = batch["coords"].to(device)
     valid = batch["mask_1d"].to(device)
-    seg = batch["segment_ids"].to(device)
     for step in range(4):
         mc = build_multicopy_batch(model, coords, valid, esm, cfg)
-        out = training_step(model, mc, coords, seg, cfg)
+        out = training_step(model, mc, cfg)
         assert torch.isfinite(out["loss"]).all()
         opt.zero_grad(set_to_none=True)
         out["loss"].backward()
@@ -37,14 +34,13 @@ def test_no_nan_and_gradient_cascade(pair_bias, mixed_batch):
         assert p.grad is not None and p.grad.abs().sum() > 0, name
 
 
-@pytest.mark.parametrize("pair_bias", [False, True])
-def test_padded_rows_exactly_zero(pair_bias, mixed_batch):
-    cfg = make_cfg(use_pair_bias=pair_bias)
+def test_padded_rows_exactly_zero(mixed_batch):
+    cfg = make_cfg()
     torch.manual_seed(0)
     model = MiniSimpleFoldDiT(cfg).eval()
     B, L = mixed_batch["coords"].shape[:2]
     esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
-    tokens = model.project_esm(esm)
+    tokens = model.encode_sequence(esm, mixed_batch["mask_1d"])
     out = model(tokens, torch.randn(B, L, 3), torch.rand(B) * 0.9 + 0.05,
                 mixed_batch["mask_1d"])
     pad = mixed_batch["mask_1d"] <= 0
@@ -52,9 +48,13 @@ def test_padded_rows_exactly_zero(pair_bias, mixed_batch):
     assert (out["latents"][pad] == 0).all()
 
 
-def test_pair_bias_param_delta():
-    m_off = MiniSimpleFoldDiT(make_cfg(use_pair_bias=False))
-    m_on = MiniSimpleFoldDiT(make_cfg(use_pair_bias=True))
-    n_off = sum(p.numel() for p in m_off.parameters())
-    n_on = sum(p.numel() for p in m_on.parameters())
-    assert n_on - n_off == sum(p.numel() for p in m_on.pair_bias.parameters())
+def test_always_encoder_decoder_with_qk_norm():
+    cfg = make_cfg()
+    model = MiniSimpleFoldDiT(cfg)
+    assert len(model.enc_blocks) == cfg.model.n_enc_layers
+    assert len(model.blocks) == cfg.model.n_dec_layers
+    assert all(isinstance(b, SeqEncoderBlock) for b in model.enc_blocks)
+    assert all(isinstance(b, DiTBlock) for b in model.blocks)
+    blocks = list(model.enc_blocks) + list(model.blocks)
+    assert all(isinstance(b.qk_norm, QKNorm) for b in blocks)
+    assert model.in_proj.in_features == 2 * cfg.model.d_model

@@ -18,12 +18,12 @@ from foldit.data import collate_fn  # noqa: E402
 from foldit.embedders import resolve_embedder_spec  # noqa: E402
 
 
-def make_cfg(use_pair_bias: bool = False, **flow_overrides) -> Config:
+def make_cfg(**flow_overrides) -> Config:
     cfg = Config()
     cfg.model.d_model = 64
-    cfg.model.n_layers = 2
+    cfg.model.n_enc_layers = 2
+    cfg.model.n_dec_layers = 2
     cfg.model.n_heads = 4
-    cfg.model.use_pair_bias = use_pair_bias
     cfg.data.max_len = 48
     cfg.data.pad_multiple = 16
     cfg.training.batch_size = 4
@@ -71,11 +71,6 @@ def make_batch(lengths: List[int], gaps: Dict[int, int] = None,
 @pytest.fixture(scope="session")
 def tiny_cfg() -> Config:
     return make_cfg()
-
-
-@pytest.fixture(scope="session")
-def tiny_cfg_pairbias() -> Config:
-    return make_cfg(use_pair_bias=True)
 
 
 @pytest.fixture(scope="session")

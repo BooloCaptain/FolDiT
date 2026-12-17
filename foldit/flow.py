@@ -6,9 +6,8 @@ import math
 from typing import Dict, Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 
-from .model import MiniSimpleFoldDiT, stride_chirality, CHIRAL_STRIDES
+from .model import MiniSimpleFoldDiT
 
 
 def random_proper_rotation(B: int, device, dtype: torch.dtype = torch.float32,
@@ -79,17 +78,8 @@ def sample_timesteps(B: int, device, cfg,
                      ) -> torch.Tensor:
     fl = cfg.flow
     u = torch.rand(B, device=device, generator=generator)
-    if fl.t_dist == "logit_normal":
-        z = torch.randn(B, device=device, generator=generator)
-        core = torch.sigmoid(fl.t_logit_mu + fl.t_logit_sigma * z)
-    else:
-        x = torch._standard_gamma(
-            torch.full((B,), float(fl.t_beta_a), device=device),
-            generator=generator)
-        y = torch._standard_gamma(
-            torch.full((B,), float(fl.t_beta_b), device=device),
-            generator=generator)
-        core = x / (x + y)
+    z = torch.randn(B, device=device, generator=generator)
+    core = torch.sigmoid(fl.t_logit_mu + fl.t_logit_sigma * z)
     use_unif = torch.rand(B, device=device, generator=generator) < fl.t_unif_mix
     t = torch.where(use_unif, u, core)
     return t.clamp(fl.t_eps, 1.0 - fl.t_eps).float()
@@ -153,37 +143,6 @@ def per_residue_lddt(pred_coords: torch.Tensor, true_coords: torch.Tensor,
     return masked_mean(score, pair_valid, dim=2) * valid
 
 
-def alpha_t_weight(t: torch.Tensor, mode: str) -> torch.Tensor:
-    t = t.float()
-    if mode == "constant":
-        return torch.ones_like(t)
-    if mode == "t_squared":
-        return t ** 2
-    return 1.0 + 8.0 * F.relu(t - 0.5)
-
-
-def chiral_t_weight(t: torch.Tensor, mode: str) -> torch.Tensor:
-    t = t.float()
-    if mode == "constant":
-        return torch.ones_like(t)
-    if mode == "t_squared":
-        return t ** 2
-    return t
-
-
-def chirality_loss(pred_coords: torch.Tensor, true_coords: torch.Tensor,
-                   valid: torch.Tensor,
-                   segment_ids: Optional[torch.Tensor],
-                   strides=CHIRAL_STRIDES) -> torch.Tensor:
-    losses = []
-    for k in strides:
-        c_pred, mask = stride_chirality(pred_coords, valid, segment_ids, k)
-        with torch.no_grad():
-            c_true, _ = stride_chirality(true_coords, valid, segment_ids, k)
-        losses.append(masked_mean((c_pred - c_true) ** 2, mask, dim=1))
-    return torch.stack(losses, dim=0).mean(dim=0)
-
-
 def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
                           valid: torch.Tensor, esm_emb: torch.Tensor, cfg,
                           generator: Optional[torch.Generator] = None
@@ -193,10 +152,14 @@ def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
     B_p, L, _ = coords.shape
     B_c = int(cfg.training.num_copies)
     B = B_p * B_c
+    use_amp = device.type == "cuda" and cfg.training.amp
     with torch.autocast(device_type=device.type, enabled=False):
         x1 = zero_com(torch.nan_to_num(coords.float()), valid)
         x1 = x1 / cfg.data.coord_scale
-        esm_tokens = model.project_esm(esm_emb).repeat_interleave(B_c, dim=0)
+        with torch.autocast(device_type=device.type,
+                            dtype=torch.bfloat16, enabled=use_amp):
+            enc = model.encode_sequence(esm_emb, valid)
+        esm_tokens = enc.repeat_interleave(B_c, dim=0)
         valid_exp = valid.float().repeat_interleave(B_c, dim=0)
         x1 = x1.repeat_interleave(B_c, dim=0)
         R = random_proper_rotation(B, device, generator=generator)
@@ -213,32 +176,25 @@ def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
 
 
 def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
-                  coords_ang: torch.Tensor, segment_ids: torch.Tensor, cfg,
-                  generator: Optional[torch.Generator] = None
-                  ) -> Dict[str, torch.Tensor]:
+                  cfg) -> Dict[str, torch.Tensor]:
     fl = cfg.flow
     device = batch["x_t"].device
-    B_c = int(cfg.training.num_copies)
     valid, t = batch["valid"], batch["t"]
-    seg_exp = (segment_ids.repeat_interleave(B_c, dim=0)
-               if segment_ids is not None else None)
     use_amp = device.type == "cuda" and cfg.training.amp
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                         enabled=use_amp):
-        out = model(batch["esm_tokens"], batch["x_t"], t, valid,
-                    segment_ids=seg_exp)
+        out = model(batch["esm_tokens"], batch["x_t"], t, valid)
     with torch.autocast(device_type=device.type, enabled=False):
         v_pred = out["velocity"].float()
         t_expand = t[:, None, None]
         x1_hat = batch["x_t"] + (1.0 - t_expand) * v_pred
-        if fl.use_rigid_align:
-            with torch.no_grad():
-                x1_aligned = kabsch_align_proper(batch["x1"], x1_hat.detach(),
-                                                 valid)
-            v_target = x1_aligned - batch["eps"].float()
-        else:
-            v_target = batch["v_target"]
+        with torch.no_grad():
+            x1_aligned = kabsch_align_proper(batch["x1"], x1_hat.detach(),
+                                             valid)
+        v_target = x1_aligned - batch["eps"].float()
         l_vel = velocity_mse_loss(v_pred, v_target, valid)
+        tw = t.float()
+        l_vel = l_vel * (tw ** 2 + (1.0 - tw) ** 2)
         pred_ang = x1_hat * cfg.data.coord_scale
         # Reuse the sanitized, zero-CoM, multi-copy target; raw coords may
         # contain NaNs on invalid (valid == 0) residues.
@@ -246,17 +202,10 @@ def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
         l_lddt = smooth_lddt_loss(pred_ang, true_ang, valid,
                                   cutoff=fl.lddt_cutoff,
                                   thresholds=tuple(fl.lddt_thresholds))
-        alpha = alpha_t_weight(t, fl.lddt_schedule)
-        total = l_vel + fl.lambda_lddt * alpha * l_lddt
+        total = l_vel + fl.lambda_lddt * l_lddt
         loss_dict = {"loss": total.mean(), "loss_vel": l_vel.mean().detach(),
                      "loss_lddt": l_lddt.mean().detach(),
                      "t_mean": t.mean().detach()}
-        if fl.lambda_chiral > 0.0:
-            l_chiral = chirality_loss(x1_hat, batch["x1"], valid, seg_exp)
-            total = total + fl.lambda_chiral * chiral_t_weight(
-                t, fl.chiral_schedule) * l_chiral
-            loss_dict["loss"] = total.mean()
-            loss_dict["loss_chiral"] = l_chiral.mean().detach()
     return loss_dict
 
 
@@ -280,8 +229,7 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
            valid: torch.Tensor, cfg, num_samples: int = 1,
            sampler: Optional[str] = None, tau: Optional[float] = None,
            steps: Optional[int] = None, eta: Optional[float] = None,
-           generator: Optional[torch.Generator] = None,
-           segment_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+           generator: Optional[torch.Generator] = None) -> torch.Tensor:
     """Batched K-sample generation -> [B, K, L, 3] Angstrom coordinates."""
     fl = cfg.flow
     device = esm_tokens.device
@@ -294,19 +242,17 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
     B = B_p * K
     tokens = esm_tokens.repeat_interleave(K, dim=0)
     valid_exp = valid.float().repeat_interleave(K, dim=0)
-    seg_exp = (segment_ids.repeat_interleave(K, dim=0)
-               if segment_ids is not None else None)
+    use_amp = device.type == "cuda" and cfg.training.amp
     with torch.autocast(device_type=device.type, enabled=False):
         x = zero_com(torch.randn(B, L, 3, device=device,
                                  generator=generator), valid_exp)
         grid = sampler_grid(K_steps, fl.t_eps, device=device)
-        use_amp = device.type == "cuda" and cfg.training.amp
         for k in range(K_steps):
             t_val = float(grid[k])
             t = torch.full((B,), t_val, device=device)
             with torch.autocast(device_type=device.type,
                                 dtype=torch.bfloat16, enabled=use_amp):
-                out = model(tokens, x, t, valid_exp, segment_ids=seg_exp)
+                out = model(tokens, x, t, valid_exp)
             v = out["velocity"].float()
             dt = float(grid[k + 1] - grid[k])
             if sampler == "ode" or k == K_steps - 1 or t_val >= 0.99:

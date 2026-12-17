@@ -21,9 +21,8 @@ class _OracleModel(torch.nn.Module):
     def __init__(self, x1):
         super().__init__()
         self.x1 = x1
-        self.use_pair_bias = False
 
-    def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
+    def forward(self, esm_tokens, x_t, t, valid):
         return {"velocity": (self.x1 - x_t) / (1.0 - t[:, None, None]).clamp(1e-6),
                 "latents": None}
 
@@ -127,7 +126,7 @@ def test_sde_w_zero_above_099(monkeypatch):
 
 def test_sde_recenters_com_after_every_step():
     class _ComAssertModel(_OracleModel):
-        def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
+        def forward(self, esm_tokens, x_t, t, valid):
             com = (x_t * valid[..., None]).sum(1) / valid.sum(1)[:, None]
             assert com.abs().max() < 1e-4
             return {"velocity": torch.full_like(x_t, 3.0), "latents": None}
