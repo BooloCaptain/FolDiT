@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from foldit.flow import build_multicopy_batch, training_step
+from foldit.flow import (build_multicopy_batch, kabsch_align_proper,
+                         training_step, velocity_mse_loss)
 from foldit.model import MiniSimpleFoldDiT, SeqEncoderBlock
 from foldit.train import (
     MuonAdamW, _CombinedScheduler, build_lr_scheduler, build_optimizer,
@@ -16,8 +17,6 @@ from conftest import esm_dim_for, make_batch, make_cfg
 
 def _encdec_cfg(dropout: float = 0.0):
     cfg = make_cfg()
-    cfg.model.n_enc_layers = 1
-    cfg.model.n_dec_layers = 1
     cfg.model.dropout = dropout
     return cfg
 
@@ -26,25 +25,24 @@ def _encdec_cfg(dropout: float = 0.0):
 def test_velocity_time_weight_changes_velocity_loss():
     batch = make_batch([16, 24], pad_multiple=16)
     B, L = batch["coords"].shape[:2]
-
-    def run(weighted: bool):
-        cfg = make_cfg()
-        cfg.flow.vel_time_weight = weighted
-        torch.manual_seed(0)
-        model = MiniSimpleFoldDiT(cfg).eval()
-        esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
-        mc = build_multicopy_batch(model, batch["coords"], batch["mask_1d"],
-                                   esm, cfg)
-        with torch.no_grad():
-            out = training_step(model, mc, batch["coords"],
-                                batch["segment_ids"], cfg)
-        return float(out["loss_vel"])
-
-    unweighted = run(False)
-    weighted = run(True)
-    assert unweighted == pytest.approx(unweighted)
-    assert weighted != unweighted
-    assert weighted < unweighted  # w(t) = t^2 + (1-t)^2 <= 1
+    cfg = make_cfg()
+    torch.manual_seed(0)
+    model = MiniSimpleFoldDiT(cfg).eval()
+    esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
+    mc = build_multicopy_batch(model, batch["coords"], batch["mask_1d"],
+                               esm, cfg)
+    with torch.no_grad():
+        out = training_step(model, mc, cfg)
+        v_pred = model(mc["esm_tokens"], mc["x_t"], mc["t"],
+                       mc["valid"])["velocity"].float()
+        t = mc["t"]
+        x1_hat = mc["x_t"] + (1.0 - t[:, None, None]) * v_pred
+        v_target = kabsch_align_proper(
+            mc["x1"], x1_hat.detach(), mc["valid"]) - mc["eps"].float()
+        l_unweighted = velocity_mse_loss(v_pred, v_target, mc["valid"])
+        l_weighted = l_unweighted * (t ** 2 + (1.0 - t) ** 2)
+    assert torch.allclose(out["loss_vel"], l_weighted.mean(), atol=1e-5)
+    assert float((l_weighted - l_unweighted).abs().max()) > 0.0
 
 
 # 2. Encoder-decoder split + MC-dropout readiness --------------------------
@@ -58,7 +56,8 @@ def test_encoder_decoder_encode_sequence_and_forward():
     enc = model.encode_sequence(esm, valid)
     assert enc.shape == (B, L, cfg.model.d_model)
     assert isinstance(model.enc_blocks[0], SeqEncoderBlock)
-    assert len(model.enc_blocks) == 1 and len(model.blocks) == 1
+    assert len(model.enc_blocks) == cfg.model.n_enc_layers
+    assert len(model.blocks) == cfg.model.n_dec_layers
     x_t = torch.randn(B, L, 3)
     t = torch.rand(B)
     out = model(enc, x_t, t, valid)
@@ -99,7 +98,7 @@ def test_encdec_multicopy_batch_and_training_step():
                                cfg)
     assert mc["esm_tokens"].shape == (
         B * cfg.training.num_copies, L, cfg.model.d_model)
-    out = training_step(model, mc, batch["coords"], batch["segment_ids"], cfg)
+    out = training_step(model, mc, cfg)
     assert torch.isfinite(out["loss"])
     out["loss"].backward()
     assert any(p.grad is not None for p in model.parameters())
@@ -108,8 +107,8 @@ def test_encdec_multicopy_batch_and_training_step():
 # 3. Muon + AdamW hybrid optimizer -----------------------------------------
 def test_muon_param_split_lr_and_step():
     cfg = make_cfg()
-    cfg.training.optimizer = "muon_adamw"
     cfg.training.muon_lr = 4e-4
+    cfg.training.adamw_lr = 2e-4
     cfg.training.weight_decay = 0.05
     model = MiniSimpleFoldDiT(cfg)
     opt = build_optimizer(model, cfg)
@@ -161,7 +160,6 @@ def test_muon_param_split_lr_and_step():
 
 def test_muon_with_encoder_decoder():
     cfg = _encdec_cfg()
-    cfg.training.optimizer = "muon_adamw"
     model = MiniSimpleFoldDiT(cfg)
     opt = build_optimizer(model, cfg)
     muon_ids = {id(p) for p in opt.muon.param_groups[0]["params"]}

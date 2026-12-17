@@ -18,7 +18,6 @@ class DataConfig:
     dataset_dir: str = "data/proteinflow_20230102_stable"
     train_split: str = "train"
     val_split: str = "valid"
-    eval_split: str = ""
     min_len: int = 30
     max_len: int = 128
     monomers_only: bool = True
@@ -64,40 +63,23 @@ class CacheConfig:
 @dataclass
 class ModelConfig:
     d_model: int = 384
-    n_layers: int = 8
     n_heads: int = 12
+    n_enc_layers: int = 5
+    n_dec_layers: int = 7
     ffn_mult: float = 2.667
     dropout: float = 0.0
     rope_base: float = 10000.0
     n_freqs: int = 16
-    use_pair_bias: bool = False
-    rbf_bins: int = 20
-    rbf_max_dist: float = 30.0
-    rel_sep_clamp: int = 32
-    pair_hidden: int = 64
-    use_qk_norm: bool = False
-    use_chiral_pair_bias: bool = True
-    use_chiral_1d: bool = True
     esm_dropout: float = 0.0
-    # SimpleFold2 encoder-decoder split (0 = unified trunk).
-    n_enc_layers: int = 0
-    n_dec_layers: int = 0
 
 
 @dataclass
 class FlowConfig:
-    t_dist: str = "logit_normal"
     t_unif_mix: float = 0.02
     t_logit_mu: float = 0.8
     t_logit_sigma: float = 1.7
-    t_beta_a: float = 1.9
-    t_beta_b: float = 1.0
     t_eps: float = 1e-4
-    use_rigid_align: bool = False
     lambda_lddt: float = 1.0
-    lddt_schedule: str = "simplefold_finetune"
-    lambda_chiral: float = 2.0
-    chiral_schedule: str = "t"
     lddt_cutoff: float = 15.0
     lddt_thresholds: List[float] = field(
         default_factory=lambda: [0.5, 1.0, 2.0, 4.0])
@@ -108,17 +90,6 @@ class FlowConfig:
     sde_w_scale: float = 1.0
     val_sample_steps: int = 100
     eval_sample_steps: int = 200
-    # AF3 variance-exploding EDM sampler (sampler: af3).
-    af3_s_max: float = 160.0
-    af3_s_min: float = 4e-4
-    af3_rho: float = 7.0
-    af3_gamma_0: float = 0.8
-    af3_gamma_min: float = 1.0
-    af3_noise_scale: float = 1.003
-    af3_step_scale: float = 1.5
-    af3_final_eta_one: bool = True
-    # SimpleFold2 velocity-MSE time weighting.
-    vel_time_weight: bool = False
 
 
 @dataclass
@@ -126,7 +97,6 @@ class TrainConfig:
     seed: int = 42
     total_steps: int = 100000
     warmup_steps: int = 1000
-    lr: float = 1e-4
     weight_decay: float = 1e-2
     grad_clip: float = 1.0
     ema_decay: float = 0.999
@@ -138,12 +108,11 @@ class TrainConfig:
     val_interval: int = 500
     checkpoint_interval: int = 500
     keep_checkpoints: int = 0
-    best_metric: str = "val_tm"
     output_dir: str = "runs/baseline"
     resume: bool = False
     compile: bool = False
-    optimizer: str = "adamw"
     muon_lr: float = 4e-4
+    adamw_lr: float = 2e-4
 
 
 @dataclass
@@ -173,23 +142,11 @@ class Config:
     evaluation: EvalConfig = field(default_factory=EvalConfig)
 
     def __post_init__(self) -> None:
-        if self.flow.t_dist not in ("logit_normal", "beta"):
-            raise ValueError("flow.t_dist must be 'logit_normal' or 'beta'")
-        if self.flow.lddt_schedule not in (
-                "constant", "simplefold_finetune", "t_squared"):
-            raise ValueError("invalid flow.lddt_schedule")
-        if self.flow.chiral_schedule not in ("t", "constant", "t_squared"):
-            raise ValueError("invalid flow.chiral_schedule")
-        if self.flow.sampler not in ("sde", "ode", "af3"):
-            raise ValueError("flow.sampler must be 'sde', 'ode' or 'af3'")
-        if self.training.best_metric != "val_tm":
-            raise ValueError("training.best_metric must be 'val_tm'")
-        if self.training.optimizer not in ("adamw", "muon_adamw"):
+        if self.flow.sampler not in ("sde", "ode"):
+            raise ValueError("flow.sampler must be 'sde' or 'ode'")
+        if self.model.n_enc_layers <= 0 or self.model.n_dec_layers <= 0:
             raise ValueError(
-                "training.optimizer must be 'adamw' or 'muon_adamw'")
-        if self.model.n_enc_layers > 0 and self.model.n_dec_layers <= 0:
-            raise ValueError(
-                "model.n_dec_layers must be > 0 when n_enc_layers > 0")
+                "model.n_enc_layers and model.n_dec_layers must be > 0")
 
 
 def resolve_split_filters(cfg: Config, split: str) -> Dict[str, Any]:

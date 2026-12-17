@@ -13,7 +13,7 @@ from foldit.flow import (
 )
 from foldit.model import DiTBlock, MiniSimpleFoldDiT, QKNorm, rope_cos_sin
 from foldit.train import (
-    EMA, TokenMeter, build_lr_scheduler, build_optimizer,
+    EMA, MuonAdamW, TokenMeter, build_lr_scheduler, build_optimizer,
     load_existing_snapshots, lr_multiplier_at, save_resume_checkpoint,
     save_step_snapshot,
 )
@@ -22,7 +22,7 @@ from conftest import esm_dim_for, make_batch, make_cfg
 
 
 def _dummy_model_ema():
-    model = torch.nn.Linear(2, 2)
+    model = MiniSimpleFoldDiT(make_cfg())
     return model, EMA(model, decay=0.9)
 
 
@@ -42,22 +42,22 @@ def test_sdpa_boolean_mask_keep_semantics():
     cos, sin = cos[None, None], sin[None, None]
 
     with torch.no_grad():
-        out = block(h, t_emb, None, valid, cos, sin)
+        out = block(h, t_emb, valid, cos, sin)
         assert torch.isfinite(out).all()
 
         h_valid = h.clone()
         h_valid[0, 1, 0] += 0.5
-        out_valid = block(h_valid, t_emb, None, valid, cos, sin)
+        out_valid = block(h_valid, t_emb, valid, cos, sin)
         assert (out_valid[0, 0] - out[0, 0]).abs().max() > 1e-4
 
         h_pad = h.clone()
         h_pad[0, 3, 0] += 0.5
-        out_pad = block(h_pad, t_emb, None, valid, cos, sin)
+        out_pad = block(h_pad, t_emb, valid, cos, sin)
         assert (out_pad[0, :2] - out[0, :2]).abs().max() < 1e-6
 
         # Fully unpadded sequence (zero padding tokens) remains finite.
         full_valid = torch.ones(B, L)
-        out_full = block(h, t_emb, None, full_valid, cos, sin)
+        out_full = block(h, t_emb, full_valid, cos, sin)
         assert torch.isfinite(out_full).all()
 
 
@@ -90,7 +90,6 @@ def test_velocity_fp32_and_zero_com_under_bf16_autocast():
 # 3. sample_timesteps true mixture distribution ----------------------------
 def test_sample_timesteps_true_mixture_tails():
     cfg = make_cfg()
-    cfg.flow.t_dist = "logit_normal"
     cfg.flow.t_unif_mix = 0.02
     cfg.flow.t_logit_mu = 0.2
     cfg.flow.t_logit_sigma = 1.4
@@ -134,10 +133,9 @@ def test_training_step_nan_resilience_on_invalid_residues():
     coords[valid == 0] = float("nan")
     B, L, _ = coords.shape
     esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
-    seg = batch["segment_ids"]
 
     mc = build_multicopy_batch(model, coords, valid, esm, cfg)
-    out = training_step(model, mc, coords, seg, cfg)
+    out = training_step(model, mc, cfg)
     assert torch.isfinite(out["loss"]).all()
     out["loss"].backward()
     for name, p in model.named_parameters():
@@ -274,26 +272,29 @@ def test_token_meter_decoupled_from_checkpoint(tmp_path):
     assert loaded["tokens_seen"] == sum(per_step)
 
 
-# 9. AdamW decay exclusion for 1D parameters ------------------------------
+# 9. Optimizer decay exclusion for 1D parameters ---------------------------
 def test_adamw_param_groups_split_decay():
     cfg = make_cfg()
     cfg.training.weight_decay = 0.05
-    cfg.model.use_qk_norm = True
     model = MiniSimpleFoldDiT(cfg)
     opt = build_optimizer(model, cfg)
-    assert len(opt.param_groups) == 2
-    decay_g, no_decay_g = opt.param_groups
+    assert isinstance(opt, MuonAdamW)
+    muon_g = opt.muon.param_groups[0]
+    decay_g, no_decay_g = opt.adamw.param_groups
     assert decay_g["weight_decay"] == pytest.approx(0.05)
     assert no_decay_g["weight_decay"] == 0.0
 
+    muon_ids = {id(p) for p in muon_g["params"]}
     decay_ids = {id(p) for p in decay_g["params"]}
     nodecay_ids = {id(p) for p in no_decay_g["params"]}
     assert not (decay_ids & nodecay_ids)
+    assert not (muon_ids & decay_ids)
+    assert not (muon_ids & nodecay_ids)
     all_ids = {id(p) for p in model.parameters()}
-    assert (decay_ids | nodecay_ids) == all_ids
-    assert len(decay_g["params"]) + len(no_decay_g["params"]) == \
-        sum(1 for _ in model.parameters())
+    assert (muon_ids | decay_ids | nodecay_ids) == all_ids
 
+    for p in muon_g["params"]:
+        assert p.ndim >= 2
     for p in decay_g["params"]:
         assert p.ndim >= 2
     for p in no_decay_g["params"]:
@@ -305,6 +306,10 @@ def test_adamw_param_groups_split_decay():
     for name, p in model.named_parameters():
         if p.ndim < 2:
             assert id(p) in nodecay_ids, name
+        elif name.startswith("blocks.") or name.startswith("enc_blocks."):
+            assert id(p) in muon_ids, name
+        else:
+            assert id(p) in decay_ids, name
 
 
 # 10. LR warmup step-0 and boundaries --------------------------------------

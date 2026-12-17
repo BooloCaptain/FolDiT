@@ -7,8 +7,8 @@ import torch
 from foldit.flow import build_multicopy_batch, sample, training_step
 from foldit.model import MiniSimpleFoldDiT
 from foldit.train import (
-    EMA, build_lr_scheduler, load_resume_checkpoint, lr_multiplier_at,
-    save_resume_checkpoint,
+    EMA, build_lr_scheduler, build_optimizer, load_resume_checkpoint,
+    lr_multiplier_at, save_resume_checkpoint,
 )
 
 from conftest import esm_dim_for, make_batch, make_cfg
@@ -47,7 +47,7 @@ def test_full_resume_roundtrip(tmp_path):
     cfg = make_cfg()
     torch.manual_seed(0)
     model = MiniSimpleFoldDiT(cfg)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    opt = build_optimizer(model, cfg)
     sched = build_lr_scheduler(opt, cfg)
     ema = EMA(model, decay=0.99)
     batch = make_batch([16, 24], pad_multiple=16)
@@ -56,8 +56,7 @@ def test_full_resume_roundtrip(tmp_path):
     for _ in range(2):
         mc = build_multicopy_batch(model, batch["coords"], batch["mask_1d"],
                                    esm, cfg)
-        out = training_step(model, mc, batch["coords"], batch["segment_ids"],
-                            cfg)
+        out = training_step(model, mc, cfg)
         opt.zero_grad(set_to_none=True)
         out["loss"].backward()
         opt.step()
@@ -67,7 +66,7 @@ def test_full_resume_roundtrip(tmp_path):
     save_resume_checkpoint(path, model, ema, opt, sched, 2, 1234, 0.5)
 
     model2 = MiniSimpleFoldDiT(cfg)
-    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    opt2 = build_optimizer(model2, cfg)
     sched2 = build_lr_scheduler(opt2, cfg)
     ema2 = EMA(model2, decay=0.99)
     state = load_resume_checkpoint(path, model2, ema2, opt2, sched2)
@@ -87,7 +86,7 @@ def test_deterministic_validation_rng():
     B, L = 2, 24
     esm = torch.randn(B, L, esm_dim_for(cfg)).to(torch.bfloat16)
     valid = torch.ones(B, L)
-    tokens = model.project_esm(esm)
+    tokens = model.encode_sequence(esm, valid)
     state_before = torch.get_rng_state()
     g1 = torch.Generator()
     g1.manual_seed(1234)

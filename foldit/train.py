@@ -76,17 +76,12 @@ def validate_sampled(model, loader, cfg: Config, device,
         for batch in loader:
             esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
             valid = batch["mask_1d"].to(device)
-            if getattr(model, "use_enc_dec", False):
-                with torch.autocast(
-                        device_type=device.type, dtype=torch.bfloat16,
-                        enabled=device.type == "cuda" and cfg.training.amp):
-                    tokens = model.encode_sequence(esm_emb, valid)
-            else:
-                with torch.autocast(device_type=device.type, enabled=False):
-                    tokens = model.project_esm(esm_emb)
+            with torch.autocast(
+                    device_type=device.type, dtype=torch.bfloat16,
+                    enabled=device.type == "cuda" and cfg.training.amp):
+                tokens = model.encode_sequence(esm_emb, valid)
             pred = sample(model, tokens, valid, cfg, num_samples=1,
-                          steps=cfg.flow.val_sample_steps, generator=g,
-                          segment_ids=batch["segment_ids"].to(device))
+                          steps=cfg.flow.val_sample_steps, generator=g)
             pred = pred[:, 0].float().cpu().numpy()
             for b in range(pred.shape[0]):
                 L = batch["lengths"][b]
@@ -214,42 +209,28 @@ class _CombinedScheduler:
 
 
 def build_optimizer(model: torch.nn.Module, cfg: Config):
-    if cfg.training.optimizer == "muon_adamw":
-        muon_params, decay, no_decay = [], [], []
-        for name, p in model.named_parameters():
-            if not p.requires_grad:
-                continue
-            in_block = (name.startswith("blocks.")
-                        or name.startswith("enc_blocks."))
-            if in_block and p.ndim == 2:
-                muon_params.append(p)
-            elif p.ndim >= 2:
-                decay.append(p)
-            else:
-                no_decay.append(p)
-        muon_lr = float(cfg.training.muon_lr)
-        muon = torch.optim.Muon(
-            muon_params, lr=muon_lr,
-            weight_decay=cfg.training.weight_decay,
-            momentum=0.95, nesterov=True,
-            adjust_lr_fn="match_rms_adamw")
-        adamw = torch.optim.AdamW(
-            [{"params": decay, "weight_decay": cfg.training.weight_decay},
-             {"params": no_decay, "weight_decay": 0.0}],
-            lr=0.5 * muon_lr)
-        return MuonAdamW(muon, adamw)
-    decay, no_decay = [], []
-    for p in model.parameters():
+    muon_params, decay, no_decay = [], [], []
+    for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim >= 2:
+        in_block = (name.startswith("blocks.")
+                    or name.startswith("enc_blocks."))
+        if in_block and p.ndim == 2:
+            muon_params.append(p)
+        elif p.ndim >= 2:
             decay.append(p)
         else:
             no_decay.append(p)
-    return torch.optim.AdamW(
+    muon = torch.optim.Muon(
+        muon_params, lr=float(cfg.training.muon_lr),
+        weight_decay=cfg.training.weight_decay,
+        momentum=0.95, nesterov=True,
+        adjust_lr_fn="match_rms_adamw")
+    adamw = torch.optim.AdamW(
         [{"params": decay, "weight_decay": cfg.training.weight_decay},
          {"params": no_decay, "weight_decay": 0.0}],
-        lr=cfg.training.lr)
+        lr=float(cfg.training.adamw_lr))
+    return MuonAdamW(muon, adamw)
 
 
 class TokenMeter:
@@ -277,11 +258,11 @@ def build_lr_scheduler(opt, cfg: Config):
         return lr_multiplier_at(
             step, cfg.training.warmup_steps, cfg.training.total_steps,
             cfg.training.min_lr_ratio)
-    if isinstance(opt, MuonAdamW):
-        return _CombinedScheduler(
-            torch.optim.lr_scheduler.LambdaLR(opt.muon, lr_lambda),
-            torch.optim.lr_scheduler.LambdaLR(opt.adamw, lr_lambda))
-    return torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    if not isinstance(opt, MuonAdamW):
+        raise TypeError("build_lr_scheduler expects a MuonAdamW optimizer.")
+    return _CombinedScheduler(
+        torch.optim.lr_scheduler.LambdaLR(opt.muon, lr_lambda),
+        torch.optim.lr_scheduler.LambdaLR(opt.adamw, lr_lambda))
 
 
 def strip_orig_mod(state_dict: Dict[str, torch.Tensor]
@@ -433,7 +414,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         str(out_dir / "train_metrics.csv"),
         ["step", "tokens", "tok_s", "peak_vram_gb", "active_train_s",
          "ms_per_step", "data_ms_per_step", "loss", "grad_norm", "loss_vel",
-         "loss_lddt", "loss_chiral", "t_mean", "lr"],
+         "loss_lddt", "t_mean", "lr"],
         append=cfg.training.resume)
     val_logger = CsvLogger(
         str(out_dir / "val_metrics.csv"),
@@ -467,8 +448,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     zero = torch.zeros((), device=device)
     seg_t0 = time.time()
     acc: Dict[str, torch.Tensor] = {}
-    LOG_KEYS = ("loss", "grad_norm", "loss_vel", "loss_lddt", "loss_chiral",
-                "t_mean")
+    LOG_KEYS = ("loss", "grad_norm", "loss_vel", "loss_lddt", "t_mean")
     batch_iter = iter(train_loader)
 
     def next_batch():
@@ -490,7 +470,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         coords, valid = batch["coords"], batch["mask_1d"]
         esm_emb = batch["esm_emb"].view(torch.bfloat16)
         mc = build_multicopy_batch(run_model, coords, valid, esm_emb, cfg)
-        out = training_step(run_model, mc, coords, batch["segment_ids"], cfg)
+        out = training_step(run_model, mc, cfg)
         loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()

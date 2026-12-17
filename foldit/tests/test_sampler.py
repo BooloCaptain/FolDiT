@@ -21,9 +21,8 @@ class _OracleModel(torch.nn.Module):
     def __init__(self, x1):
         super().__init__()
         self.x1 = x1
-        self.use_pair_bias = False
 
-    def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
+    def forward(self, esm_tokens, x_t, t, valid):
         return {"velocity": (self.x1 - x_t) / (1.0 - t[:, None, None]).clamp(1e-6),
                 "latents": None}
 
@@ -127,7 +126,7 @@ def test_sde_w_zero_above_099(monkeypatch):
 
 def test_sde_recenters_com_after_every_step():
     class _ComAssertModel(_OracleModel):
-        def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
+        def forward(self, esm_tokens, x_t, t, valid):
             com = (x_t * valid[..., None]).sum(1) / valid.sum(1)[:, None]
             assert com.abs().max() < 1e-4
             return {"velocity": torch.full_like(x_t, 3.0), "latents": None}
@@ -153,69 +152,6 @@ def test_oracle_sde_converges_low_tau():
                  num_samples=1, sampler="sde", tau=0.01, steps=200)
     err = (out[:, 0] - x1 * cfg.data.coord_scale).norm(dim=-1).mean()
     assert float(err) < 0.5
-
-
-def test_karras_sigmas_ladder():
-    sig = flow.karras_sigmas(200)
-    assert len(sig) == 201
-    assert abs(float(sig[0]) - 160.0) < 1e-2
-    assert float(sig[-1]) == 0.0
-    assert bool((sig[:-1] > sig[1:]).all())
-    # The penultimate level is close to sigma_min (4e-4).
-    assert 1e-5 < float(sig[-2]) < 1e-2
-
-
-def test_af3_finite_zero_com_and_padding():
-    torch.manual_seed(1)
-    B, L = 2, 24
-    valid = torch.ones(B, L)
-    valid[0, :5] = 0
-    cfg = make_cfg()
-    cfg.flow.sampler = "af3"
-
-    class _RandModel(torch.nn.Module):
-        use_pair_bias = False
-
-        def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
-            v = torch.randn_like(x_t) * valid[..., None]
-            return {"velocity": v, "latents": None}
-
-    out = sample(_RandModel(), torch.zeros(B, L, 4), valid, cfg,
-                 num_samples=2, sampler="af3", steps=20)
-    assert torch.isfinite(out).all()
-    assert (out[0, :, :5] == 0).all()
-    for b in range(B):
-        v = valid[b].bool()
-        com = out[b, :, v].mean(dim=1)
-        assert com.abs().max() < 1e-4
-
-
-def test_af3_constant_velocity_recovers_x1():
-    torch.manual_seed(0)
-    B, L = 2, 16
-    valid = torch.ones(B, L)
-    raw_eps = torch.randn(B, L, 3)
-    eps = zero_com(raw_eps, valid)
-    x1 = zero_com(torch.randn(B, L, 3), valid)
-    cfg = make_cfg()
-    cfg.flow.af3_gamma_0 = 0.0  # disable churn
-    cfg.flow.af3_step_scale = 1.0  # exact eta=1 Euler for the oracle test
-    v_const = zero_com(x1 - eps, valid)
-
-    class _ConstModel(torch.nn.Module):
-        use_pair_bias = False
-
-        def forward(self, esm_tokens, x_t, t, valid, segment_ids=None):
-            return {"velocity": v_const.expand_as(x_t), "latents": None}
-
-    # Reset the RNG so sample()'s initial noise is raw_eps (-> eps).
-    torch.manual_seed(0)
-    out = sample(_ConstModel(), torch.zeros(B, L, 4), valid, cfg,
-                 num_samples=1, sampler="af3", steps=50)
-    # The ladder starts at sigma_0 = 160 so the residual from dropping the
-    # initial x1 term is x1 * (1 - sigma_0/(1+sigma_0)) ~ 0.006 * x1.
-    err = (out[:, 0] - x1 * cfg.data.coord_scale).abs().mean()
-    assert float(err) < 0.2
 
 
 def test_random_proper_rotation_and_centering():
