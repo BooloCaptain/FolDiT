@@ -124,6 +124,50 @@ class DiTBlock(nn.Module):
         return h * valid[..., None]
 
 
+class SeqEncoderBlock(nn.Module):
+    """Standard transformer block for the sequence encoder.
+
+    No AdaLN, no timestep, no noisy coordinates. Uses the same nn.Dropout as
+    the flow decoder and leaves it active in train() mode for MC dropout.
+    """
+
+    def __init__(self, d_model: int, n_heads: int, ffn_hidden: int,
+                 dropout: float = 0.0, use_qk_norm: bool = False):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.qk_norm = QKNorm(self.head_dim) if use_qk_norm else None
+        self.attn_out = nn.Linear(d_model, d_model)
+        self.ff_gate = nn.Linear(d_model, ffn_hidden, bias=False)
+        self.ff_up = nn.Linear(d_model, ffn_hidden, bias=False)
+        self.ff_down = nn.Linear(ffn_hidden, d_model, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, h: torch.Tensor, valid: torch.Tensor,
+                cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x = self.norm1(h)
+        qkv = self.qkv(x)
+        B, L, _ = qkv.shape
+        q, k, v = qkv.view(B, L, 3, self.n_heads, self.head_dim).permute(
+            2, 0, 3, 1, 4)
+        if self.qk_norm is not None:
+            q, k = self.qk_norm(q), self.qk_norm(k)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        valid_bool = valid > 0
+        eye = torch.eye(L, device=h.device, dtype=torch.bool)
+        allow = valid_bool[:, None, :] | ((~valid_bool)[:, :, None] & eye[None])
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=allow[:, None])
+        out = self.attn_out(out.transpose(1, 2).reshape(B, L, -1))
+        h = h + self.dropout(out)
+        x = self.norm2(h)
+        ff = self.ff_down(self.dropout(F.silu(self.ff_gate(x)) * self.ff_up(x)))
+        h = h + self.dropout(ff)
+        return h * valid[..., None]
+
+
 def _stride_chirality_parts(coords: torch.Tensor, valid: torch.Tensor,
                             segment_ids: Optional[torch.Tensor], k: int):
     B, L, _ = coords.shape
@@ -289,9 +333,23 @@ class MiniSimpleFoldDiT(nn.Module):
             self.pair_bias = PairBiasEncoder(
                 m.n_heads, m.rbf_bins, m.rbf_max_dist, m.rel_sep_clamp,
                 m.pair_hidden, use_chiral=self.use_chiral_pair_bias)
-        self.blocks = nn.ModuleList([
-            DiTBlock(d, m.n_heads, int(m.ffn_mult * d), m.dropout,
-                     use_qk_norm=m.use_qk_norm) for _ in range(m.n_layers)])
+        self.use_enc_dec = int(m.n_enc_layers) > 0
+        ffn_hidden = int(m.ffn_mult * d)
+        if self.use_enc_dec:
+            self.enc_blocks = nn.ModuleList([
+                SeqEncoderBlock(d, m.n_heads, ffn_hidden, m.dropout,
+                                use_qk_norm=m.use_qk_norm)
+                for _ in range(int(m.n_enc_layers))])
+            self.blocks = nn.ModuleList([
+                DiTBlock(d, m.n_heads, ffn_hidden, m.dropout,
+                         use_qk_norm=m.use_qk_norm)
+                for _ in range(int(m.n_dec_layers))])
+            self.in_proj = nn.Linear(2 * d, d)
+        else:
+            self.blocks = nn.ModuleList([
+                DiTBlock(d, m.n_heads, ffn_hidden, m.dropout,
+                         use_qk_norm=m.use_qk_norm)
+                for _ in range(m.n_layers)])
         self.norm_out = nn.LayerNorm(d, elementwise_affine=False)
         self.ada_out = nn.Linear(d, 2 * d)
         nn.init.zeros_(self.ada_out.weight)
@@ -306,13 +364,34 @@ class MiniSimpleFoldDiT(nn.Module):
             tokens = F.dropout(tokens, self.esm_dropout, self.training)
         return tokens
 
+    def encode_sequence(self, esm_emb: torch.Tensor,
+                        valid: torch.Tensor) -> torch.Tensor:
+        """Project ESM embeddings and (if enabled) run the sequence encoder
+        once per unique protein."""
+        tokens = self.project_esm(esm_emb)
+        if not self.use_enc_dec:
+            return tokens
+        B, L, _ = tokens.shape
+        cos, sin = rope_cos_sin(L, self.head_dim, self.cfg.model.rope_base,
+                                tokens.device)
+        cos, sin = cos[None, None], sin[None, None]
+        h = tokens
+        for block in self.enc_blocks:
+            h = block(h, valid, cos, sin)
+        return h
+
     def forward(self, esm_tokens: torch.Tensor, x_t: torch.Tensor,
                 t: torch.Tensor, valid: torch.Tensor,
                 segment_ids: Optional[torch.Tensor] = None
                 ) -> Dict[str, torch.Tensor]:
         B, L, _ = x_t.shape
         device = x_t.device
-        tokens = esm_tokens + self.coord_enc(x_t, valid)
+        coord_tokens = self.coord_enc(x_t, valid)
+        if self.use_enc_dec:
+            tokens = self.in_proj(
+                torch.cat([esm_tokens, coord_tokens], dim=-1))
+        else:
+            tokens = esm_tokens + coord_tokens
         if self.use_chiral_1d:
             with torch.autocast(device_type=device.type, enabled=False):
                 tokens = tokens + self.chiral_enc(

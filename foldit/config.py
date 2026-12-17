@@ -79,6 +79,9 @@ class ModelConfig:
     use_chiral_pair_bias: bool = True
     use_chiral_1d: bool = True
     esm_dropout: float = 0.0
+    # SimpleFold2 encoder-decoder split (0 = unified trunk).
+    n_enc_layers: int = 0
+    n_dec_layers: int = 0
 
 
 @dataclass
@@ -105,6 +108,17 @@ class FlowConfig:
     sde_w_scale: float = 1.0
     val_sample_steps: int = 100
     eval_sample_steps: int = 200
+    # AF3 variance-exploding EDM sampler (sampler: af3).
+    af3_s_max: float = 160.0
+    af3_s_min: float = 4e-4
+    af3_rho: float = 7.0
+    af3_gamma_0: float = 0.8
+    af3_gamma_min: float = 1.0
+    af3_noise_scale: float = 1.003
+    af3_step_scale: float = 1.5
+    af3_final_eta_one: bool = True
+    # SimpleFold2 velocity-MSE time weighting.
+    vel_time_weight: bool = False
 
 
 @dataclass
@@ -128,6 +142,8 @@ class TrainConfig:
     output_dir: str = "runs/baseline"
     resume: bool = False
     compile: bool = False
+    optimizer: str = "adamw"
+    muon_lr: float = 4e-4
 
 
 @dataclass
@@ -164,10 +180,16 @@ class Config:
             raise ValueError("invalid flow.lddt_schedule")
         if self.flow.chiral_schedule not in ("t", "constant", "t_squared"):
             raise ValueError("invalid flow.chiral_schedule")
-        if self.flow.sampler not in ("sde", "ode"):
-            raise ValueError("flow.sampler must be 'sde' or 'ode'")
+        if self.flow.sampler not in ("sde", "ode", "af3"):
+            raise ValueError("flow.sampler must be 'sde', 'ode' or 'af3'")
         if self.training.best_metric != "val_tm":
             raise ValueError("training.best_metric must be 'val_tm'")
+        if self.training.optimizer not in ("adamw", "muon_adamw"):
+            raise ValueError(
+                "training.optimizer must be 'adamw' or 'muon_adamw'")
+        if self.model.n_enc_layers > 0 and self.model.n_dec_layers <= 0:
+            raise ValueError(
+                "model.n_dec_layers must be > 0 when n_enc_layers > 0")
 
 
 def resolve_split_filters(cfg: Config, split: str) -> Dict[str, Any]:
