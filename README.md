@@ -1,7 +1,7 @@
 # FolDiT
 
-Flow-matching protein structure generation: a C-alpha backbone DiT trunk with
-pair bias, chiral features, and frozen protein-language-model embeddings
+Flow-matching protein structure generation with a C-alpha backbone
+encoder-decoder DiT and frozen protein-language-model embeddings
 (ESM-2 3B by default, or selectable ESM-C models).
 
 ## Install
@@ -31,8 +31,10 @@ The config covers:
   identity/layer/width, so changing any of them cannot silently reuse an
   incompatible cache. The model's ESM projection width is derived
   automatically from `cache.embedder`.
-- **`model`**, **`flow`**, **`training`** — architecture, flow-matching loss /
-  sampling, optimizer, schedule, checkpoints, and `output_dir`.
+- **`model`**, **`flow`**, **`training`** — encoder-decoder architecture
+  (`n_enc_layers`, `n_dec_layers`), flow-matching loss and `sde`/`ode`
+  sampling, Muon+AdamW optimization (`muon_lr`, `adamw_lr`), schedule,
+  checkpoints, and `output_dir`.
 - **`evaluation`** — eval sampling settings, `checkpoint_path`, `split` (must
   be one of the prepared splits), `max_proteins`, `save_samples`,
   `visualize_proteins`, and optional `samples_path`.
@@ -100,13 +102,13 @@ python -m foldit.visualize
 
 Finds the newest `eval_*/samples.npz` under `training.output_dir`, or uses
 `evaluation.samples_path`. Set `evaluation.visualize_proteins` to control how
-many proteins are rendered (`0` renders all).
+many proteins are rendered.
 
 ## Useful overrides
 
 ```bash
-# Different config
-python -m foldit.train --config foldit/configs/other.yaml
+# Different config (e.g., canonical machine-specific production config)
+python -m foldit.train --config configs/sf2_mini_50k.yaml
 
 # One-off smoke evaluation
 python -m foldit.evaluate --max-proteins 8 --num-samples 1 --sample-steps 20
