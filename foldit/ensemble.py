@@ -1,13 +1,14 @@
 """Ensemble uncertainty analysis and comparison CLI.
 
-Run either ``--checkpoints`` to evaluate several trained checkpoints and
-compare their sample sets or ``--archives`` to compare existing
-``samples.npz`` files.
+Run ``--checkpoints`` to evaluate several trained checkpoints and compare
+their sample sets, ``--archives`` to compare existing ``samples.npz`` files,
+or ``--manifest`` to consume a completed ``foldit.train_ensemble`` run.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -107,6 +108,47 @@ def analyze(
     print(f"Saved results for {len(models[0])} chains to {out}")
 
 
+def resolve_manifest_checkpoints(
+    manifest_path: Path | str,
+) -> tuple[list[Path], Path, str]:
+    """Resolve completed ensemble member checkpoints in manifest order."""
+    manifest_path = Path(manifest_path)
+    with open(manifest_path) as fh:
+        manifest = json.load(fh)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("format") != "foldit-ensemble-manifest-v1"
+    ):
+        raise ValueError(f"Unsupported ensemble manifest: {manifest_path}")
+    members = manifest.get("members")
+    if not isinstance(members, list) or not members:
+        raise ValueError(f"Ensemble manifest has no members: {manifest_path}")
+    root = manifest_path.parent
+    checkpoints: list[Path] = []
+    incomplete: list[str] = []
+    for member in members:
+        name = str(member.get("dir", "?"))
+        if member.get("status") != "completed":
+            incomplete.append(f"{name} ({member.get('status', 'unknown')})")
+            continue
+        checkpoint = root / name / "best.pt"
+        if not checkpoint.is_file():
+            incomplete.append(f"{name} (missing best.pt)")
+            continue
+        checkpoints.append(checkpoint)
+    if incomplete:
+        raise ValueError(
+            f"Ensemble is not complete: {', '.join(incomplete)}. Finish "
+            f"training with python -m foldit.train_ensemble."
+        )
+    if len(checkpoints) < 2:
+        raise ValueError(
+            "Ensemble manifest must contain at least two completed members."
+        )
+    snapshot = root / str(manifest.get("config_snapshot", "config.yaml"))
+    return checkpoints, snapshot, str(manifest.get("config_hash", ""))
+
+
 def run_checkpoints(args: argparse.Namespace) -> list[Path]:
     """Evaluate checkpoints with deterministic seeds and restore RNG state."""
     import torch
@@ -154,6 +196,11 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoints", nargs="+", type=Path)
     source.add_argument("--archives", nargs="+", type=Path)
+    source.add_argument(
+        "--manifest",
+        type=Path,
+        help="completed train_ensemble manifest.json",
+    )
     parser.add_argument("--config")
     parser.add_argument("--num-samples", type=int, default=10)
     parser.add_argument("--max-proteins", type=int, default=8)
@@ -162,6 +209,25 @@ def main() -> None:
     parser.add_argument("--plots", type=int, default=3)
     parser.add_argument("--cutoff", type=float, default=15.0)
     args = parser.parse_args()
+    if args.manifest is not None:
+        try:
+            checkpoints, snapshot, config_hash = (
+                resolve_manifest_checkpoints(args.manifest)
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        config_path = Path(args.config) if args.config else snapshot
+        if not config_path.is_file():
+            parser.error(f"Missing config for ensemble manifest: {config_path}")
+        from .config import load_config
+        from .train_ensemble import canonical_config_hash
+
+        if canonical_config_hash(load_config(config_path)) != config_hash:
+            parser.error(
+                "Config does not match the ensemble manifest config hash."
+            )
+        args.config = str(config_path)
+        args.checkpoints = checkpoints
     paths = args.checkpoints or args.archives
     if len(paths) < 2 or len(set(p.resolve() for p in paths)) != len(paths):
         parser.error("Provide at least two distinct files")
