@@ -6,6 +6,7 @@ import argparse
 import copy
 import csv
 import math
+import random
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -26,6 +27,13 @@ from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
                       helix_labels_from_ca, kabsch_align, mean_ignore_nan,
                       rmsd_after_alignment)
 from .model import MiniSimpleFoldDiT, count_parameters
+
+
+def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs (including CUDA)."""
+    random.seed(int(seed))
+    np.random.seed(int(seed))
+    torch.manual_seed(int(seed))
 
 
 class EMA:
@@ -380,15 +388,18 @@ def make_datasets(cfg: Config, cache_dir: Optional[str] = None):
 
 
 def train(cfg: Config, cache_dir: Optional[str] = None,
-          seed: Optional[int] = None, output_dir: Optional[str] = None) -> Path:
+          seed: Optional[int] = None, output_dir: Optional[str] = None,
+          resume: Optional[bool] = None,
+          val_seed: Optional[int] = None) -> Path:
     if seed is not None:
         cfg.training.seed = int(seed)
     if output_dir is not None:
         cfg.training.output_dir = output_dir
+    if resume is not None:
+        cfg.training.resume = bool(resume)
     device = torch.device(cfg.device if torch.cuda.is_available()
                           or cfg.device == "cpu" else "cpu")
-    torch.manual_seed(cfg.training.seed)
-    np.random.seed(cfg.training.seed)
+    seed_everything(cfg.training.seed)
     out_dir = Path(cfg.training.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_config(cfg, out_dir / "config.yaml")
@@ -438,7 +449,10 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     if cfg.training.resume:
         snapshots = load_existing_snapshots(out_dir, True)
 
-    val_seed = cfg.training.seed + 1000
+    if val_seed is None:
+        val_seed = cfg.training.seed + 1000
+    else:
+        val_seed = int(val_seed)
     model.train()
     time_acc = data_wait_acc = 0.0
     steps_since_log = 0
@@ -575,10 +589,17 @@ def main() -> None:
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument(
+        "--resume", action=argparse.BooleanOptionalAction, default=None,
+        help="override training.resume (default: use config)")
+    parser.add_argument(
+        "--val-seed", type=int, default=None,
+        help="validation sampling RNG seed (default: seed + 1000)")
     args = parser.parse_args()
     cfg = load_config(args.config)
     train(cfg, cache_dir=args.cache_dir, seed=args.seed,
-          output_dir=args.output_dir)
+          output_dir=args.output_dir, resume=args.resume,
+          val_seed=args.val_seed)
 
 
 if __name__ == "__main__":

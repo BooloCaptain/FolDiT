@@ -191,7 +191,9 @@ class ClusterBalancedSampler(Sampler):
         self._epoch = 0
 
     def __iter__(self) -> Iterator[int]:
-        rng = np.random.RandomState(self.seed + self._epoch)
+        # Mix seed and epoch so epoch k of one seed cannot collide with
+        # epoch 0 of a nearby seed (e.g. seeds 42 and 43).
+        rng = np.random.RandomState([self.seed, self._epoch])
         self._epoch += 1
         for c in rng.permutation(self.n_clusters):
             members = self._members[c]
@@ -210,6 +212,8 @@ def build_train_loader(dataset, cfg, collate_with=None) -> DataLoader:
     if getattr(cfg.data, "pad_to_max_len", False):
         pad_to_len = int(getattr(cfg.data, "crop_len", None) or cfg.data.max_len)
         print(f"[DATA] pad_to_max_len: fixed batch length L={pad_to_len}.")
+    generator = torch.Generator()
+    generator.manual_seed(int(cfg.training.seed))
     common = dict(
         num_workers=int(cfg.data.num_workers),
         collate_fn=collate_with or (
@@ -219,7 +223,7 @@ def build_train_loader(dataset, cfg, collate_with=None) -> DataLoader:
         prefetch_factor=(4 if int(cfg.data.num_workers) > 0 else None))
     return DataLoader(dataset, batch_size=int(cfg.training.batch_size),
                       shuffle=sampler is None, sampler=sampler,
-                      drop_last=True, **common)
+                      drop_last=True, generator=generator, **common)
 
 
 def build_val_loader(dataset: ProteinFlowMonomerDataset, cfg,
