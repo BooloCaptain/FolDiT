@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import List, Optional
 
@@ -224,6 +225,162 @@ def write_protein_html(path, coords, true, valid, *, lddt=None, rmsf=None,
                          medoid=medoid, title=title)
     fig.write_html(path, include_plotlyjs=True, full_html=True,
                    post_script=_POST_SCRIPT)
+    return path
+
+
+def _index_runs(indices: np.ndarray) -> List[np.ndarray]:
+    """Split residue indices into runs of contiguous indices."""
+    if len(indices) == 0:
+        return []
+    return np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+
+
+def _preferred_score(
+    scores: Mapping[str, np.ndarray], base_key: str
+) -> tuple[np.ndarray, str]:
+    """Return unbiased scores when finite, otherwise the plug-in scores."""
+    unbiased_key = f"{base_key}_unbiased"
+    if unbiased_key in scores:
+        values = np.asarray(scores[unbiased_key], dtype=np.float64)
+        if np.isfinite(values).any():
+            return values, unbiased_key
+    return np.asarray(scores[base_key], dtype=np.float64), base_key
+
+
+def _finite_max(values: np.ndarray) -> float:
+    """Return the largest finite value, or a tiny floor when none exist."""
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    return float(finite.max()) if finite.size else 1e-10
+
+
+def uncertainty_figure(xyz, indices, scores: Mapping[str, np.ndarray],
+                       *, title: str = ""):
+    """Build a Plotly figure of local and pairwise uncertainty panels."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    xyz = np.asarray(xyz, dtype=np.float64)
+    indices = np.asarray(indices)
+    local_within, _ = _preferred_score(scores, "local_within")
+    local_between, _ = _preferred_score(scores, "local_between")
+    within, _ = _preferred_score(scores, "within")
+    between, _ = _preferred_score(scores, "between")
+    local_max = max(_finite_max(local_within), _finite_max(local_between),
+                    1e-10)
+    pair_max = max(_finite_max(within), _finite_max(between), 1e-10)
+    fig = make_subplots(
+        rows=2,
+        cols=2,
+        specs=[
+            [{"type": "scene"}, {"type": "scene"}],
+            [{"type": "heatmap"}, {"type": "heatmap"}],
+        ],
+        subplot_titles=(
+            "Local aleatoric (within) variance",
+            "Local epistemic (between) variance",
+            "Pairwise aleatoric (within) variance",
+            "Pairwise epistemic (between) variance",
+        ),
+    )
+    segments = _index_runs(indices)
+    colorscale = "Magma"
+    for col, values, label in (
+        (1, local_within, "local within"),
+        (2, local_between, "local between"),
+    ):
+        for run in segments:
+            pts = xyz[run]
+            fig.add_trace(
+                go.Scatter3d(
+                    x=pts[:, 0],
+                    y=pts[:, 1],
+                    z=pts[:, 2],
+                    mode="lines",
+                    line=dict(color="lightgray", width=3),
+                    hoverinfo="skip",
+                    showlegend=False,
+                ),
+                row=1,
+                col=col,
+            )
+        fig.add_trace(
+            go.Scatter3d(
+                x=xyz[:, 0],
+                y=xyz[:, 1],
+                z=xyz[:, 2],
+                mode="markers",
+                marker=dict(
+                    size=5,
+                    color=values,
+                    colorscale=colorscale,
+                    cmin=0.0,
+                    cmax=local_max,
+                    showscale=True,
+                    colorbar=dict(
+                        title=dict(text="Local variance (\u00c5\u00b2)",
+                                   side="top"),
+                        thickness=12,
+                    ),
+                ),
+                text=[str(int(i)) for i in indices],
+                hovertemplate=(
+                    f"{label}<br>residue %{{text}}<extra></extra>"
+                ),
+                showlegend=False,
+            ),
+            row=1,
+            col=col,
+        )
+    for col, matrix, label in (
+        (1, within, "within"),
+        (2, between, "between"),
+    ):
+        fig.add_trace(
+            go.Heatmap(
+                z=matrix,
+                x=indices,
+                y=indices,
+                colorscale=colorscale,
+                zmin=0.0,
+                zmax=pair_max,
+                colorbar=dict(
+                    title=dict(text="Pair variance (\u00c5\u00b2)",
+                               side="top"),
+                    thickness=12,
+                ),
+                hovertemplate=(
+                    f"{label} pair<br>i=%{{x}}, j=%{{y}}"
+                    "<br>variance=%{z:.4f}<extra></extra>"
+                ),
+            ),
+            row=2,
+            col=col,
+        )
+    fig.update_scenes(
+        xaxis_visible=False,
+        yaxis_visible=False,
+        zaxis_visible=False,
+        aspectmode="data",
+    )
+    for col in (1, 2):
+        fig.update_xaxes(title_text="Residue index", row=2, col=col)
+        fig.update_yaxes(title_text="Residue index", row=2, col=col)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=900,
+        paper_bgcolor="white",
+    )
+    return fig
+
+
+def write_uncertainty_html(path, xyz, indices, scores: Mapping[str, np.ndarray],
+                           *, title: str = "") -> Path:
+    """Write an interactive Plotly uncertainty report to ``path``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig = uncertainty_figure(xyz, indices, scores, title=title)
+    fig.write_html(path, include_plotlyjs=True, full_html=True)
     return path
 
 

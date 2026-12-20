@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -153,6 +154,7 @@ class DedupESMCacheReader:
         self.embed_dim = int(self.meta["embed_dim"])
         self.num_unique = int(self.meta.get("num_unique", 0))
         self._fd: Optional[int] = None
+        self._read_lock = threading.Lock()
         self.drop_pages = bool(drop_pages)
 
     def __contains__(self, sha1: str) -> bool:
@@ -176,8 +178,9 @@ class DedupESMCacheReader:
         if hasattr(os, "pread"):
             buf = os.pread(fd, nbytes, byte_off)
         else:
-            os.lseek(fd, byte_off, os.SEEK_SET)
-            buf = os.read(fd, nbytes)
+            with self._read_lock:
+                os.lseek(fd, byte_off, os.SEEK_SET)
+                buf = os.read(fd, nbytes)
         if len(buf) != nbytes:
             raise IOError(f"short read for {sha1[:8]} in '{self.pool}'")
         if self.drop_pages and hasattr(os, "posix_fadvise"):

@@ -104,6 +104,29 @@ Finds the newest `eval_*/samples.npz` under `training.output_dir`, or uses
 `evaluation.samples_path`. Set `evaluation.visualize_proteins` to control how
 many proteins are rendered.
 
+### 6. Analyse ensemble uncertainty
+
+```bash
+# Compare existing evaluation archives
+python -m foldit.ensemble --archives run_a/eval_*/samples.npz \
+  run_b/eval_*/samples.npz
+
+# Or run validation inference for several checkpoints first
+python -m foldit.ensemble --checkpoints ckpt_a.pt ckpt_b.pt \
+  --num-samples 10 --plots 3
+```
+
+`--archives` compares existing `samples.npz` files, while `--checkpoints`
+runs `foldit.evaluate` for each checkpoint under `<out>/model_XX/` and then
+compares them. For each matched `(id, chain)` the command writes
+`protein_XXXX.npz` containing the plug-in ANOVA fields (`within`, `between`,
+`total`, `local_within`, `local_between`, `local_total`) and the finite-K
+bias-corrected fields (`within_unbiased`, `between_unbiased`,
+`total_unbiased`, `local_within_unbiased`, `local_between_unbiased`,
+`local_total_unbiased`), along with `neighbor_count` and `mean_distance`.
+The first `--plots` chains also get interactive Plotly HTML reports at
+`protein_XXXX_uncertainty.html`.
+
 ## Useful overrides
 
 ```bash
