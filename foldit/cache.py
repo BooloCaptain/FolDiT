@@ -163,7 +163,10 @@ class DedupESMCacheReader:
     def _open(self) -> int:
         """Own file descriptor; never mmap (mapped pages cannot be evicted)."""
         if self._fd is None:
-            self._fd = os.open(self.bin_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            with self._read_lock:
+                if self._fd is None:
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    self._fd = os.open(self.bin_path, flags)
         return self._fd
 
     def rows(self, sha1: str) -> np.ndarray:
@@ -185,7 +188,7 @@ class DedupESMCacheReader:
             raise IOError(f"short read for {sha1[:8]} in '{self.pool}'")
         if self.drop_pages and hasattr(os, "posix_fadvise"):
             try:
-                os.posix_fadvise(self._fd, byte_off, nbytes,
+                os.posix_fadvise(fd, byte_off, nbytes,
                                  os.POSIX_FADV_DONTNEED)
             except OSError:
                 pass

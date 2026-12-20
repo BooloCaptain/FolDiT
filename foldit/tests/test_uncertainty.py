@@ -175,6 +175,39 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     )
 
 
+def test_uncertainty_figure_skips_nonfinite_local_scores() -> None:
+    x = np.zeros((2, 2, 3, 3))
+    x[:, :, 1, 0] = [[1, 3], [3, 5]]
+    x[:, :, 2, 0] = 100.0
+    scores = decompose_uncertainty(x)
+    assert np.isnan(scores["local_within_unbiased"][2])
+    fig = uncertainty_figure(x[0, 0], np.arange(3), scores)
+    markers = [
+        trace
+        for trace in fig.data
+        if trace.type == "scatter3d" and trace.mode == "markers"
+    ]
+    assert len(markers) == 2
+    for marker_trace in markers:
+        assert list(marker_trace.x) == [0.0, 1.0]
+        assert np.isfinite(
+            np.asarray(marker_trace.marker.color, dtype=float)
+        ).all()
+    np.testing.assert_allclose(
+        markers[0].marker.color,
+        scores["local_within_unbiased"][:2],
+    )
+    all_isolated = decompose_uncertainty(x, cutoff=0.5)
+    empty_fig = uncertainty_figure(x[0, 0], np.arange(3), all_isolated)
+    empty_markers = [
+        trace
+        for trace in empty_fig.data
+        if trace.type == "scatter3d" and trace.mode == "markers"
+    ]
+    assert len(empty_markers) == 2
+    assert list(empty_markers[0].x) == []
+
+
 def test_analyze_archives(tmp_path) -> None:
     paths = [tmp_path / "a.npz", tmp_path / "b.npz"]
     x = np.zeros((2, 2, 3, 3))

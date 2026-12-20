@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional
 
 import numpy as np
 
@@ -23,12 +22,17 @@ def select_indices(n: int, count: int) -> List[int]:
     return sorted({int(round(i * (n - 1) / (k - 1))) for i in range(k)})
 
 
+def _index_runs(indices: np.ndarray) -> List[np.ndarray]:
+    """Split residue indices into runs of contiguous indices."""
+    indices = np.asarray(indices)
+    if len(indices) == 0:
+        return []
+    return np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+
+
 def _segments(mask: np.ndarray):
     """Return index runs of contiguous True residues."""
-    idx = np.flatnonzero(mask)
-    if len(idx) == 0:
-        return []
-    return np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
+    return _index_runs(np.flatnonzero(mask))
 
 
 def _add_chain(fig, xyz, valid, col, *, name="", color="lightgray",
@@ -228,23 +232,16 @@ def write_protein_html(path, coords, true, valid, *, lddt=None, rmsf=None,
     return path
 
 
-def _index_runs(indices: np.ndarray) -> List[np.ndarray]:
-    """Split residue indices into runs of contiguous indices."""
-    if len(indices) == 0:
-        return []
-    return np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
-
-
 def _preferred_score(
     scores: Mapping[str, np.ndarray], base_key: str
-) -> tuple[np.ndarray, str]:
+) -> np.ndarray:
     """Return unbiased scores when finite, otherwise the plug-in scores."""
     unbiased_key = f"{base_key}_unbiased"
     if unbiased_key in scores:
         values = np.asarray(scores[unbiased_key], dtype=np.float64)
         if np.isfinite(values).any():
-            return values, unbiased_key
-    return np.asarray(scores[base_key], dtype=np.float64), base_key
+            return values
+    return np.asarray(scores[base_key], dtype=np.float64)
 
 
 def _finite_max(values: np.ndarray) -> float:
@@ -262,10 +259,10 @@ def uncertainty_figure(xyz, indices, scores: Mapping[str, np.ndarray],
 
     xyz = np.asarray(xyz, dtype=np.float64)
     indices = np.asarray(indices)
-    local_within, _ = _preferred_score(scores, "local_within")
-    local_between, _ = _preferred_score(scores, "local_between")
-    within, _ = _preferred_score(scores, "within")
-    between, _ = _preferred_score(scores, "between")
+    local_within = _preferred_score(scores, "local_within")
+    local_between = _preferred_score(scores, "local_between")
+    within = _preferred_score(scores, "within")
+    between = _preferred_score(scores, "between")
     local_max = max(_finite_max(local_within), _finite_max(local_between),
                     1e-10)
     pair_max = max(_finite_max(within), _finite_max(between), 1e-10)
@@ -304,15 +301,16 @@ def uncertainty_figure(xyz, indices, scores: Mapping[str, np.ndarray],
                 row=1,
                 col=col,
             )
+        finite = np.isfinite(values)
         fig.add_trace(
             go.Scatter3d(
-                x=xyz[:, 0],
-                y=xyz[:, 1],
-                z=xyz[:, 2],
+                x=xyz[finite, 0],
+                y=xyz[finite, 1],
+                z=xyz[finite, 2],
                 mode="markers",
                 marker=dict(
                     size=5,
-                    color=values,
+                    color=values[finite],
                     colorscale=colorscale,
                     cmin=0.0,
                     cmax=local_max,
@@ -323,7 +321,7 @@ def uncertainty_figure(xyz, indices, scores: Mapping[str, np.ndarray],
                         thickness=12,
                     ),
                 ),
-                text=[str(int(i)) for i in indices],
+                text=[str(int(i)) for i in indices[finite]],
                 hovertemplate=(
                     f"{label}<br>residue %{{text}}<extra></extra>"
                 ),

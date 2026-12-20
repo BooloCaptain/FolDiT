@@ -117,7 +117,9 @@ def run_checkpoints(args: argparse.Namespace) -> list[Path]:
     np_state = np.random.get_state()
     torch_state = torch.random.get_rng_state()
     cuda_states = (
-        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        torch.cuda.get_rng_state_all()
+        if torch.cuda.is_available() and torch.cuda.is_initialized()
+        else None
     )
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH)
