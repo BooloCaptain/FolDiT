@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -224,7 +225,7 @@ def test_manifest_drift_guard(monkeypatch, tmp_path):
         te, "preflight_data_and_cache", lambda _cfg: pytest.fail("preflight")
     )
     monkeypatch.setattr(
-        te, "run_member_command", lambda *a, **k: pytest.fail("runner")
+        te, "run_member_monitored", lambda *a, **k: pytest.fail("runner")
     )
     args = _ensemble_args(cfg_path, out, "--num-models", "2")
     with pytest.raises(RuntimeError, match="Config drift"):
@@ -262,28 +263,33 @@ def test_run_ensemble_skip_resume_prune_and_idempotency(
     )
     monkeypatch.setattr(te, "child_env", lambda _out: {})
 
-    def fake_run(cmd, log_path, env, member_index):
+    def fake_run(config_path, seed, member_dir, val_seed, env,
+                 member_index, **kwargs):
         del env
-        calls.append((list(cmd), Path(log_path), member_index))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text("fake child\n")
+        calls.append((Path(config_path), seed, Path(member_dir), val_seed,
+                      member_index, kwargs))
+        (member_dir / "train.log").write_text("fake child\n")
         _save_last(member1 / "last.pt", 4, 0.6)
         _save_best(member1 / "best.pt")
         _write_val_csv(member1 / "val_metrics.csv", [2, 4])
-        return 0
+        return te.MonitoredTrainResult(0, 0, False)
 
-    monkeypatch.setattr(te, "run_member_command", fake_run)
+    monkeypatch.setattr(te, "run_member_monitored", fake_run)
     args = _ensemble_args(cfg_path, out, "--num-models", "2")
     assert te.run_ensemble(args) == 0
     assert len(preflights) == 1
     assert len(resource_checks) == 1
     assert len(calls) == 1
-    cmd, log_path, member_index = calls[0]
+    (config_path, seed, member_dir, val_seed, member_index,
+     kwargs) = calls[0]
+    assert config_path == out / "config.yaml"
+    assert seed == 43
+    assert member_dir == member1
+    assert val_seed == 1042
     assert member_index == 1
-    assert "--resume" in cmd
-    assert "--val-seed" in cmd
-    assert cmd[cmd.index("--val-seed") + 1] == "1042"
-    assert log_path == member1 / "train.log"
+    assert kwargs["initial_resume"] is True
+    assert kwargs["stall_timeout_min"] == te.DEFAULT_STALL_TIMEOUT_MIN
+    assert kwargs["max_stall_retries"] == te.DEFAULT_MAX_STALL_RETRIES
 
     manifest = te.load_manifest(out / "manifest.json")
     assert [m["status"] for m in manifest["members"]] == [
@@ -302,7 +308,9 @@ def test_run_ensemble_skip_resume_prune_and_idempotency(
     resource_checks.clear()
     calls.clear()
     monkeypatch.setattr(
-        te, "run_member_command", lambda *a, **k: calls.append(a) or 0
+        te, "run_member_monitored",
+        lambda *a, **k: calls.append(a) or te.MonitoredTrainResult(
+            0, 0, False),
     )
     assert te.run_ensemble(args) == 0
     assert not preflights
@@ -322,8 +330,9 @@ def test_run_ensemble_fail_fast_updates_manifest(monkeypatch, tmp_path):
     monkeypatch.setattr(te, "child_env", lambda _out: {})
     monkeypatch.setattr(
         te,
-        "run_member_command",
-        lambda *a, **k: calls.append(a) or 7,
+        "run_member_monitored",
+        lambda *a, **k: calls.append(a) or te.MonitoredTrainResult(
+            7, 0, False),
     )
     args = _ensemble_args(cfg_path, out, "--num-models", "2")
     assert te.run_ensemble(args) == 7
@@ -350,7 +359,9 @@ def test_run_ensemble_watchdog_aborts_before_child(monkeypatch, tmp_path):
 
     monkeypatch.setattr(te, "check_resources", fail_resources)
     monkeypatch.setattr(
-        te, "run_member_command", lambda *a, **k: launched.append(a) or 0
+        te, "run_member_monitored",
+        lambda *a, **k: launched.append(a) or te.MonitoredTrainResult(
+            0, 0, False),
     )
     args = _ensemble_args(cfg_path, out, "--num-models", "2")
     with pytest.raises(RuntimeError, match="Low disk space"):
@@ -361,6 +372,144 @@ def test_run_ensemble_watchdog_aborts_before_child(monkeypatch, tmp_path):
         "pending",
         "pending",
     ]
+
+
+def test_run_monitored_train_kills_stall_and_auto_resumes(tmp_path):
+    flag = tmp_path / "attempts.txt"
+    log_path = tmp_path / "train.log"
+    script = (
+        "import pathlib, sys, time\n"
+        "flag = pathlib.Path(sys.argv[1])\n"
+        "if not flag.exists():\n"
+        "    flag.write_text('1')\n"
+        "    print('attempt1-start', flush=True)\n"
+        "    time.sleep(30)\n"
+        "else:\n"
+        "    print('attempt2-ok', flush=True)\n"
+        "    sys.exit(0)\n"
+    )
+
+    def cmd_factory():
+        return [sys.executable, "-c", script, str(flag)]
+
+    stalls = []
+    result = te.run_monitored_train(
+        cmd_factory,
+        log_path,
+        _subprocess_env(),
+        prefix="[test] ",
+        stall_timeout_min=0.02,
+        max_stall_retries=1,
+        activity_paths=(),
+        on_stall=stalls.append,
+        kill_grace_s=0.5,
+        gpu_release_s=0.0,
+    )
+    assert result.exit_code == 0
+    assert not result.stall_exhausted
+    assert result.stall_restarts == 1
+    assert stalls == [1]
+    text = log_path.read_text()
+    assert "[STALL]" in text
+    assert "attempt1-start" in text
+    assert "attempt2-ok" in text
+
+
+def test_run_monitored_train_stall_exhaustion_cleans_process_group(
+    tmp_path,
+):
+    pid_file = tmp_path / "pids.txt"
+    log_path = tmp_path / "train.log"
+    script = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(30)'])\n"
+        "with p.open('a') as fh:\n"
+        "    fh.write(f'{os.getpid()} {child.pid}\\n')\n"
+        "time.sleep(30)\n"
+    )
+    stalls = []
+    result = te.run_monitored_train(
+        [sys.executable, "-c", script, str(pid_file)],
+        log_path,
+        _subprocess_env(),
+        stall_timeout_min=0.01,
+        max_stall_retries=1,
+        on_stall=stalls.append,
+        kill_grace_s=0.3,
+        gpu_release_s=0.0,
+    )
+    assert result.stall_exhausted
+    assert result.exit_code == 124
+    assert result.stall_restarts == 2
+    assert stalls == [1, 2]
+    assert "[STALL]" in log_path.read_text()
+    pids = [int(x) for x in pid_file.read_text().split()]
+    assert len(pids) == 4
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            alive.append(pid)
+        if not alive:
+            break
+        time.sleep(0.05)
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_run_ensemble_stall_exhaustion_fails_atomically(
+    monkeypatch, tmp_path
+):
+    cfg = make_cfg()
+    cfg.training.total_steps = 4
+    cfg_path = tmp_path / "cfg.yaml"
+    save_config(cfg, cfg_path)
+    out = tmp_path / "ensemble"
+    calls = []
+    monkeypatch.setattr(te, "preflight_data_and_cache", lambda _cfg: None)
+    monkeypatch.setattr(te, "check_resources", lambda *a, **k: None)
+    monkeypatch.setattr(te, "child_env", lambda _out: {})
+
+    def fake_monitored(*args, **kwargs):
+        calls.append((args, kwargs))
+        on_stall = kwargs["on_stall"]
+        on_stall(1)
+        on_stall(2)
+        mid = te.load_manifest(out / "manifest.json")
+        assert mid["members"][0]["stall_restarts"] == 2
+        assert mid["members"][0]["status"] == "running"
+        return te.MonitoredTrainResult(
+            124, 2, True, "stall timeout test")
+
+    monkeypatch.setattr(te, "run_member_monitored", fake_monitored)
+    args = _ensemble_args(
+        cfg_path,
+        out,
+        "--num-models",
+        "2",
+        "--stall-timeout-min",
+        "0.02",
+        "--max-stall-retries",
+        "1",
+    )
+    assert te.run_ensemble(args) == 124
+    assert len(calls) == 1
+    assert calls[0][1]["stall_timeout_min"] == pytest.approx(0.02)
+    assert calls[0][1]["max_stall_retries"] == 1
+    manifest = te.load_manifest(out / "manifest.json")
+    assert manifest["members"][0]["status"] == "failed"
+    assert manifest["members"][0]["exit_code"] == 124
+    assert manifest["members"][0]["stall_restarts"] == 2
+    assert "stall watchdog exhausted" in manifest["members"][0]["error"]
+    assert manifest["members"][1]["status"] == "pending"
+    assert not (out / "manifest.json.tmp").exists()
 
 
 def test_ensemble_manifest_handoff(tmp_path):

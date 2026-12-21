@@ -12,7 +12,7 @@ data:
   max_bond_len: 4.5
   coord_scale: 10.0
   pad_multiple: 32
-  num_workers: 2
+  num_workers: 0
   pin_memory: false  # avoid ROCm/WSL pinned-host allocation path (transient dxg OOM)
   crop_len: 128
   cluster_balanced: true
@@ -77,7 +77,7 @@ training:
   compile: true
   log_interval: 100
   val_interval: 5000
-  checkpoint_interval: 10000
+  checkpoint_interval: 5000
   keep_checkpoints: 0
   output_dir: /mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens
 

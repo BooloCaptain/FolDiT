@@ -14,13 +14,17 @@ import dataclasses
 import hashlib
 import json
 import os
+import queue
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from .config import DEFAULT_CONFIG_PATH, Config, load_config, save_config
 
@@ -29,6 +33,10 @@ IGNORED_CONFIG_FIELDS = ("seed", "output_dir", "resume")
 DEFAULT_NUM_MODELS = 5
 DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_MIN_RAM_GB = 2.0
+DEFAULT_STALL_TIMEOUT_MIN = 10.0
+DEFAULT_MAX_STALL_RETRIES = 3
+STALL_KILL_GRACE_S = 10.0
+STALL_GPU_RELEASE_S = 15.0
 SUMMARY_FIELDS = [
     "index",
     "seed",
@@ -113,11 +121,22 @@ def _build_members(seeds: Sequence[int]) -> List[Dict]:
             "steps_completed": 0,
             "best_val_tm": None,
             "pruned_last": False,
+            "stall_restarts": 0,
             "started_at": None,
             "finished_at": None,
         }
         for index, seed in enumerate(seeds)
     ]
+
+
+@dataclasses.dataclass
+class MonitoredTrainResult:
+    """Outcome of a stall-monitored training subprocess run."""
+
+    exit_code: int
+    stall_restarts: int
+    stall_exhausted: bool
+    last_error: Optional[str] = None
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -428,34 +447,238 @@ def build_train_command(
     ]
 
 
-def run_member_command(
-    cmd: Sequence[str],
+def _pump_stdout(proc: subprocess.Popen, out: "queue.Queue") -> None:
+    """Forward child stdout lines to a queue, signalling EOF with None."""
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            out.put(line)
+    finally:
+        out.put(None)
+
+
+def _activity_signature(paths: Sequence[Path]) -> tuple:
+    """Return a cheap (mtime, size) signature for activity files."""
+    signature = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            signature.append((str(path), None, None))
+    return tuple(signature)
+
+
+def _terminate_process_group(proc: subprocess.Popen,
+                             grace_s: float) -> None:
+    """SIGTERM then SIGKILL the child process group, reaping the child."""
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.terminate()
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+    try:
+        proc.wait(timeout=max(1.0, float(grace_s)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def run_monitored_train(
+    cmd_factory: Union[Sequence[str], Callable[[], Sequence[str]]],
     log_path: Path,
     env: Dict[str, str],
-    member_index: int,
-) -> int:
-    """Run one member subprocess, teeing output to train.log and stdout."""
+    *,
+    prefix: str = "",
+    stall_timeout_min: float = DEFAULT_STALL_TIMEOUT_MIN,
+    max_stall_retries: int = DEFAULT_MAX_STALL_RETRIES,
+    activity_paths: Sequence[Path] = (),
+    on_stall: Optional[Callable[[int], None]] = None,
+    append_log: bool = False,
+    kill_grace_s: Optional[float] = None,
+    gpu_release_s: Optional[float] = None,
+) -> MonitoredTrainResult:
+    """Run a training subprocess in its own process group with a watchdog.
+
+    Activity is refreshed by child output or changes to any file in
+    ``activity_paths``.  When no activity arrives for ``stall_timeout_min``
+    minutes the whole process group is terminated, the optional ``on_stall``
+    callback runs, and the command is rebuilt via ``cmd_factory`` for an
+    auto-resumed attempt.  After ``max_stall_retries`` retries the result is
+    marked ``stall_exhausted`` with exit code 124.
+    """
+    if float(stall_timeout_min) < 0:
+        raise ValueError("stall_timeout_min must be >= 0.")
+    if int(max_stall_retries) < 0:
+        raise ValueError("max_stall_retries must be >= 0.")
+    grace = STALL_KILL_GRACE_S if kill_grace_s is None else kill_grace_s
+    release = STALL_GPU_RELEASE_S if gpu_release_s is None else gpu_release_s
+    stall_timeout_s = float(stall_timeout_min) * 60.0
+    log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    prefix = f"[member {member_index:02d}] "
-    with open(log_path, "w") as log_fh:
-        proc = subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
+    stalls = 0
+    attempt = 0
+
+    while True:
+        cmd = list(cmd_factory() if callable(cmd_factory) else cmd_factory)
+        attempt += 1
+        mode = "a" if (append_log or attempt > 1) else "w"
+        stalled = False
+        idle_min = 0.0
+        exit_code: Optional[int] = None
+        with open(log_path, mode) as log_fh:
+            popen_kwargs: Dict = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "env": env,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            out: "queue.Queue" = queue.Queue()
+            reader = threading.Thread(
+                target=_pump_stdout, args=(proc, out), daemon=True)
+            reader.start()
+            last_activity = time.monotonic()
+            last_sig = _activity_signature(activity_paths)
+            poll_s = (
+                0.2 if stall_timeout_s <= 0
+                else min(0.2, max(0.05, stall_timeout_s / 20.0))
+            )
+            try:
+                while True:
+                    try:
+                        item = out.get(timeout=poll_s)
+                    except queue.Empty:
+                        item = ""
+                    if item is None:
+                        reader.join(timeout=1.0)
+                    elif item:
+                        log_fh.write(item)
+                        log_fh.flush()
+                        sys.stdout.write(prefix + item)
+                        sys.stdout.flush()
+                        last_activity = time.monotonic()
+                    rc = proc.poll()
+                    if rc is not None:
+                        exit_code = rc
+                        break
+                    now = time.monotonic()
+                    sig = _activity_signature(activity_paths)
+                    if sig != last_sig:
+                        last_sig = sig
+                        last_activity = now
+                    if (stall_timeout_s > 0
+                            and now - last_activity >= stall_timeout_s):
+                        stalled = True
+                        idle_min = (now - last_activity) / 60.0
+                        break
+                if stalled:
+                    banner = (
+                        f"no output or metrics activity for {idle_min:.2f} "
+                        f"min (timeout {stall_timeout_min:g} min); killing "
+                        f"process group {proc.pid}.\n"
+                    )
+                    log_fh.write("[STALL] " + banner)
+                    log_fh.flush()
+                    sys.stdout.write(prefix + "[STALL] " + banner)
+                    sys.stdout.flush()
+                    _terminate_process_group(proc, grace)
+                    reader.join(timeout=2.0)
+                else:
+                    reader.join(timeout=2.0)
+                    while True:
+                        try:
+                            item = out.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is None:
+                            continue
+                        log_fh.write(item)
+                        log_fh.flush()
+                        sys.stdout.write(prefix + item)
+                        sys.stdout.flush()
+                    if exit_code is None:
+                        exit_code = proc.wait()
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        if not stalled:
+            return MonitoredTrainResult(
+                int(exit_code or 0), stalls, False, None)
+        stalls += 1
+        last_error = (
+            f"stall timeout: {idle_min:.2f} min idle "
+            f"(limit {stall_timeout_min:g} min) on attempt {attempt}"
         )
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                log_fh.write(line)
-                log_fh.flush()
-                sys.stdout.write(prefix + line)
-                sys.stdout.flush()
-        finally:
-            proc.stdout.close()
-        return proc.wait()
+        if float(release) > 0:
+            time.sleep(float(release))
+        if on_stall is not None:
+            on_stall(stalls)
+        if stalls <= int(max_stall_retries):
+            continue
+        return MonitoredTrainResult(124, stalls, True, last_error)
+
+
+def run_member_monitored(
+    config_path: Path,
+    seed: int,
+    member_dir: Path,
+    val_seed: int,
+    env: Dict[str, str],
+    member_index: int,
+    *,
+    initial_resume: bool,
+    stall_timeout_min: float = DEFAULT_STALL_TIMEOUT_MIN,
+    max_stall_retries: int = DEFAULT_MAX_STALL_RETRIES,
+    append_log: bool = False,
+    on_stall: Optional[Callable[[int], None]] = None,
+) -> MonitoredTrainResult:
+    """Run one ensemble member with stall monitoring and auto-resume."""
+    attempt_state = {"first": True}
+
+    def cmd_factory() -> List[str]:
+        if attempt_state["first"]:
+            resume = bool(initial_resume)
+            attempt_state["first"] = False
+        else:
+            resume = (member_dir / "last.pt").is_file()
+        return build_train_command(
+            config_path, seed, member_dir, val_seed, resume
+        )
+
+    member_dir.mkdir(parents=True, exist_ok=True)
+    return run_monitored_train(
+        cmd_factory,
+        member_dir / "train.log",
+        env,
+        prefix=f"[member {member_index:02d}] ",
+        stall_timeout_min=stall_timeout_min,
+        max_stall_retries=max_stall_retries,
+        activity_paths=(
+            member_dir / "train_metrics.csv",
+            member_dir / "val_metrics.csv",
+        ),
+        on_stall=on_stall,
+        append_log=append_log,
+    )
 
 
 def _manifest_mismatch(
@@ -550,6 +773,8 @@ def run_ensemble(args: argparse.Namespace) -> int:
             "members": _build_members(seeds),
         }
 
+    for member in manifest["members"]:
+        member.setdefault("stall_restarts", 0)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not snapshot_path.exists():
         _write_config_snapshot(cfg, snapshot_path)
@@ -609,13 +834,6 @@ def run_ensemble(args: argparse.Namespace) -> int:
             member["best_val_tm"] = best_tm
         save_manifest(manifest_path, manifest)
         write_summary(summary_path, manifest)
-        cmd = build_train_command(
-            snapshot_path,
-            int(member["seed"]),
-            member_dir,
-            val_seed,
-            resume,
-        )
         env = child_env(out_dir)
         mode = (
             f"resuming at step {step}" if resume else "starting fresh"
@@ -624,12 +842,32 @@ def run_ensemble(args: argparse.Namespace) -> int:
             f"[ENSEMBLE] member {member['index']:02d} "
             f"(seed {member['seed']}): {mode}"
         )
+
+        def _record_stall(_count: int,
+                          _member: Dict = member) -> None:
+            _member["stall_restarts"] = int(
+                _member.get("stall_restarts", 0) or 0) + 1
+            save_manifest(manifest_path, manifest)
+            write_summary(summary_path, manifest)
+            print(
+                f"[ENSEMBLE] member {_member['index']:02d} stall "
+                f"restart {_member['stall_restarts']} recorded."
+            )
+
         try:
-            exit_code = run_member_command(
-                cmd,
-                member_dir / "train.log",
+            result = run_member_monitored(
+                snapshot_path,
+                int(member["seed"]),
+                member_dir,
+                val_seed,
                 env,
                 int(member["index"]),
+                initial_resume=resume,
+                stall_timeout_min=args.stall_timeout_min,
+                max_stall_retries=args.max_stall_retries,
+                append_log=bool(
+                    resume or (member_dir / "train.log").is_file()),
+                on_stall=_record_stall,
             )
         except Exception as exc:
             member["status"] = "failed"
@@ -641,6 +879,24 @@ def run_ensemble(args: argparse.Namespace) -> int:
             print(f"[ENSEMBLE] member {member['index']:02d} launch error: "
                   f"{exc}")
             return 1
+        if result.stall_exhausted:
+            member["status"] = "failed"
+            member["exit_code"] = 124
+            member["error"] = (
+                "stall watchdog exhausted after "
+                f"{result.stall_restarts} stall(s): {result.last_error}"
+            )
+            member["finished_at"] = _now()
+            member["stall_restarts"] = int(
+                member.get("stall_restarts", 0) or 0)
+            save_manifest(manifest_path, manifest)
+            write_summary(summary_path, manifest)
+            print(
+                f"[ENSEMBLE] member {member['index']:02d} failed: "
+                f"{member['error']} (fail-fast)."
+            )
+            return 124
+        exit_code = result.exit_code
         if exit_code != 0:
             member["status"] = "failed"
             member["exit_code"] = int(exit_code)
@@ -761,6 +1017,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MIN_RAM_GB,
         help=f"minimum available RAM GiB "
         f"(default: {DEFAULT_MIN_RAM_GB})",
+    )
+    parser.add_argument(
+        "--stall-timeout-min",
+        type=float,
+        default=DEFAULT_STALL_TIMEOUT_MIN,
+        help=f"kill and auto-resume a member after this many minutes with "
+        f"no output or metrics activity; 0 disables "
+        f"(default: {DEFAULT_STALL_TIMEOUT_MIN:g})",
+    )
+    parser.add_argument(
+        "--max-stall-retries",
+        type=int,
+        default=DEFAULT_MAX_STALL_RETRIES,
+        help=f"maximum consecutive stall kills/resumes per member "
+        f"(default: {DEFAULT_MAX_STALL_RETRIES})",
     )
     return parser
 
