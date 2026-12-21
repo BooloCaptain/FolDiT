@@ -261,6 +261,20 @@ class TokenMeter:
         return self.total + int(self.acc.item())
 
 
+def check_step_finite(loss: torch.Tensor,
+                      grads: List[torch.Tensor]) -> tuple[torch.Tensor, bool]:
+    """Return ``(total_norm, ok)`` where ``ok`` is False on non-finite loss/grad.
+
+    Called before gradient clipping: ``clip_grad_norm_`` computes
+    ``clip_coef = max_norm / (inf + 1e-6) = 0`` for a non-finite total norm,
+    and ``0 * inf = nan`` would poison the parameters on ``opt.step()``.
+    """
+    total_norm = (torch.nn.utils.get_total_norm(grads, 2.0)
+                  if grads else torch.zeros((), device=loss.device))
+    ok = bool((torch.isfinite(loss) & torch.isfinite(total_norm)).item())
+    return total_norm, ok
+
+
 def build_lr_scheduler(opt, cfg: Config):
     def lr_lambda(step: int) -> float:
         return lr_multiplier_at(
@@ -456,6 +470,10 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     model.train()
     time_acc = data_wait_acc = 0.0
     steps_since_log = 0
+    consecutive_skips = 0
+    total_skips = 0
+    max_consecutive_skips = 5
+    max_total_skips = 20
     active_train_s = 0.0
     tok_meter = TokenMeter(device)
     tok_meter.total = tokens_seen
@@ -488,19 +506,53 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(),
-                                                  cfg.training.grad_clip)
-        opt.step()
+        params_with_grad = [p for p in model.parameters()
+                            if p.grad is not None]
+        grads = [p.grad for p in params_with_grad]
+        # One scalar sync per step; check before clipping so a non-finite
+        # gradient is skipped instead of poisoning the weights with NaN.
+        total_norm, step_ok = check_step_finite(loss, grads)
+        if step_ok:
+            torch.nn.utils.clip_grads_with_norm_(
+                params_with_grad, cfg.training.grad_clip, total_norm)
+            opt.step()
+            ema.update(model, step)
+            consecutive_skips = 0
+            tok_meter.add(valid.sum() * cfg.training.num_copies)
+            with torch.no_grad():
+                acc["loss"] = acc.get("loss", zero) + loss.detach()
+                acc["grad_norm"] = (acc.get("grad_norm", zero)
+                                    + total_norm.detach())
+                for k in LOG_KEYS[2:]:
+                    if k in out:
+                        acc[k] = acc.get(k, zero) + out[k]
+            steps_since_log += 1
+        else:
+            bad_param = None
+            for name, p in model.named_parameters():
+                if (p.grad is not None
+                        and not bool(torch.isfinite(p.grad).all())):
+                    bad_param = name
+                    break
+            scalars = ", ".join(
+                f"{k}={float(v.detach()):.4g}" for k, v in out.items()
+                if torch.is_tensor(v) and v.numel() == 1)
+            consecutive_skips += 1
+            total_skips += 1
+            print(f"[TRAIN] skipping step {step + 1}: non-finite "
+                  f"loss={float(loss.detach()):.4g} "
+                  f"grad_norm={float(total_norm.detach()):.4g} "
+                  f"first_bad_grad={bad_param} ({scalars}); "
+                  f"skips consecutive={consecutive_skips} "
+                  f"total={total_skips}", flush=True)
+            opt.zero_grad(set_to_none=True)
+            if (consecutive_skips >= max_consecutive_skips
+                    or total_skips > max_total_skips):
+                raise RuntimeError(
+                    f"aborting after {total_skips} skipped step(s) "
+                    f"({consecutive_skips} consecutive) at step "
+                    f"{step + 1}; last bad grad={bad_param}.")
         scheduler.step()
-        ema.update(model, step)
-        tok_meter.add(valid.sum() * cfg.training.num_copies)
-        with torch.no_grad():
-            acc["loss"] = acc.get("loss", zero) + loss.detach()
-            acc["grad_norm"] = acc.get("grad_norm", zero) + grad_norm.detach()
-            for k in LOG_KEYS[2:]:
-                if k in out:
-                    acc[k] = acc.get(k, zero) + out[k]
-        steps_since_log += 1
 
         if (step + 1) % cfg.training.log_interval == 0:
             if device.type == "cuda":
@@ -525,10 +577,12 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
                    "lr": scheduler.get_last_lr()[0]}
             for k in LOG_KEYS:
                 if k in acc:
-                    row[k] = round(float(acc[k].item()) / steps_since_log, 5)
+                    row[k] = round(float(acc[k].item())
+                                   / max(steps_since_log, 1), 5)
             train_logger.log(row)
             print(f"[TRAIN] step {step + 1}/{cfg.training.total_steps} "
-                  f"loss {row['loss']:.4f} active {active_train_s:.0f}s")
+                  f"loss {row.get('loss', float('nan')):.4f} "
+                  f"active {active_train_s:.0f}s")
             acc, steps_since_log = {}, 0
             time_acc = data_wait_acc = 0.0
             seg_t0 = time.time()

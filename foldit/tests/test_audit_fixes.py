@@ -14,8 +14,8 @@ from foldit.flow import (
 from foldit.model import DiTBlock, MiniSimpleFoldDiT, QKNorm, rope_cos_sin
 from foldit.train import (
     EMA, MuonAdamW, TokenMeter, build_lr_scheduler, build_optimizer,
-    load_existing_snapshots, lr_multiplier_at, save_resume_checkpoint,
-    save_step_snapshot,
+    check_step_finite, load_existing_snapshots, lr_multiplier_at,
+    save_resume_checkpoint, save_step_snapshot,
 )
 
 from conftest import esm_dim_for, make_batch, make_cfg
@@ -319,3 +319,40 @@ def test_lr_warmup_step_zero_and_boundaries():
     assert lr_multiplier_at(999, 1000, 10000, 0.1) == pytest.approx(1.0)
     assert lr_multiplier_at(1000, 1000, 10000, 0.1) == pytest.approx(1.0)
     assert lr_multiplier_at(10000, 1000, 10000, 0.1) == pytest.approx(0.1)
+
+
+# 11. non-finite step guard (skip instead of poisoning weights) ------------
+def test_check_step_finite_flags_inf_and_nan():
+    loss = torch.tensor(1.0)
+    g_ok = torch.tensor([3.0, 4.0])
+    norm, ok = check_step_finite(loss, [g_ok])
+    assert ok and norm.item() == pytest.approx(5.0)
+    for bad in (torch.tensor([float("inf"), 1.0]),
+                torch.tensor([float("nan"), 1.0]),
+                torch.tensor([1e20, 1.0])):
+        norm, ok = check_step_finite(loss, [bad])
+        assert not ok
+        assert not torch.isfinite(norm)
+    norm, ok = check_step_finite(torch.tensor(float("nan")), [g_ok])
+    assert not ok
+    # No gradients at all (e.g., unused params): still finite and zero norm.
+    norm, ok = check_step_finite(loss, [])
+    assert ok and norm.item() == 0.0
+
+    # The old clip path turns an inf grad into NaN weights; the guard lets
+    # the caller skip the update instead.
+    p = torch.nn.Parameter(torch.ones(2))
+    p.grad = torch.tensor([float("inf"), float("inf")])
+    _, ok = check_step_finite(loss, [p.grad])
+    assert not ok
+    before = p.detach().clone()
+    p.grad = None
+    assert torch.equal(p, before)
+
+    # Finite step: pre-computed total norm + clip_grads_with_norm_ clips grads.
+    q = torch.nn.Parameter(torch.ones(2))
+    q.grad = torch.tensor([3.0, 4.0])
+    total_norm, ok = check_step_finite(loss, [q.grad])
+    assert ok
+    torch.nn.utils.clip_grads_with_norm_([q], 1.0, total_norm)
+    assert q.grad.tolist() == pytest.approx([0.6, 0.8])
