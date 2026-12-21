@@ -275,6 +275,63 @@ def check_step_finite(loss: torch.Tensor,
     return total_norm, ok
 
 
+def first_bad_grad_name(model: torch.nn.Module) -> str:
+    """Return the first parameter whose gradient has a non-finite entry."""
+    return next(
+        (n for n, p in model.named_parameters()
+         if p.grad is not None and not bool(torch.isfinite(p.grad).all())),
+        "loss_only")
+
+
+class NonFiniteSkipGuard:
+    """Per-step guard: skip non-finite updates, abort on divergence.
+
+    An isolated non-finite loss or gradient (e.g. a ROCm/WSL transient) is
+    absorbed by skipping the optimizer/scheduler/EMA update.  Five
+    consecutive skips or twenty-five total skips raise ``RuntimeError`` so a
+    genuinely diverged run still fails fast.
+    """
+
+    def __init__(self, max_consecutive_skips: int = 5,
+                 max_total_skips: int = 25):
+        self.max_consecutive = int(max_consecutive_skips)
+        self.max_total = int(max_total_skips)
+        self.consecutive_skips = 0
+        self.total_skips = 0
+
+    def apply(self, model: torch.nn.Module, opt, scheduler, ema,
+              loss: torch.Tensor, grads: List[torch.Tensor], *,
+              grad_clip: float, step: int):
+        """Apply one optimizer step, skipping non-finite loss/grad.
+
+        Returns ``(skipped, total_norm, first_bad_param)``.  Raises
+        ``RuntimeError`` when the consecutive or total skip limits are hit.
+        """
+        total_norm, ok = check_step_finite(loss, grads)
+        if ok:
+            params_with_grad = [p for p in model.parameters()
+                                if p.grad is not None]
+            torch.nn.utils.clip_grads_with_norm_(
+                params_with_grad, grad_clip, total_norm)
+            opt.step()
+            scheduler.step()
+            ema.update(model, step)
+            self.consecutive_skips = 0
+            return False, total_norm, None
+
+        bad_param = first_bad_grad_name(model)
+        opt.zero_grad(set_to_none=True)
+        self.consecutive_skips += 1
+        self.total_skips += 1
+        if (self.consecutive_skips >= self.max_consecutive
+                or self.total_skips >= self.max_total):
+            raise RuntimeError(
+                f"aborting after {self.total_skips} skipped step(s) "
+                f"({self.consecutive_skips} consecutive) at step {step}; "
+                f"last bad grad={bad_param}.")
+        return True, total_norm, bad_param
+
+
 def build_lr_scheduler(opt, cfg: Config):
     def lr_lambda(step: int) -> float:
         return lr_multiplier_at(
@@ -470,10 +527,8 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     model.train()
     time_acc = data_wait_acc = 0.0
     steps_since_log = 0
-    consecutive_skips = 0
-    total_skips = 0
-    max_consecutive_skips = 5
-    max_total_skips = 20
+    skip_guard = NonFiniteSkipGuard(max_consecutive_skips=5,
+                                    max_total_skips=25)
     active_train_s = 0.0
     tok_meter = TokenMeter(device)
     tok_meter.total = tokens_seen
@@ -506,18 +561,13 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
         loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        params_with_grad = [p for p in model.parameters()
-                            if p.grad is not None]
-        grads = [p.grad for p in params_with_grad]
-        # One scalar sync per step; check before clipping so a non-finite
-        # gradient is skipped instead of poisoning the weights with NaN.
-        total_norm, step_ok = check_step_finite(loss, grads)
-        if step_ok:
-            torch.nn.utils.clip_grads_with_norm_(
-                params_with_grad, cfg.training.grad_clip, total_norm)
-            opt.step()
-            ema.update(model, step)
-            consecutive_skips = 0
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        # One scalar sync per step; the guard skips non-finite updates
+        # before clipping/step so inf grads can't poison weights with NaN.
+        skipped, total_norm, bad_param = skip_guard.apply(
+            model, opt, scheduler, ema, loss, grads,
+            grad_clip=cfg.training.grad_clip, step=step + 1)
+        if not skipped:
             tok_meter.add(valid.sum() * cfg.training.num_copies)
             with torch.no_grad():
                 acc["loss"] = acc.get("loss", zero) + loss.detach()
@@ -528,31 +578,15 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
                         acc[k] = acc.get(k, zero) + out[k]
             steps_since_log += 1
         else:
-            bad_param = None
-            for name, p in model.named_parameters():
-                if (p.grad is not None
-                        and not bool(torch.isfinite(p.grad).all())):
-                    bad_param = name
-                    break
             scalars = ", ".join(
                 f"{k}={float(v.detach()):.4g}" for k, v in out.items()
                 if torch.is_tensor(v) and v.numel() == 1)
-            consecutive_skips += 1
-            total_skips += 1
             print(f"[TRAIN] skipping step {step + 1}: non-finite "
                   f"loss={float(loss.detach()):.4g} "
                   f"grad_norm={float(total_norm.detach()):.4g} "
-                  f"first_bad_grad={bad_param} ({scalars}); "
-                  f"skips consecutive={consecutive_skips} "
-                  f"total={total_skips}", flush=True)
-            opt.zero_grad(set_to_none=True)
-            if (consecutive_skips >= max_consecutive_skips
-                    or total_skips > max_total_skips):
-                raise RuntimeError(
-                    f"aborting after {total_skips} skipped step(s) "
-                    f"({consecutive_skips} consecutive) at step "
-                    f"{step + 1}; last bad grad={bad_param}.")
-        scheduler.step()
+                  f"first_bad_param={bad_param} ({scalars}); "
+                  f"consecutive_skips={skip_guard.consecutive_skips} "
+                  f"total_skips={skip_guard.total_skips}", flush=True)
 
         if (step + 1) % cfg.training.log_interval == 0:
             if device.type == "cuda":
@@ -633,7 +667,9 @@ def train(cfg: Config, cache_dir: Optional[str] = None,
     tokens_seen = tok_meter.peek_total()
     save_resume_checkpoint(last_path, model, ema, opt, scheduler, step,
                            tokens_seen, best_tm)
-    print(f"[TRAIN] done. best val_tm={best_tm:.4f}; best -> {best_path}")
+    print(f"[TRAIN] done. best val_tm={best_tm:.4f}; best -> {best_path}; "
+          f"non-finite skips total={skip_guard.total_skips} "
+          f"(consecutive={skip_guard.consecutive_skips})")
     return best_path
 
 

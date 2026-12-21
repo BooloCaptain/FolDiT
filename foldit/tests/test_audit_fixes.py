@@ -13,9 +13,9 @@ from foldit.flow import (
 )
 from foldit.model import DiTBlock, MiniSimpleFoldDiT, QKNorm, rope_cos_sin
 from foldit.train import (
-    EMA, MuonAdamW, TokenMeter, build_lr_scheduler, build_optimizer,
-    check_step_finite, load_existing_snapshots, lr_multiplier_at,
-    save_resume_checkpoint, save_step_snapshot,
+    EMA, MuonAdamW, NonFiniteSkipGuard, TokenMeter, build_lr_scheduler,
+    build_optimizer, check_step_finite, load_existing_snapshots,
+    lr_multiplier_at, save_resume_checkpoint, save_step_snapshot,
 )
 
 from conftest import esm_dim_for, make_batch, make_cfg
@@ -356,3 +356,95 @@ def test_check_step_finite_flags_inf_and_nan():
     assert ok
     torch.nn.utils.clip_grads_with_norm_([q], 1.0, total_norm)
     assert q.grad.tolist() == pytest.approx([0.6, 0.8])
+
+
+def test_nonfinite_skip_guard_skips_inf_step_without_poisoning():
+    model = torch.nn.Linear(2, 2)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+        model.bias.fill_(0.0)
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    step_calls = []
+    orig_step = opt.step
+
+    def spy_step(*args, **kwargs):
+        step_calls.append(1)
+        return orig_step(*args, **kwargs)
+
+    opt.step = spy_step
+
+    class _Counter:
+        def __init__(self):
+            self.calls = 0
+
+        def step(self):
+            self.calls += 1
+
+        def update(self, m, step):
+            self.calls += 1
+
+    scheduler, ema = _Counter(), _Counter()
+    guard = NonFiniteSkipGuard()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    loss = model(torch.ones(1, 2)).sum()
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    model.weight.grad = torch.tensor([[float("inf"), 1.0],
+                                      [1.0, 1.0]])
+    skipped, _, bad = guard.apply(
+        model, opt, scheduler, ema, loss,
+        [p.grad for p in model.parameters() if p.grad is not None],
+        grad_clip=1.0, step=1)
+    assert skipped and bad == "weight"
+    assert step_calls == []
+    assert scheduler.calls == 0 and ema.calls == 0
+    for n, p in model.named_parameters():
+        assert torch.isfinite(p).all(), n
+        assert torch.equal(p, before[n]), n
+    assert guard.consecutive_skips == 1 and guard.total_skips == 1
+
+    # A following finite step updates normally and resets the streak.
+    loss2 = model(torch.ones(1, 2)).sum()
+    opt.zero_grad(set_to_none=True)
+    loss2.backward()
+    skipped, _, _ = guard.apply(
+        model, opt, scheduler, ema, loss2,
+        [p.grad for p in model.parameters() if p.grad is not None],
+        grad_clip=1.0, step=2)
+    assert not skipped
+    assert len(step_calls) == 1
+    assert scheduler.calls == 1 and ema.calls == 1
+    assert guard.consecutive_skips == 0 and guard.total_skips == 1
+
+
+def test_nonfinite_skip_guard_aborts_after_five_consecutive_skips():
+    model = torch.nn.Linear(2, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+
+    class _Noop:
+        def step(self):
+            pass
+
+        def update(self, m, step):
+            pass
+
+    guard = NonFiniteSkipGuard()
+    for i in range(4):
+        grad = torch.tensor([[float("inf"), 1.0], [1.0, 1.0]])
+        if model.weight.grad is None:
+            model.weight.grad = grad.clone()
+        else:
+            model.weight.grad.copy_(grad)
+        skipped, _, _ = guard.apply(
+            model, opt, _Noop(), _Noop(), torch.tensor(1.0),
+            [model.weight.grad], grad_clip=1.0, step=i + 1)
+        assert skipped
+    assert guard.consecutive_skips == 4
+
+    with pytest.raises(RuntimeError, match="skipped step"):
+        guard.apply(model, opt, _Noop(), _Noop(),
+                    torch.tensor(float("nan")),
+                    [torch.tensor([float("inf"), 1.0])],
+                    grad_clip=1.0, step=5)
+    assert guard.total_skips == 5
