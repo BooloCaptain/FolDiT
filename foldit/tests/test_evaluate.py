@@ -13,6 +13,13 @@ from foldit.flow import sample
 from foldit.model import MiniSimpleFoldDiT
 
 from conftest import esm_dim_for, make_cfg, make_protein
+from report_helpers import (
+    find_glossary,
+    glossary_groups_nonempty,
+    glossary_summary_count,
+    table_row_counts,
+    unused_glossary_terms,
+)
 
 
 def test_batched_k_sampling_finite():
@@ -125,10 +132,16 @@ def test_run_report_from_dir_offline(tmp_path, monkeypatch):
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
     assert "Headline Summary" in plain
-    assert "Full Metric Table" in plain
+    assert "Additional Metrics (not shown above)" in plain
+    assert "Full Metric Table" not in plain
     assert '<p class="sub">Evaluation · split=valid' in text
     assert "<h1>protX-1 · Chain A (L = 24)</h1>" in text
-    assert 'class="tip"' in text and "glossary-group" in text
+    assert 'class="tip"' in text
+    assert 'id="glossary"' not in text
+    assert 'href="../evaluation_report.html#glossary"' in text
+    csv_path = out / "evaluation_per_protein.csv"
+    assert csv_path.exists()
+    assert len(csv_path.read_text().splitlines()) == 2
     report_text = report.read_text(errors="ignore")
     report_plain = re.sub(r"<[^>]+>", "", report_text)
     assert "Hard lDDT-Cα (mean over K draws)" in report_plain
@@ -136,7 +149,25 @@ def test_run_report_from_dir_offline(tmp_path, monkeypatch):
     assert "max-width: 1240px" in report_text
     assert '<details class="aux"' in report_text
     assert "Curated Examples" in report_text
+    assert 'href="evaluation_per_protein.csv"' in report_text
+    assert "evaluation_per_protein.csv" in report_plain
+    assert "Raw Data Files" in report_plain
+    assert "Full Per-Protein Table" not in report_plain
+    assert max(table_row_counts(report_text)) < 174
+    glossary = find_glossary(report_text)
+    count = glossary_summary_count(glossary)
+    assert count is not None and 0 < count < 146
+    assert glossary_groups_nonempty(glossary)
+    assert not unused_glossary_terms(report_text)
     assert report_text.count("Plotly.newPlot") >= 4
+    assert {p.name: p.read_bytes() for p in eval_dir.iterdir()} == snapshot
+    full_dir = tmp_path / "report_full"
+    full_report = run_report_from_dir(
+        eval_dir, full_dir, cfg=make_cfg(), viz_proteins=1,
+        plotly_js="directory", include_full_tables=True)
+    full_text = full_report.read_text(errors="ignore")
+    assert "Full Per-Protein Table (1 proteins)" in re.sub(
+        r"<[^>]+>", "", full_text)
     assert {p.name: p.read_bytes() for p in eval_dir.iterdir()} == snapshot
 
 

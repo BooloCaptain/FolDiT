@@ -513,6 +513,7 @@ def run_calibration(
     examples: int = 6,
     plotly_js: str = "directory",
     manifest_meta: Sequence[Mapping[str, Any]] | None = None,
+    include_full_tables: bool = False,
 ) -> Path:
     """Run the full calibration analysis and write all report artifacts."""
     archives = [Path(path) for path in archives]
@@ -1188,6 +1189,7 @@ def run_calibration(
         links=links,
         title="Calibration Report",
         plotly_js=plotly_js,
+        include_full_tables=include_full_tables,
     )
     print(
         f"Saved calibration report for {len(records)} proteins "
@@ -1228,6 +1230,9 @@ def main() -> None:
     parser.add_argument("--examples", type=int, default=6)
     parser.add_argument("--plotly-js", default="directory",
                         choices=["directory", "cdn", "inline"])
+    parser.add_argument(
+        "--include-full-tables", action="store_true", default=False,
+        help="include full 174-row HTML tables (default: raw-data links)")
     args = parser.parse_args()
     archives = args.archives
     if archives is None:
@@ -1254,6 +1259,7 @@ def main() -> None:
         examples=args.examples,
         plotly_js=args.plotly_js,
         manifest_meta=manifest_meta,
+        include_full_tables=args.include_full_tables,
     )
 
 

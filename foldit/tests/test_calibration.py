@@ -15,6 +15,17 @@ from foldit.calibration import (
     run_calibration,
 )
 from foldit.uncertainty import decompose_uncertainty
+from report_helpers import (
+    find_aux_details,
+    find_glossary,
+    glossary_groups_nonempty,
+    glossary_summary_count,
+    headline_aux_labels,
+    table_first_column,
+    table_row_counts,
+    tables_with_titles,
+    unused_glossary_terms,
+)
 
 
 def _make_archives(
@@ -155,7 +166,13 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
         assert "Per-Residue Calibration Scatter" in plain
         assert "Ground truth is the solid light-gray ghost" in plain
         assert 'class="tip"' in text and 'data-tip=' in text
-        assert "glossary-group" in text
+        assert 'id="glossary"' not in text
+        assert 'href="../calibration_report.html#glossary"' in text
+        assert "Additional Metrics (not shown above)" in plain
+        assert "Full Metric Dump" not in plain
+        headline_labels, aux_labels = headline_aux_labels(text)
+        assert headline_labels and aux_labels
+        assert not (set(headline_labels) & set(aux_labels))
         assert text.count("Plotly.newPlot") == 4
         assert "<h1>" in text and '<p class="sub">Archetype:' in text
     report_text = (out / "calibration_report.html").read_text(
@@ -175,6 +192,34 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
         "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα / Cα error)"
         in report_plain
     )
+    assert "Within-chain median ρ [IQR]" in report_plain
+    assert "n pos / n neg" in report_plain
+    residue_sel = next(
+        table
+        for title, table in tables_with_titles(report_text)
+        if title.startswith(
+            "Selective Prediction & AUROC — Residue 1 − Hard lDDT-Cα")
+    )
+    residue_labels = table_first_column(residue_sel)
+    assert "Random" in residue_labels and "Oracle" in residue_labels
+    assert "Secondary Error Targets" in report_plain
+    assert "Additional AUROC Thresholds" in report_plain
+    assert "Raw Data Files" in report_plain
+    assert 'href="calibration_per_protein.csv"' in report_text
+    assert 'href="calibration_summary.json"' in report_text
+    assert 'href="m_ablation.csv"' in report_text
+    assert "Full Per-Protein Calibration Table" not in report_plain
+    assert "Pooled Residue Correlations (Full)" not in report_plain
+    assert "Residue Selective Prediction (All Risk Blocks)" not in report_plain
+    assert "Binned Error vs. Uncertainty (Deciles) — Raw Table" not in report_plain
+    aux = find_aux_details(report_text)
+    assert aux.count("<table") == 3
+    assert max(table_row_counts(report_text)) < 174
+    glossary = find_glossary(report_text)
+    count = glossary_summary_count(glossary)
+    assert count is not None and 0 < count < 146
+    assert glossary_groups_nonempty(glossary)
+    assert not unused_glossary_terms(report_text)
     assert 'class="tip"' in report_text and "glossary-group" in report_text
     assert (out / "plotly.min.js").exists()
 

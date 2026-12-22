@@ -19,6 +19,14 @@ from foldit.visualize import (
     uncertainty_profile_figure,
     write_uncertainty_html,
 )
+from report_helpers import (
+    find_glossary,
+    glossary_groups_nonempty,
+    glossary_summary_count,
+    headline_aux_labels,
+    table_row_counts,
+    unused_glossary_terms,
+)
 
 
 def _random_rotation(seed: int) -> np.ndarray:
@@ -234,7 +242,13 @@ def test_write_uncertainty_html_split_cards(tmp_path) -> None:
     assert "Pairwise Distance Variance Matrices" in plain
     assert "Per-Residue Uncertainty Profile" in plain
     assert "Headline Summary" in plain
-    assert 'class="tip"' in text and "glossary-group" in text
+    assert "Additional Metrics (not shown above)" in plain
+    assert 'class="tip"' in text
+    assert 'id="glossary"' not in text
+    assert 'href="../ensemble_report.html#glossary"' in text
+    headline_labels, aux_labels = headline_aux_labels(text)
+    assert headline_labels and aux_labels
+    assert not (set(headline_labels) & set(aux_labels))
     assert text.count("Plotly.newPlot") == 4
     assert '<h1>3i35-1 · Chain A (L = 4)</h1>' in text
     assert '<p class="sub">Ensemble UQ' in text
@@ -312,11 +326,32 @@ def test_analyze_archives(tmp_path) -> None:
         assert "between_unbiased" in result
     html_files = list((tmp_path / "proteins").glob("*.html"))
     assert len(html_files) == 1
-    assert "Unbiased" in html_files[0].read_text(errors="ignore")
-    assert "<table" in html_files[0].read_text(errors="ignore")
+    page_text = html_files[0].read_text(errors="ignore")
+    assert "Unbiased" in page_text
+    assert "<table" in page_text
+    assert "Additional Metrics (not shown above)" in re.sub(
+        r"<[^>]+>", "", page_text)
+    assert 'id="glossary"' not in page_text
+    assert 'href="../ensemble_report.html#glossary"' in page_text
+    headline_labels, aux_labels = headline_aux_labels(page_text)
+    assert headline_labels and aux_labels
+    assert not (set(headline_labels) & set(aux_labels))
     assert (tmp_path / "ensemble_report.html").exists()
     assert (tmp_path / "ensemble_summary.json").exists()
     assert (tmp_path / "ensemble_per_protein.csv").exists()
+    report_text = (tmp_path / "ensemble_report.html").read_text(
+        errors="ignore")
+    report_plain = re.sub(r"<[^>]+>", "", report_text)
+    assert "Raw Data Files" in report_plain
+    assert "Full Per-Protein UQ Table" not in report_plain
+    assert 'href="ensemble_per_protein.csv"' in report_text
+    assert 'href="ensemble_summary.json"' in report_text
+    assert max(table_row_counts(report_text)) < 174
+    glossary = find_glossary(report_text)
+    count = glossary_summary_count(glossary)
+    assert count is not None and 0 < count < 146
+    assert glossary_groups_nonempty(glossary)
+    assert not unused_glossary_terms(report_text)
     np.savez(
         paths[1],
         ids=["p", "p"],
@@ -480,6 +515,8 @@ def test_analyze_ground_truth_free(tmp_path, mode) -> None:
         text = path.read_text(errors="ignore")
         assert "<table" in text
         assert "Unbiased" in text
+        assert 'id="glossary"' not in text
+        assert 'href="../ensemble_report.html#glossary"' in text
     summary = json.loads((out / "ensemble_summary.json").read_text())
     assert summary["has_ground_truth"] is False
     assert summary["consensus"] is None
@@ -487,6 +524,9 @@ def test_analyze_ground_truth_free(tmp_path, mode) -> None:
     report_text = (out / "ensemble_report.html").read_text(errors="ignore")
     assert "max-width: 1240px" in report_text
     assert '<details class="aux"' in report_text
+    assert "Raw Data Files" in re.sub(r"<[^>]+>", "", report_text)
+    assert 'href="ensemble_per_protein.csv"' in report_text
+    assert 'href="ensemble_summary.json"' in report_text
 
 
 def test_analyze_report_only_reuses_source_npz(tmp_path) -> None:

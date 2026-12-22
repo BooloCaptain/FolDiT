@@ -420,6 +420,7 @@ def analyze(
     plotly_js: str = "directory",
     manifest_meta: Sequence[Mapping[str, Any]] | None = None,
     split: str = "valid",
+    include_full_tables: bool = False,
 ) -> Path:
     """Compare archives and write per-chain and ensemble-level reports."""
     path_list = [Path(path) for path in paths]
@@ -667,6 +668,7 @@ def analyze(
         links=links,
         title="Ensemble UQ Report",
         plotly_js=plotly_js,
+        include_full_tables=include_full_tables,
     )
     print(
         f"Saved {len(per_protein)} chain reports ({n_models} models, "
@@ -793,6 +795,9 @@ def main() -> None:
     parser.add_argument(
         "--report-only", action="store_true",
         help="analyze existing archives into --out without evaluating")
+    parser.add_argument(
+        "--include-full-tables", action="store_true", default=False,
+        help="include full 174-row HTML tables (default: raw-data links)")
     parser.add_argument("--plotly-js", default="directory",
                         choices=["directory", "cdn", "inline"])
     args = parser.parse_args()
@@ -847,6 +852,7 @@ def main() -> None:
         plotly_js=args.plotly_js,
         manifest_meta=manifest_meta,
         split=args.split or "valid",
+        include_full_tables=args.include_full_tables,
     )
 
 

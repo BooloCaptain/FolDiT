@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import html
 import math
 import re
@@ -918,9 +919,65 @@ def _decorate_text(value: Any) -> str:
     return _decorate_html_fragment(html.escape(str(value)))
 
 
-def _glossary_body() -> str:
-    parts: List[str] = []
+def _normalize_text(value: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(value)).strip()
+
+
+def _visible_page_text(html_text: str) -> str:
+    cleaned = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>",
+        " ",
+        html_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return _normalize_text(cleaned)
+
+
+def _term_appears(term: str, text: str) -> bool:
+    if not term:
+        return False
+    if len(term) <= 2:
+        pattern = (
+            r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
+        )
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    return term.casefold() in text.casefold()
+
+
+def _used_definition_groups(
+    reference_html: str,
+) -> List[tuple[str, List[tuple[str, tuple[str, ...], str]]]]:
+    tip_definitions = {
+        _normalize_text(match.group(1))
+        for match in re.finditer(r'data-tip="([^"]*)"', reference_html)
+    }
+    visible = _visible_page_text(reference_html)
+    groups: List[
+        tuple[str, List[tuple[str, tuple[str, ...], str]]]
+    ] = []
     for group_name, entries in _DEF_GROUPS_RESOLVED:
+        kept: List[tuple[str, tuple[str, ...], str]] = []
+        for canonical, aliases, definition in entries:
+            terms = (canonical, *aliases)
+            if (
+                _normalize_text(definition) in tip_definitions
+                or any(_term_appears(term, visible) for term in terms)
+            ):
+                kept.append((canonical, aliases, definition))
+        if kept:
+            groups.append((group_name, kept))
+    return groups
+
+
+def _glossary_body(
+    groups: Sequence[
+        tuple[str, List[tuple[str, tuple[str, ...], str]]]
+    ] | None = None,
+) -> str:
+    active_groups = _DEF_GROUPS_RESOLVED if groups is None else groups
+    parts: List[str] = []
+    for group_name, entries in active_groups:
         items: List[str] = []
         for canonical, _aliases, definition in entries:
             items.append(
@@ -976,6 +1033,66 @@ def render_summary_table(
     )
 
 
+def _file_size_text(path: Path) -> str:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "—"
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.2f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def _raw_file_entry(
+    out_dir: Path,
+    name: str,
+    description: str,
+    rows: int | None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "href": name,
+        "description": description,
+        "rows": rows,
+        "size": _file_size_text(out_dir / name),
+    }
+
+
+def render_raw_data_card(
+    entries: Sequence[Mapping[str, Any]],
+) -> str:
+    rows: List[List[str]] = []
+    for entry in entries:
+        name = str(entry["name"])
+        href = str(entry.get("href", name))
+        row_count = entry.get("rows")
+        rows_text = (
+            "—" if row_count is None else f"{int(row_count):,} rows"
+        )
+        rows.append([
+            f'<a href="{html.escape(href)}">{html.escape(name)}</a>',
+            html.escape(str(entry.get("description", ""))),
+            rows_text,
+            html.escape(str(entry.get("size", "—"))),
+        ])
+    return render_summary_table(
+        "Raw Data Files",
+        ["File", "Description", "Rows", "Size"],
+        rows,
+        raw_html=True,
+        note="Sibling raw data files written alongside this report.",
+    )
+
+
+def _nav_href(anchor: str) -> str:
+    text = str(anchor)
+    if text.startswith("#") or "/" in text or ".html" in text:
+        return text
+    return f"#{text}"
+
+
 def render_html_page(
     title: str,
     subtitle: str,
@@ -1019,7 +1136,7 @@ def render_html_page(
     nav_html = ""
     if nav:
         links = "".join(
-            f'<a href="#{html.escape(str(anchor))}">'
+            f'<a href="{html.escape(_nav_href(str(anchor)))}">'
             f"{html.escape(str(label))}</a>"
             for anchor, label in nav
         )
@@ -1069,9 +1186,23 @@ def render_details(
 def render_glossary(
     *, details_id: str = "glossary",
     title: str = "Glossary & Metric Definitions",
+    reference_html: str | None = None,
 ) -> str:
-    """Render the full grouped glossary as a collapsible card."""
-    return render_details(title, _glossary_body(), details_id=details_id)
+    """Render the grouped glossary as a collapsible card.
+
+    When ``reference_html`` is supplied, only definitions referenced by
+    that markup (tooltips or visible text) are included.
+    """
+    if reference_html is None:
+        return render_details(title, _glossary_body(), details_id=details_id)
+    groups = _used_definition_groups(reference_html)
+    count = sum(len(entries) for _name, entries in groups)
+    if not count:
+        return ""
+    summary = f"{title} ({count} terms used on this page)"
+    return render_details(
+        summary, _glossary_body(groups), details_id=details_id
+    )
 
 
 def _figure_html(fig) -> str:
@@ -1674,11 +1805,30 @@ _PROTEIN_TABLE_ORDER = (
 )
 
 
+_PROTEIN_HEADLINE_KEYS = frozenset({
+    "tm_mean",
+    "tm_medoid",
+    "tm_oracle",
+    "tm_mirror_inv_mean",
+    "lddt_ca_hard_medoid",
+    "lddt_ca_hard_mean",
+    "rmsd_medoid_angstrom",
+    "bond_len_err_angstrom",
+    "clash_excess_per_res_angstrom",
+    "chirality_right_pct",
+    "mirror_flip_pct",
+})
+
+
 def _protein_metric_rows(
     source: Mapping[str, Any],
+    *,
+    exclude_keys: frozenset[str] = frozenset(),
 ) -> List[tuple[str, str]]:
     rows: List[tuple[str, str]] = []
     for label, key, digits in _PROTEIN_TABLE_ORDER:
+        if key in exclude_keys:
+            continue
         if key not in source or source[key] is None:
             continue
         value = source[key]
@@ -1994,6 +2144,7 @@ def write_protein_html(
     js_dir=None,
     js_depth=0,
     back_link=None,
+    glossary_href: str = "../evaluation_report.html#glossary",
 ) -> Path:
     """Write a clean per-protein page with headline + auxiliary sections."""
     path = Path(path)
@@ -2092,12 +2243,15 @@ def write_protein_html(
         "Headline Summary", ["Metric", "Value"], headline_rows,
         note=("TM scores use proper-rotation Kabsch (SO(3)); TM Mirror-Inv "
               "is the O(3) mirror-invariant fold score."))
-    full_rows = _protein_metric_rows(source)
+    full_rows = _protein_metric_rows(
+        source, exclude_keys=_PROTEIN_HEADLINE_KEYS)
     full_table = render_summary_table(
-        "Full Metric Table", ["Metric", "Value"], full_rows,
-        note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
-              "Smooth lDDT-Cα uses the same thresholds with a sigmoid "
-              "surrogate (max ≈0.804 at zero error)."))
+        "Additional Metrics (not shown above)", ["Metric", "Value"],
+        full_rows,
+        note=("Metrics already displayed in the Headline Summary table are "
+              "omitted. Hard lDDT-Cα uses thresholds 0.5/1/2/4 Å at "
+              "15 Å cutoff; Smooth lDDT-Cα uses a sigmoid surrogate "
+              "(max ≈0.804 at zero error)."))
     fig = protein_figure(
         coords_arr, true_arr, valid_arr, lddt=lddt, lddt_hard=lddt_hard,
         rmsf=rmsf, medoid=medoid, title="",
@@ -2174,7 +2328,8 @@ def write_protein_html(
                       + "."))
 
     details = render_details(
-        f"Auxiliary Diagnostics — Full Metric Table ({len(full_rows)} metrics)",
+        f"Auxiliary Diagnostics — Additional Metrics "
+        f"({len(full_rows)} not shown above)",
         full_table, details_id="auxiliary")
 
     display_title = title or "Protein"
@@ -2187,12 +2342,11 @@ def write_protein_html(
     if profile_card is not None:
         sections.append(profile_card)
     sections.append(details)
-    sections.append(render_glossary())
     page = render_html_page(
         display_title, context, [], sections,
         plotly_js_src=js_src, back_link=back_link,
         nav=[("auxiliary", "Auxiliary Diagnostics"),
-             ("glossary", "Glossary")],
+             (glossary_href, "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path
@@ -2490,6 +2644,41 @@ def _uncertainty_summary_rows(
     return rows
 
 
+def _uncertainty_additional_rows(
+    scores: Mapping[str, np.ndarray],
+    resolved: str,
+    *,
+    metrics: Mapping[str, Any] | None = None,
+    cutoff: float | None = None,
+) -> List[tuple[str, str]]:
+    rows = _uncertainty_summary_rows(
+        scores, resolved, metrics=metrics, cutoff=cutoff)
+    info = _normalized(metrics)
+    active = _ESTIMATOR_LABEL[resolved]
+    headline_labels = {
+        "Active Estimator",
+        "Global Epistemic Share (%)",
+        "Neighbor Count (min / median / max)",
+    }
+    if info.get("tm_mean") is not None:
+        headline_labels.add("TM Mean (SO(3))")
+    if info.get("lddt_ca_hard_mean") is not None:
+        headline_labels.add("Hard lDDT-Cα (mean over M×K draws)")
+    active_suffix = f"— {active} (Å²)"
+    out: List[tuple[str, str]] = []
+    for label, value in rows:
+        if label in headline_labels:
+            continue
+        if label.startswith("Implied RMS Spread"):
+            continue
+        if label.startswith("Global Epistemic Share (global,"):
+            continue
+        if label.endswith(active_suffix):
+            continue
+        out.append((label, value))
+    return out
+
+
 def _var_triple(ale: float, epi: float, total: float) -> str:
     def cell(value: float) -> str:
         if not np.isfinite(value):
@@ -2521,6 +2710,7 @@ def write_uncertainty_html(
     js_dir=None,
     js_depth: int = 0,
     back_link=None,
+    glossary_href: str = "../ensemble_report.html#glossary",
 ) -> Path:
     """Write a per-protein uncertainty page with split cards + auxiliary."""
     path = Path(path)
@@ -2622,18 +2812,18 @@ def write_uncertainty_html(
                   f"variance along residue position ({label} estimator, "
                   "Å²); hover includes neighbour count.")),
     ])
-    aux_rows = _uncertainty_summary_rows(
+    aux_rows = _uncertainty_additional_rows(
         scores, resolved, metrics=metrics, cutoff=cutoff)
     aux_table = render_summary_table(
-        "Full Metric Breakdown", ["Metric", "Value"], aux_rows,
-        note=("Plug-in and Unbiased (finite-K bias-corrected) estimators are "
-              "reported side by side; the active estimator is "
-              f"<b>{label}</b>. Variances are in Å²."))
+        "Additional Metrics (not shown above)", ["Metric", "Value"],
+        aux_rows,
+        note=("Metrics already displayed in the Headline Summary table are "
+              "omitted. The non-active estimator variance components and "
+              "other extra metrics are shown here; variances are in Å²."))
     details = render_details(
-        f"Auxiliary Diagnostics — Full Metric Breakdown ({len(aux_rows)} "
-        "rows)",
+        f"Auxiliary Diagnostics — Additional Metrics "
+        f"({len(aux_rows)} not shown above)",
         aux_table, details_id="auxiliary")
-    glossary = render_glossary()
 
     display_title = title or "Uncertainty"
     context = subtitle
@@ -2643,10 +2833,10 @@ def write_uncertainty_html(
     js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
     page = render_html_page(
         display_title, context, [],
-        [headline, *cards, details, glossary],
+        [headline, *cards, details],
         plotly_js_src=js_src, back_link=back_link,
         nav=[("auxiliary", "Auxiliary Diagnostics"),
-             ("glossary", "Glossary")],
+             (glossary_href, "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path
@@ -2720,6 +2910,36 @@ def _eval_curated_rows(
     return rows
 
 
+_EVALUATION_CSV_FIELDS = (
+    "index", "id", "chain", "length", "medoid", "tm_mean", "tm_medoid",
+    "tm_oracle", "tm_std", "tm_mirror_inv_mean", "mirror_flip_pct",
+    "gdt_ts", "rmsd_medoid_angstrom", "bond_len_err_angstrom",
+    "clash_excess_per_res_angstrom", "chirality_right_pct",
+    "lddt_ca_hard_mean", "lddt_ca_hard_medoid",
+    "lddt_ca_smooth_medoid", "rmsf_mean_angstrom",
+    "pairwise_dist_std_mean_angstrom", "K", "checkpoint",
+)
+
+
+def _write_evaluation_csv(
+    out_dir: Path, records: Sequence[Mapping[str, Any]]
+) -> Path:
+    csv_path = out_dir / "evaluation_per_protein.csv"
+    rows = [{**record, "index": i} for i, record in enumerate(records)]
+    present = {key for row in rows for key in row}
+    fieldnames = [key for key in _EVALUATION_CSV_FIELDS if key in present]
+    fieldnames.extend(
+        sorted(key for key in present if key not in fieldnames)
+    )
+    if not fieldnames:
+        fieldnames = list(_EVALUATION_CSV_FIELDS)
+    with open(csv_path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return csv_path
+
+
 def write_evaluation_report(
     out_dir: Path | str,
     *,
@@ -2728,6 +2948,7 @@ def write_evaluation_report(
     links: Mapping[int, str] | None = None,
     title: str = "Evaluation Report",
     plotly_js: str = "directory",
+    include_full_tables: bool = False,
 ) -> Path:
     """Write the refined single-model evaluation report."""
     out_dir = Path(out_dir)
@@ -2736,6 +2957,27 @@ def write_evaluation_report(
     records = [normalize_metrics(dict(record)) for record in per_protein]
     link_by_idx = _link_map(links)
     n = len(records)
+    _write_evaluation_csv(out_dir, records)
+    raw_entries = [
+        _raw_file_entry(
+            out_dir,
+            "evaluation_per_protein.csv",
+            f"Per-protein evaluation metrics ({n} proteins).",
+            n,
+        ),
+    ]
+    for name, description, rows in (
+        ("summary.json", "Run-level evaluation summary.", None),
+        (
+            "per_protein.json",
+            f"Per-protein JSON records ({n} proteins).",
+            n,
+        ),
+    ):
+        if (out_dir / name).is_file():
+            raw_entries.append(
+                _raw_file_entry(out_dir, name, description, rows)
+            )
     tm = _value_array(records, "tm_mean")
     tm_medoid = _value_array(records, "tm_medoid")
     tm_mirror = _value_array(records, "tm_mirror_inv_mean")
@@ -2847,12 +3089,18 @@ def write_evaluation_report(
             _fmt(_metric_value(rec, "rmsd_medoid_angstrom"), 3),
             _fmt(_metric_value(rec, "mirror_flip_pct"), 2),
         ])
-    full_table = render_summary_table(
-        f"Full Per-Protein Table ({n} proteins)", full_headers, full_rows,
-        raw_html=True,
-        note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å "
-              "cutoff; Smooth lDDT-Cα uses the same thresholds with a "
-              "sigmoid surrogate (max ≈0.804 at zero error)."))
+    full_block = ""
+    if include_full_tables:
+        full_table = render_summary_table(
+            f"Full Per-Protein Table ({n} proteins)", full_headers,
+            full_rows, raw_html=True,
+            note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å "
+                  "cutoff; Smooth lDDT-Cα uses the same thresholds with "
+                  "a sigmoid surrogate (max ≈0.804 at zero error)."))
+        full_block = (
+            '<h3 style="margin-top:18px">Full Per-Protein Table</h3>'
+            + full_table
+        )
     meta_keys = (
         ("Checkpoint", "checkpoint"), ("Split", "split"),
         ("Sampler", "sampler"), ("Tau", "tau"),
@@ -2869,17 +3117,21 @@ def write_evaluation_report(
         note=("Hard lDDT-Cα = hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
               "Smooth lDDT-Cα = same thresholds, sigmoid surrogate "
               "(max ≈0.804 at zero error)."))
+    raw_card = render_raw_data_card(raw_entries)
     aux_body = (
         '<h3>Secondary Diagnostics</h3>' + secondary
-        + '<h3 style="margin-top:18px">Full Per-Protein Table</h3>'
-        + full_table
-        + '<h3 style="margin-top:18px">Run Metadata</h3>' + meta_table
+        + full_block
+        + meta_table
+        + raw_card
     )
-    glossary = render_glossary()
-    details = render_details(
-        f"Auxiliary Diagnostics — Secondary Charts, Full Per-Protein Table "
-        f"({n} proteins) & Run Metadata",
-        aux_body, details_id="auxiliary")
+    label = (
+        "Auxiliary Diagnostics — Secondary Charts, Full Per-Protein Table "
+        f"({n} proteins), Run Metadata & Raw Data Files"
+        if include_full_tables else
+        "Auxiliary Diagnostics — Secondary Charts, Run Metadata & "
+        "Raw Data Files"
+    )
+    details = render_details(label, aux_body, details_id="auxiliary")
 
     ckpt_raw = summary.get("checkpoint")
     if ckpt_raw:
@@ -2903,9 +3155,14 @@ def write_evaluation_report(
         ("auxiliary", "Auxiliary Diagnostics"),
         ("glossary", "Glossary"),
     ]
+    body_sections = [charts_section, examples_section, details]
+    glossary = render_glossary(
+        reference_html="\n".join(body_sections)
+    )
+    sections = [*body_sections, glossary] if glossary else body_sections
     page = render_html_page(
         title, subtitle, kpi_rows,
-        [charts_section, examples_section, details, glossary],
+        sections,
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "evaluation_report.html"
     path.write_text(page, encoding="utf-8")
@@ -2954,6 +3211,7 @@ def write_ensemble_report(
     links: Mapping[int, str] | None = None,
     title: str = "Ensemble UQ Report",
     plotly_js: str = "directory",
+    include_full_tables: bool = False,
 ) -> Path:
     """Write the refined ensemble UQ report."""
     out_dir = Path(out_dir)
@@ -3117,6 +3375,20 @@ def write_ensemble_report(
         "charts", "Uncertainty Charts", charts)
 
     n_rec = len(records)
+    raw_entries = [
+        _raw_file_entry(
+            out_dir,
+            "ensemble_per_protein.csv",
+            f"Per-protein ensemble UQ metrics ({n_rec} proteins).",
+            n_rec,
+        ),
+        _raw_file_entry(
+            out_dir,
+            "ensemble_summary.json",
+            "Ensemble-level UQ summary (aggregates, consensus, members).",
+            None,
+        ),
+    ]
     epi_order = np.argsort(-np.nan_to_num(epi_glob, nan=-np.inf))
     top_epi = set(int(i) for i in epi_order[:3])
     remaining = [int(i) for i in epi_order if int(i) not in top_epi]
@@ -3238,24 +3510,28 @@ def write_ensemble_report(
             _fmt(_metric_value(rec, "aleatoric_local_unbiased"), 4),
             _fmt(_metric_value(rec, "epistemic_local_unbiased"), 4),
         ])
-    uq_table = render_summary_table(
-        f"Full Per-Protein UQ Table ({n_rec} proteins)", uq_headers, uq_rows,
-        raw_html=True,
-        note=("Global variances are strict-upper-triangle means "
-              "(self-pairs excluded) in Å²; local variances are "
-              "per-residue neighbourhood means in Å²."))
-    aux_body = (
-        '<h3>Member-by-Member Summary</h3>' + member_table
-        + '<h3 style="margin-top:18px">Local Uncertainty</h3>'
-        + local_card
-        + '<h3 style="margin-top:18px">Full Per-Protein UQ Table</h3>'
-        + uq_table
-    )
-    details = render_details(
+    full_block = ""
+    if include_full_tables:
+        uq_table = render_summary_table(
+            f"Full Per-Protein UQ Table ({n_rec} proteins)", uq_headers,
+            uq_rows, raw_html=True,
+            note=("Global variances are strict-upper-triangle means "
+                  "(self-pairs excluded) in Å²; local variances are "
+                  "per-residue neighbourhood means in Å²."))
+        full_block = (
+            '<h3 style="margin-top:18px">Full Per-Protein UQ Table</h3>'
+            + uq_table
+        )
+    raw_card = render_raw_data_card(raw_entries)
+    aux_body = member_table + local_card + full_block + raw_card
+    label = (
         f"Auxiliary Diagnostics — Member Summary (M={M}), Local "
-        f"Uncertainty & Full UQ Table ({n_rec} proteins)",
-        aux_body, details_id="auxiliary")
-    glossary = render_glossary()
+        f"Uncertainty, Full UQ Table ({n_rec} proteins) & Raw Data Files"
+        if include_full_tables else
+        f"Auxiliary Diagnostics — Member Summary (M={M}), Local "
+        "Uncertainty & Raw Data Files"
+    )
+    details = render_details(label, aux_body, details_id="auxiliary")
 
     subtitle = (
         f"M={M} · K={K} · N={N} · sampler={summary.get('sampler', '—')} · "
@@ -3270,10 +3546,17 @@ def write_ensemble_report(
         ("auxiliary", "Auxiliary Diagnostics"),
         ("glossary", "Glossary"),
     ]
+    overview_section = render_section(
+        "overview", "Overview Tables", overview)
+    body_sections = [
+        overview_section, charts_section, highlights_section, details,
+    ]
+    glossary = render_glossary(
+        reference_html="\n".join(body_sections)
+    )
+    sections = [*body_sections, glossary] if glossary else body_sections
     page = render_html_page(
-        title, subtitle, kpi_rows,
-        [render_section("overview", "Overview Tables", overview),
-         charts_section, highlights_section, details, glossary],
+        title, subtitle, kpi_rows, sections,
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "ensemble_report.html"
     path.write_text(page, encoding="utf-8")
@@ -3813,6 +4096,42 @@ def _auroc_rows_full(block: Mapping[str, Any]) -> List[List[str]]:
     return rows
 
 
+def _auroc_counts(
+    block: Mapping[str, Any] | None, flag: str
+) -> tuple[str, str]:
+    for tasks in (block or {}).values():
+        item = _get(tasks, flag)
+        if item:
+            return (
+                str(item.get("n_pos", "—")),
+                str(item.get("n_neg", "—")),
+            )
+    return "—", "—"
+
+
+def _auroc_ci_text(
+    item: Mapping[str, Any] | None, digits: int = 4
+) -> str:
+    if not item:
+        return "—"
+    return (
+        f"{_fmt(item.get('auroc'), digits)} "
+        f"{_ci_text(item.get('ci'), digits)}"
+    )
+
+
+def _within_median_iqr_text(item: Mapping[str, Any] | None) -> str:
+    if not item:
+        return "—"
+    median = _signed(item.get("median"), 3)
+    if median == "—":
+        return median
+    iqr = item.get("iqr")
+    if isinstance(iqr, (list, tuple)) and len(iqr) >= 2:
+        return f"{median} [{_fmt(iqr[0], 2)}, {_fmt(iqr[1], 2)}]"
+    return median
+
+
 def write_calibration_report(
     out_dir: Path | str,
     *,
@@ -3821,6 +4140,7 @@ def write_calibration_report(
     links: Mapping[int, str] | None = None,
     title: str = "Calibration Report",
     plotly_js: str = "directory",
+    include_full_tables: bool = False,
 ) -> Path:
     """Write the visual calibration report with headline + auxiliary."""
     out_dir = Path(out_dir)
@@ -3952,21 +4272,21 @@ def write_calibration_report(
                 _label(_ERROR_LABELS, error),
                 _corr_ci_text(p_item, "spearman"),
                 _corr_ci_text(p_item, "pearson"),
-                _fmt(w_item.get("median"), 4),
+                _within_median_iqr_text(w_item),
                 _fmt(w_item.get("fraction_positive"), 3),
             ])
     residue_corr_table = render_summary_table(
         "Residue Correlation Summary (Pooled vs. Within-Chain)",
         ["Predictor", "Target Error", "Pooled residue ρ [95% CI]",
-         "Pooled Pearson r [95% CI]", "Within-chain median ρ",
+         "Pooled Pearson r [95% CI]", "Within-chain median ρ [IQR]",
          "Fraction of chains with ρ > 0"],
         residue_corr_rows, raw_html=True,
         note=("Pooled correlations concatenate all residues across "
               "chains; protein-clustered percentile bootstrap 95% CIs "
               "resample whole chains. Within-chain ρ is computed across "
-              "the residues of each chain, then summarised by median and "
-              "fraction > 0. All targets are error variables: "
-              "1 − Hard lDDT-Cα or Cα error."))
+              "the residues of each chain, then summarised by median "
+              "with IQR and fraction > 0. All targets are error "
+              "variables: 1 − Hard lDDT-Cα or Cα error."))
 
     protein_corr_rows = []
     for predictor in ("global_epistemic", "global_aleatoric",
@@ -4011,6 +4331,8 @@ def write_calibration_report(
             _fmt(at.get("100%"), 4),
             _fmt(auroc_value, 4),
         ])
+    tm_auroc_pos, tm_auroc_neg = _auroc_counts(
+        auroc_prot, "tm_mean < 0.50")
     tm_sel_table = render_summary_table(
         "Selective Prediction & AUROC — TM (protein level)",
         ["Ranked by", "AURC (mean selective risk)",
@@ -4020,7 +4342,9 @@ def write_calibration_report(
         tm_sel_rows, raw_html=True,
         note=("Lower AURC/E-AURC is better; retained TM = 1 − selective "
               "risk at the listed coverage; AUROC >=0.5 means ranking "
-              "high-error proteins above low-error ones."))
+              "high-error proteins above low-error ones. AUROC counts "
+              f"(n pos / n neg): TM Mean < 0.50 = {tm_auroc_pos} / "
+              f"{tm_auroc_neg}."))
 
     res_sel_rows = []
     for ranker, label in (
@@ -4028,6 +4352,8 @@ def write_calibration_report(
         ("local_aleatoric", "Local Aleatoric"),
         ("local_total", "Local Total"),
         ("ens_rmsf_angstrom", "Ens RMSF"),
+        ("random", "Random"),
+        ("oracle", "Oracle"),
     ):
         item = res_block.get(ranker) or {}
         auroc_lddt = _get(
@@ -4041,6 +4367,10 @@ def write_calibration_report(
             _fmt(auroc_lddt, 4),
             _fmt(auroc_ca, 4),
         ])
+    res_lddt_pos, res_lddt_neg = _auroc_counts(
+        auroc_res, "lddt_ca_hard < 0.60")
+    res_ca_pos, res_ca_neg = _auroc_counts(
+        auroc_res, "ca_err_angstrom > 4.0")
     res_sel_table = render_summary_table(
         "Selective Prediction & AUROC — Residue 1 − Hard lDDT-Cα",
         ["Ranked by", "AURC (mean selective risk)",
@@ -4049,7 +4379,10 @@ def write_calibration_report(
         res_sel_rows, raw_html=True,
         note=("Lower AURC/E-AURC is better; AUROC 0.5 = chance, 1.0 = "
               "perfect ranking of high-error residues; CIs use a "
-              "protein-clustered bootstrap."))
+              "protein-clustered bootstrap. AUROC counts (n pos / "
+              f"n neg): Hard lDDT-Cα < 0.60 = {res_lddt_pos} / "
+              f"{res_lddt_neg}; Cα error > 4 Å = {res_ca_pos} / "
+              f"{res_ca_neg}."))
 
     section2 = render_section(
         "metrics", "Headline Calibration Metrics",
@@ -4138,119 +4471,134 @@ def write_calibration_report(
     section4 = render_section(
         "cases", "Diagnostic Case Studies", case_table)
 
-    full_corr_tables = (
-        render_summary_table(
-            "Across-Protein Correlations (Full)",
-            ["Predictor", "Error", "Spearman ρ [95% CI]",
-             "Pearson r [95% CI]", "N"],
-            _corr_rows_full(
-                prot_corr, predictors, prot_errors, n_key="n_proteins"),
-            raw_html=True)
-        + render_summary_table(
-            "Pooled Residue Correlations (Full)",
-            ["Predictor", "Error", "Spearman ρ [95% CI]",
-             "Pearson r [95% CI]", "N"],
-            _corr_rows_full(
-                pooled, res_predictors, res_errors, n_key="n_residues"),
-            raw_html=True)
-        + render_summary_table(
-            "Within-Chain Residue Correlations (Full)",
-            ["Predictor", "Error", "Median ρ", "Mean ρ", "IQR",
-             "Fraction of chains with ρ > 0", "N proteins"],
-            _within_rows_full(within, res_predictors, res_errors),
-            raw_html=True)
-    )
-    sel_headers_full = [
-        "Risk", "Ranked by", "AURC (mean selective risk) [95% CI]",
-        "Oracle AURC", "E-AURC (AURC − oracle) [95% CI]",
-        "Retained @ 50%", "Retained @ 70%", "Retained @ 80%",
-        "Retained @ 90%", "Retained @ 100%",
-    ]
-    full_sel_tables = (
-        render_summary_table(
-            "Across-Protein Selective Prediction (All Risk Blocks)",
-            sel_headers_full, _selective_rows_full(sel_prot),
-            raw_html=True)
-        + render_summary_table(
-            "Residue Selective Prediction (All Risk Blocks)",
-            sel_headers_full, _selective_rows_full(sel_res),
-            raw_html=True)
-        + render_summary_table(
-            "Across-Protein High-Error AUROC (Full)",
-            ["Predictor", "Flag", "AUROC", "95% CI", "n pos", "n neg"],
-            _auroc_rows_full(auroc_prot), raw_html=True)
-        + render_summary_table(
-            "Residue High-Error AUROC (Full)",
-            ["Predictor", "Flag", "AUROC", "95% CI", "n pos", "n neg"],
-            _auroc_rows_full(auroc_res), raw_html=True)
-    )
-    rel_rows = []
-    for name, bins in reliability.items():
-        for item in bins:
-            rel_rows.append([
-                _label(_PAIR_LABELS, name),
-                str(item.get("bin", "")),
-                _fmt(item.get("mean_uncertainty"), 4),
-                _fmt(item.get("mean_error"), 4),
-                _fmt(item.get("std_error"), 4),
-                str(item.get("count", "")),
-            ])
-    rel_table = render_summary_table(
-        "Binned Error vs. Uncertainty (Deciles) — Raw Table "
-        "(10 equal-count bins)",
-        ["Pair", "Bin", "Mean uncertainty", "Mean error",
-         "Within-bin SD", "Count"],
-        rel_rows, raw_html=True,
-        note=("The binned error-vs-uncertainty plot's error bars use "
-              "SE = SD/√bin count."))
-    pp_headers = [
-        "#", "Protein", "Chain", "Length", "TM Mean (SO(3))",
-        "TM Mirror-Inv (O(3))", "Hard lDDT-Cα (M×K mean)",
-        "Mean RMSD over M×K draws (Å)",
-        "Global Epistemic — Unbiased (Å²)",
-        "Global Aleatoric — Unbiased (Å²)",
-        "Global Epistemic Share — Unbiased (%)",
-        "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
-        "Mirror Flip Rate (%)",
-    ]
-    pp_rows: List[List[str]] = []
-    for i, rec in enumerate(per_protein):
-        pp_rows.append([
-            str(i),
-            _protein_cell(rec.get("id", ""), i, link_by_idx),
-            html.escape(str(rec.get("chain", ""))),
-            _fmt(rec.get("length"), 0),
-            _fmt(_metric_value(rec, "tm_mean"), 3),
-            _fmt(_metric_value(rec, "tm_mirror_inv_mean"), 3),
-            _fmt(_metric_value(rec, "lddt_ca_hard_mean"), 4),
-            _fmt(_metric_value(rec, "rmsd_angstrom"), 3),
-            _fmt(_metric_value(rec, "global_epistemic_unbiased"), 4),
-            _fmt(_metric_value(rec, "global_aleatoric_unbiased"), 4),
-            _fmt(_metric_value(
-                rec, "epistemic_fraction_global_unbiased_pct"), 2),
-            _fmt(_metric_value(
-                rec, "within_spearman_epistemic_lddt"), 3),
-            _fmt(_metric_value(rec, "prot_mirror_flip_rate_pct"), 2),
+    secondary_rows: List[List[str]] = []
+    for predictor in predictors:
+        mirror_item = _get(
+            prot_corr, predictor, "prot_err_tm_mirror_inv") or {}
+        rmsd_item = _get(
+            prot_corr, predictor, "prot_err_rmsd_angstrom") or {}
+        ens_item = _get(
+            prot_corr, predictor, "prot_err_tm_ens_medoid") or {}
+        sel_item = _get(
+            sel_prot, "1 - lddt_ca_hard_mean", predictor) or {}
+        secondary_rows.append([
+            _label(_PREDICTOR_LABELS, predictor),
+            _corr_ci_text(mirror_item, "spearman"),
+            _corr_ci_text(rmsd_item, "spearman"),
+            _corr_ci_text(ens_item, "spearman"),
+            _corr_ci_text(sel_item, "aurc", 4),
+            _corr_ci_text(sel_item, "e_aurc", 4),
+            _fmt(_get(sel_item, "value_at_coverage", "80%"), 4),
         ])
-    pp_table = render_summary_table(
-        f"Full Per-Protein Calibration Table ({len(per_protein)} proteins)",
-        pp_headers, pp_rows, raw_html=True)
+    secondary_table = render_summary_table(
+        "Secondary Error Targets",
+        ["Predictor", "1 − TM Mirror-Inv: ρ [95% CI]",
+         "RMSD (Å): ρ [95% CI]", "1 − Ens-Medoid TM: ρ [95% CI]",
+         "1 − Hard lDDT-Cα: AURC [95% CI]", "E-AURC [95% CI]",
+         "Retained @ 80%"],
+        secondary_rows, raw_html=True,
+        note=("Across-protein Spearman correlations for the secondary "
+              "error targets, plus protein-level selective prediction "
+              "for 1 − Hard lDDT-Cα (AURC / excess AURC / retained value "
+              "at 80% coverage); missing values are shown as —."))
+
+    additional_auroc_rows: List[List[str]] = []
+    for predictor in auroc_prot:
+        tm70 = _get(auroc_prot, predictor, "tm_mean < 0.70") or {}
+        lddt60 = _get(
+            auroc_prot, predictor, "lddt_ca_hard_mean < 0.60") or {}
+        additional_auroc_rows.append([
+            _label(_PREDICTOR_LABELS, predictor),
+            _auroc_ci_text(tm70, 4),
+            _auroc_ci_text(lddt60, 4),
+        ])
+    tm70_pos, tm70_neg = _auroc_counts(auroc_prot, "tm_mean < 0.70")
+    lddt60_pos, lddt60_neg = _auroc_counts(
+        auroc_prot, "lddt_ca_hard_mean < 0.60")
+    additional_auroc_table = render_summary_table(
+        "Additional AUROC Thresholds",
+        ["Predictor", "AUROC (TM Mean < 0.70) [95% CI]",
+         "AUROC (Hard lDDT-Cα < 0.60) [95% CI]"],
+        additional_auroc_rows, raw_html=True,
+        note=("Protein-level AUROC for two additional high-error "
+              f"thresholds. Counts (n pos / n neg): TM Mean < 0.70 = "
+              f"{tm70_pos} / {tm70_neg}; Hard lDDT-Cα < 0.60 = "
+              f"{lddt60_pos} / {lddt60_neg}."))
+
+    raw_entries = [
+        _raw_file_entry(
+            out_dir,
+            "calibration_per_protein.csv",
+            f"Per-protein calibration metrics "
+            f"({len(per_protein)} proteins).",
+            len(per_protein),
+        ),
+        _raw_file_entry(
+            out_dir,
+            "calibration_summary.json",
+            "Full calibration summary (correlations, selective "
+            "prediction, AUROC, reliability, ablation).",
+            None,
+        ),
+        _raw_file_entry(
+            out_dir,
+            "m_ablation.csv",
+            "Ensemble-size (M) ablation results.",
+            len(ablation),
+        ),
+    ]
+    raw_card = render_raw_data_card(raw_entries)
+    full_block = ""
+    if include_full_tables:
+        pp_headers = [
+            "#", "Protein", "Chain", "Length", "TM Mean (SO(3))",
+            "TM Mirror-Inv (O(3))", "Hard lDDT-Cα (M×K mean)",
+            "Mean RMSD over M×K draws (Å)",
+            "Global Epistemic — Unbiased (Å²)",
+            "Global Aleatoric — Unbiased (Å²)",
+            "Global Epistemic Share — Unbiased (%)",
+            "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+            "Mirror Flip Rate (%)",
+        ]
+        pp_rows: List[List[str]] = []
+        for i, rec in enumerate(per_protein):
+            pp_rows.append([
+                str(i),
+                _protein_cell(rec.get("id", ""), i, link_by_idx),
+                html.escape(str(rec.get("chain", ""))),
+                _fmt(rec.get("length"), 0),
+                _fmt(_metric_value(rec, "tm_mean"), 3),
+                _fmt(_metric_value(rec, "tm_mirror_inv_mean"), 3),
+                _fmt(_metric_value(rec, "lddt_ca_hard_mean"), 4),
+                _fmt(_metric_value(rec, "rmsd_angstrom"), 3),
+                _fmt(_metric_value(rec, "global_epistemic_unbiased"), 4),
+                _fmt(_metric_value(rec, "global_aleatoric_unbiased"), 4),
+                _fmt(_metric_value(
+                    rec, "epistemic_fraction_global_unbiased_pct"), 2),
+                _fmt(_metric_value(
+                    rec, "within_spearman_epistemic_lddt"), 3),
+                _fmt(_metric_value(rec, "prot_mirror_flip_rate_pct"), 2),
+            ])
+        pp_table = render_summary_table(
+            f"Full Per-Protein Calibration Table "
+            f"({len(per_protein)} proteins)",
+            pp_headers, pp_rows, raw_html=True)
+        full_block = (
+            '<h3 style="margin-top:18px">Full Per-Protein Calibration '
+            'Table</h3>' + pp_table
+        )
     aux_body = (
-        '<h3>Full Correlation Matrices</h3>' + full_corr_tables
-        + '<h3 style="margin-top:18px">Selective Prediction & AUROC '
-          'Matrices</h3>' + full_sel_tables
-        + '<h3 style="margin-top:18px">Binned Error vs. Uncertainty '
-          '(Deciles)</h3>'
-        + rel_table
-        + '<h3 style="margin-top:18px">Full Per-Protein Calibration '
-          'Table</h3>' + pp_table
+        secondary_table + additional_auroc_table + full_block + raw_card
     )
-    details = render_details(
-        f"Auxiliary Diagnostics — Full Correlation, Selective Prediction, "
-        f"Binned Error vs. Uncertainty & Per-Protein Tables "
-        f"({len(per_protein)} proteins)",
-        aux_body, details_id="auxiliary")
-    glossary = render_glossary()
+    label = (
+        "Auxiliary Diagnostics — Secondary Error Targets, Additional "
+        "AUROC Thresholds, Full Per-Protein Calibration Table "
+        f"({len(per_protein)} proteins) & Raw Data Files"
+        if include_full_tables else
+        "Auxiliary Diagnostics — Secondary Error Targets, Additional "
+        "AUROC Thresholds & Raw Data Files"
+    )
+    details = render_details(label, aux_body, details_id="auxiliary")
 
     subtitle = (
         f"M={summary.get('M', '—')} · K={summary.get('K', '—')} · "
@@ -4267,9 +4615,15 @@ def write_calibration_report(
         ("auxiliary", "Auxiliary Diagnostics"),
         ("glossary", "Glossary"),
     ]
+    body_sections = [
+        section1, section2, section3, section4, details,
+    ]
+    glossary = render_glossary(
+        reference_html="\n".join(body_sections)
+    )
+    sections = [*body_sections, glossary] if glossary else body_sections
     page = render_html_page(
-        title, subtitle, kpi_rows,
-        [section1, section2, section3, section4, details, glossary],
+        title, subtitle, kpi_rows, sections,
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "calibration_report.html"
     path.write_text(page, encoding="utf-8")
@@ -4512,11 +4866,33 @@ _CALIBRATION_TABLE_ORDER = (
 )
 
 
+_CALIBRATION_HEADLINE_KEYS = frozenset({
+    "archetype",
+    "id",
+    "chain",
+    "length",
+    "tm_mean",
+    "tm_ens_medoid",
+    "tm_mirror_inv_mean",
+    "lddt_ca_hard_mean",
+    "global_epistemic_unbiased",
+    "global_aleatoric_unbiased",
+    "epistemic_fraction_global_unbiased_pct",
+    "prot_mirror_flip_rate_pct",
+    "within_spearman_epistemic_lddt",
+    "within_spearman_epistemic_ca",
+})
+
+
 def _calibration_rows(
     protein: Mapping[str, Any],
+    *,
+    exclude_keys: frozenset[str] = frozenset(),
 ) -> List[tuple[str, str]]:
     rows: List[tuple[str, str]] = []
     for label, key, digits in _CALIBRATION_TABLE_ORDER:
+        if key in exclude_keys:
+            continue
         if key not in protein or protein[key] is None:
             continue
         value = protein[key]
@@ -4545,6 +4921,7 @@ def write_calibration_protein_html(
     js_dir=None,
     js_depth: int = 0,
     back_link=None,
+    glossary_href: str = "../calibration_report.html#glossary",
 ) -> Path:
     """Write a diagnostic calibration page with split cards + auxiliary."""
     path = Path(path)
@@ -4645,17 +5022,19 @@ def write_calibration_protein_html(
                   "reports within-chain residue-level Spearman ρ and "
                   "Pearson r.")),
     ])
-    full_rows = _calibration_rows(protein)
+    full_rows = _calibration_rows(
+        protein, exclude_keys=_CALIBRATION_HEADLINE_KEYS)
     full_table = render_summary_table(
-        "Full Metric Dump (Plug-in + Unbiased)",
+        "Additional Metrics (not shown above)",
         ["Metric", "Value"], full_rows, raw_html=True,
-        note=("Smooth lDDT-Cα, both estimators, and within-chain "
-              "correlations are included in this auxiliary table."))
+        note=("Metrics already displayed in the Headline Diagnostic "
+              "Summary are omitted. Extra metrics such as Smooth lDDT-Cα, "
+              "Plug-in variance components, local variances, and "
+              "within-chain Pearson correlations are included here."))
     details = render_details(
-        f"Auxiliary Diagnostics — Full Metric Dump ({len(full_rows)} "
-        "metrics)",
+        f"Auxiliary Diagnostics — Additional Metrics "
+        f"({len(full_rows)} not shown above)",
         full_table, details_id="auxiliary")
-    glossary = render_glossary()
 
     context = subtitle
     if not context or context == display_title:
@@ -4663,10 +5042,10 @@ def write_calibration_protein_html(
     js_root = Path(js_dir) if js_dir is not None else path.parent
     js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
     page = render_html_page(
-        display_title, context, [], [headline, *cards, details, glossary],
+        display_title, context, [], [headline, *cards, details],
         plotly_js_src=js_src, back_link=back_link,
         nav=[("auxiliary", "Auxiliary Diagnostics"),
-             ("glossary", "Glossary")],
+             (glossary_href, "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path

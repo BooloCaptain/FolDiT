@@ -16,6 +16,7 @@ from foldit.visualize import (
 )
 
 from conftest import make_protein
+from report_helpers import headline_aux_labels
 
 
 def test_select_indices():
@@ -72,16 +73,22 @@ def test_protein_figure_and_html(tmp_path):
     plain = re.sub(r"<[^>]+>", "", text)
     assert "plotly" in text.lower()
     assert "<table" in text
-    assert "TM Mean (SO(3))" in plain
+    assert "TM Mean / Medoid / Oracle" in plain
     assert "plotly.min.js" in text
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
     assert "Headline Summary" in plain
-    assert "Full Metric Table" in plain
+    assert "Additional Metrics (not shown above)" in plain
+    assert "Full Metric Table" not in plain
     assert "Per-Residue Profile" in plain
     assert "Residue Index" in plain
     assert "ground-truth Cα trace" in plain
-    assert 'class="tip"' in text and "glossary-group" in text
+    assert 'class="tip"' in text
+    assert 'id="glossary"' not in text
+    assert 'href="../evaluation_report.html#glossary"' in text
+    headline_labels, aux_labels = headline_aux_labels(text)
+    assert headline_labels and aux_labels
+    assert not (set(headline_labels) & set(aux_labels))
     assert "<h1>test</h1>" in text
     assert '<p class="sub">Per-protein diagnostic view</p>' in text
 
@@ -125,6 +132,7 @@ def test_protein_figure_truth_free_mode(tmp_path):
     assert "truth-free" in text
     assert "Per-Residue Profile — Ensemble RMSF" in plain
     assert '<details class="aux"' in text
+    assert 'id="glossary"' not in text
 
 
 def test_protein_figure_prefers_hard_lddt():

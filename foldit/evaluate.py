@@ -289,7 +289,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
              batch_size: int = 8,
              seed: Optional[int] = None,
              report: Optional[bool] = None,
-             plotly_js: str = "directory") -> Dict:
+             plotly_js: str = "directory",
+             include_full_tables: bool = False) -> Dict:
     device = device or torch.device(
         cfg.device if torch.cuda.is_available() or cfg.device == "cpu"
         else "cpu")
@@ -453,7 +454,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
             links[idx] = f"proteins/{name}"
         report_path = write_evaluation_report(
             out_dir, summary=summary, per_protein=all_metrics, links=links,
-            title="Evaluation Report", plotly_js=plotly_js)
+            title="Evaluation Report", plotly_js=plotly_js,
+            include_full_tables=include_full_tables)
         print(f"[EVAL] wrote report -> {report_path}")
     elif viz_indices:
         viz_dir = out_dir / "viz"
@@ -482,6 +484,7 @@ def run_report_from_dir(
     viz_proteins: int = 9,
     plotly_js: str = "directory",
     title: str = "Evaluation Report",
+    include_full_tables: bool = False,
 ) -> Path:
     """Build report + per-protein pages from an existing eval dir (CPU-only).
 
@@ -570,7 +573,8 @@ def run_report_from_dir(
         links[idx] = f"proteins/{name}"
     return write_evaluation_report(
         out_dir, summary=summary, per_protein=per_protein, links=links,
-        title=title, plotly_js=plotly_js)
+        title=title, plotly_js=plotly_js,
+        include_full_tables=include_full_tables)
 
 
 def main() -> None:
@@ -596,6 +600,9 @@ def main() -> None:
                         help="write evaluation_report.html + proteins/")
     parser.add_argument("--plotly-js", default="directory",
                         choices=["directory", "cdn", "inline"])
+    parser.add_argument(
+        "--include-full-tables", action="store_true", default=False,
+        help="include full 174-row HTML tables (default: raw-data links)")
     parser.add_argument("--from-dir", default=None,
                         help="post-hoc CPU report from an existing eval dir")
     args = parser.parse_args()
@@ -607,7 +614,8 @@ def main() -> None:
                  else int(cfg.evaluation.visualize_proteins))
         path = run_report_from_dir(
             args.from_dir, args.output_dir, cfg=cfg,
-            viz_proteins=n_viz, plotly_js=args.plotly_js)
+            viz_proteins=n_viz, plotly_js=args.plotly_js,
+            include_full_tables=args.include_full_tables)
         print(f"[EVAL] wrote report -> {path}")
         return
     evaluate(cfg, checkpoint_path=args.checkpoint,
@@ -616,7 +624,8 @@ def main() -> None:
              max_proteins=args.max_proteins, output_dir=args.output_dir,
              save_samples=args.save_samples, split=args.split,
              visualize_proteins=args.viz_proteins, seed=args.seed,
-             report=args.report, plotly_js=args.plotly_js)
+             report=args.report, plotly_js=args.plotly_js,
+             include_full_tables=args.include_full_tables)
 
 
 if __name__ == "__main__":
