@@ -579,8 +579,11 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
          "uncertainty vs error, positive is the desired direction."),
         (("Pooled", "Pooled residue ρ", "Pooled ρ [95% CI]",
           "Pooled residue ρ [95% CI]", "Pooled Residue Correlations",
+          "Pooled residue ρ (local epistemic vs 1 − Hard lDDT-Cα)",
           "Pooled residue ρ (all residues concatenated; protein-clustered CI)"),
-         "Correlation computed after concatenating all residues from all "
+         "Correlation between a per-residue predictor (typically local "
+         "epistemic variance) and a residue error target (1 − Hard lDDT-Cα "
+         "or Cα error), computed after concatenating all residues from all "
          "chains; [−1,1]; can be dominated by between-protein differences; "
          "pooled CIs resample whole chains."),
         (("Within-chain ρ", "Within-chain median ρ",
@@ -590,21 +593,31 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
           "Within-Chain ρ",
           "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
           "Within-chain ρ (local epistemic vs Cα error)",
+          "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα / Cα error)",
           "Within-chain ρ (1 − Hard lDDT-Cα / Cα error)",
           "Within-chain Spearman ρ (local epistemic vs 1 − Hard lDDT-Cα)",
           "Within-chain Pearson r (local epistemic vs 1 − Hard lDDT-Cα)",
           "Within-chain Spearman ρ (local epistemic vs Cα error)",
           "Within-chain Pearson r (local epistemic vs Cα error)"),
-         "Correlation computed across the residues inside each chain (one ρ "
-         "per chain), then summarised (median/IQR/fraction > 0) across "
+         "Correlation between a per-residue predictor (typically local "
+         "epistemic variance) and a residue error target (1 − Hard lDDT-Cα "
+         "or Cα error), computed across the residues inside each chain (one "
+         "ρ per chain), then summarised (median/IQR/fraction > 0) across "
          "chains; [−1,1]; tests residue ranking within a chain, not between "
-         "proteins."),
+         "proteins. When a header shows two values (x / y), they are the "
+         "two error targets, both correlated against local epistemic "
+         "variance."),
         (("Across-protein ρ", "Protein ρ", "Protein Correlation Summary",
           "Per-Protein Correlations",
           "Across-Protein Correlations",
-          "Across-protein ρ (global epistemic vs 1 − TM Mean)"),
-         "Correlation of one scalar per chain across chains; [−1,1]; a "
-         "between-protein association, not a within-protein correlation."),
+          "Across-protein ρ (global epistemic vs 1 − TM Mean)",
+          "Across-protein ρ (global epistemic vs 1 − Ens-Medoid TM)",
+          "Across-protein ρ (global epistemic vs 1 − Hard lDDT-Cα)"),
+         "Correlation between a per-chain predictor (typically global "
+         "epistemic variance or its local mean) and a per-chain error "
+         "target (e.g. 1 − TM Mean or 1 − Hard lDDT-Cα), computed across "
+         "chains; [−1,1]; a between-protein association, not a "
+         "within-protein correlation."),
         (("Fraction > 0", "Fraction of chains with ρ > 0",
           "Fraction &gt; 0",
           "Fraction of chains with ρ &gt; 0"),
@@ -692,6 +705,7 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
          "0–1, lower is better."),
         (("Protein E-AURC (Ens-Medoid TM)",
           "Across-protein E-AURC (1 − Ens-Medoid TM)",
+          "Across-protein E-AURC (global epistemic vs 1 − Ens-Medoid TM)",
           "Protein E-AURC"),
          "E-AURC when ranking proteins by global epistemic uncertainty "
          "against risk 1 − consensus-medoid TM; lower is better; ≥ 0."),
@@ -3627,9 +3641,11 @@ def corr_vs_m_figure(
     fig = go.Figure()
     series = (
         ("prot_spearman_epistemic_tm_err",
-         "Across-protein ρ (1 − Ens-Medoid TM)", "#2b6cb0"),
+         "Across-protein ρ (global epistemic vs 1 − Ens-Medoid TM)",
+         "#2b6cb0"),
         ("prot_spearman_epistemic_lddt_err",
-         "Across-protein ρ (1 − Hard lDDT-Cα)", "#e67e22"),
+         "Across-protein ρ (global epistemic vs 1 − Hard lDDT-Cα)",
+         "#e67e22"),
         ("res_spearman_local_epistemic_vs_lddt_err",
          "Pooled residue ρ (local epistemic vs 1 − Hard lDDT-Cα)",
          "#27ae60"),
@@ -4063,9 +4079,9 @@ def write_calibration_report(
     m_table = render_summary_table(
         "Ensemble Size (M) Scaling Summary",
         ["M", "Subsets", "Ens-Medoid TM",
-         "Across-protein ρ (1 − Ens-Medoid TM)",
-         "Pooled residue ρ (1 − Hard lDDT-Cα)",
-         "Across-protein E-AURC (1 − Ens-Medoid TM)",
+         "Across-protein ρ (global epistemic vs 1 − Ens-Medoid TM)",
+         "Pooled residue ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+         "Across-protein E-AURC (global epistemic vs 1 − Ens-Medoid TM)",
          "Global Epistemic Mean (Å²) & CV"],
         m_rows, raw_html=True,
         note=("Each row averages unique random member subsets of size M; "
@@ -4111,12 +4127,14 @@ def write_calibration_report(
         "Diagnostic Case Studies",
         ["Archetype", "Protein", "L", "TM Mean (SO(3))",
          "Hard lDDT-Cα (M×K mean)", "Global Epi / Ale — Unbiased (Å²)",
-         "Within-chain ρ (1 − Hard lDDT-Cα / Cα error)", "Takeaway"],
+         "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα / Cα error)",
+         "Takeaway"],
         case_rows, raw_html=True,
         note=("Examples link to individual diagnostic pages; the six "
               "archetypes cover the balanced success/failure spectrum. "
-              "Within-chain ρ is local epistemic vs the two residue error "
-              "targets, computed across residues of each chain."))
+              "Each within-chain value is Spearman ρ(local epistemic "
+              "variance, target error): first 1 − Hard lDDT-Cα, second "
+              "Cα error, computed across residues of each chain."))
     section4 = render_section(
         "cases", "Diagnostic Case Studies", case_table)
 

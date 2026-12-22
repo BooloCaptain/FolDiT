@@ -171,6 +171,10 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
     assert "prot_spearman_epistemic_tm_err_mean" not in report_text
     assert "Headline Calibration Metrics" in report_plain
     assert "Binned Error vs. Uncertainty (Deciles)" in report_plain
+    assert (
+        "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα / Cα error)"
+        in report_plain
+    )
     assert 'class="tip"' in report_text and "glossary-group" in report_text
     assert (out / "plotly.min.js").exists()
 
