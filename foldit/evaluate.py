@@ -305,6 +305,7 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
         cfg.evaluation.tau if cfg.evaluation.tau >= 0 else cfg.flow.tau)
     steps = int(sample_steps if sample_steps is not None
                 else cfg.flow.eval_sample_steps)
+    eta_value = float(cfg.flow.sde_eta if eta is None else eta)
     split = split or cfg.evaluation.split or cfg.data.val_split
     ckpt_path = checkpoint_path or cfg.evaluation.checkpoint_path or str(
         Path(cfg.training.output_dir) / "best.pt")
@@ -380,7 +381,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
     summary = {k: float(np.nanmean([m[k] for m in all_metrics]))
                for k in keys}
     summary.update({"n_proteins": len(all_metrics),
-                    "sampler": sampler, "tau": tau, "K": K, "steps": steps,
+                    "sampler": sampler, "tau": tau, "eta": eta_value,
+                    "K": K, "steps": steps,
                     "split": split, "checkpoint": str(ckpt_path),
                     "seconds_per_protein": (time.time() - t_all)
                     / max(len(all_metrics), 1)})
