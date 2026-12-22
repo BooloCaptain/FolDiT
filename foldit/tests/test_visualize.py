@@ -5,7 +5,13 @@ from __future__ import annotations
 import numpy as np
 
 from foldit.visualize import (
-    protein_figure, select_indices, write_protein_html)
+    protein_figure,
+    render_html_page,
+    render_summary_table,
+    resolve_plotlyjs,
+    select_indices,
+    write_protein_html,
+)
 
 from conftest import make_protein
 
@@ -50,4 +56,70 @@ def test_protein_figure_and_html(tmp_path):
                               lddt=lddt, rmsf=rmsf, medoid=1,
                               title="test")
     assert path.exists() and path.stat().st_size > 1000
-    assert "plotly" in path.read_text(errors="ignore").lower()
+    text = path.read_text(errors="ignore")
+    assert "plotly" in text.lower()
+    assert "<table" in text
+    assert "TM Mean (SO(3))" in text
+    assert "plotly.min.js" in text
+
+
+def test_plotlyjs_directory_mode_is_compact(tmp_path):
+    true, mask = make_protein(30, seed=1)
+    rng = np.random.RandomState(1)
+    coords = np.stack([true + 0.1 * rng.randn(30, 3) for _ in range(3)])
+    assert resolve_plotlyjs(tmp_path, "directory", depth=0) == "plotly.min.js"
+    assert (tmp_path / "plotly.min.js").exists()
+    assert resolve_plotlyjs(tmp_path, "directory", depth=1) == \
+        "../plotly.min.js"
+    assert resolve_plotlyjs(tmp_path, "cdn") == "cdn"
+    assert resolve_plotlyjs(tmp_path, "inline") is True
+    path = write_protein_html(
+        tmp_path / "p.html", coords, true, mask, medoid=0, title="p",
+        plotly_js="directory")
+    assert path.stat().st_size < 500_000
+    text = path.read_text(errors="ignore")
+    assert 'src="plotly.min.js"' in text
+    assert "<table" in text
+
+
+def test_protein_figure_truth_free_mode(tmp_path):
+    true, mask = make_protein(30, seed=2)
+    rng = np.random.RandomState(2)
+    coords = np.stack([true + 0.1 * rng.randn(30, 3) for _ in range(3)])
+    rmsf = rng.rand(30).astype(np.float32)
+    fig = protein_figure(coords, None, mask, rmsf=rmsf, medoid=1)
+    labels = [b.label for b in fig.layout.updatemenus[0].buttons]
+    assert labels == ["Plain", "Ensemble RMSF (Å)"]
+    assert all("lDDT" not in label for label in labels)
+    path = write_protein_html(
+        tmp_path / "p.html", coords, None, mask, rmsf=rmsf, medoid=1,
+        title="truth-free", plotly_js="directory")
+    text = path.read_text(errors="ignore")
+    assert "<table" in text
+    assert "Protein summary" in text
+    assert "truth-free" in text
+
+
+def test_protein_figure_prefers_hard_lddt():
+    true, mask = make_protein(20, seed=3)
+    coords = np.stack([true.copy() for _ in range(2)])
+    hard = np.full((2, 20), 0.5, dtype=np.float32)
+    smooth = np.full((2, 20), 0.7, dtype=np.float32)
+    fig = protein_figure(coords, true, mask, lddt=smooth, lddt_hard=hard)
+    trace = next(t for t in fig.data if t.name == "lddt")
+    assert np.allclose(trace.marker.color, 0.5)
+    labels = [b.label for b in fig.layout.updatemenus[0].buttons]
+    assert any("Hard lDDT" in label for label in labels)
+    assert any("Smooth lDDT" in label for label in labels)
+
+
+def test_render_summary_table_and_page_escape_html():
+    table = render_summary_table(
+        "T", ["Metric", "Value"], [["<b>x</b>", "1.5"]], note="n")
+    assert "&lt;b&gt;x&lt;/b&gt;" in table
+    assert 'class="num"' in table
+    page = render_html_page(
+        "Title", "sub", [("A", "1", "hint")], [table])
+    assert page.startswith("<!DOCTYPE html>")
+    assert "kpi-grid" in page
+    assert "<script" not in page

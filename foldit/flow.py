@@ -128,10 +128,12 @@ def smooth_lddt_loss(pred_coords: torch.Tensor, true_coords: torch.Tensor,
     return 1.0 - masked_mean(score, pair_valid, dim=(1, 2))
 
 
-def per_residue_lddt(pred_coords: torch.Tensor, true_coords: torch.Tensor,
-                     valid: torch.Tensor, cutoff: float = 15.0,
-                     thresholds: Tuple[float, ...] = (0.5, 1.0, 2.0, 4.0),
-                     ) -> torch.Tensor:
+def per_residue_smooth_lddt(
+    pred_coords: torch.Tensor, true_coords: torch.Tensor,
+    valid: torch.Tensor, cutoff: float = 15.0,
+    thresholds: Tuple[float, ...] = (0.5, 1.0, 2.0, 4.0),
+) -> torch.Tensor:
+    """Differentiable sigmoid-lDDT surrogate, shape [B, L] (0 on invalid)."""
     D_hat = pairwise_distances(pred_coords)
     D_true = pairwise_distances(true_coords)
     L = pred_coords.shape[1]

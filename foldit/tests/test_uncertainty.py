@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from types import SimpleNamespace
 
@@ -146,7 +147,8 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     xyz = x[0, 0]
     indices = np.arange(4)
     fig = uncertainty_figure(xyz, indices, scores, title="uncertainty")
-    assert fig.layout.title.text == "uncertainty"
+    assert "Unbiased" in fig.layout.title.text
+    assert "uncertainty" in fig.layout.title.text
     markers = [
         trace
         for trace in fig.data
@@ -159,12 +161,14 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     np.testing.assert_allclose(
         markers[1].marker.color, scores["local_between_unbiased"]
     )
+    assert "Unbiased" in markers[0].marker.colorbar.title.text
     plugin = {
         key: value
         for key, value in scores.items()
         if not key.endswith("_unbiased")
     }
     fallback = uncertainty_figure(xyz, indices, plugin)
+    assert "Plug-in" in fallback.layout.title.text
     fallback_markers = [
         trace
         for trace in fallback.data
@@ -173,6 +177,12 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     np.testing.assert_allclose(
         fallback_markers[0].marker.color, scores["local_within"]
     )
+    profile = [
+        trace for trace in fig.data
+        if trace.type == "scatter" and "Local" in str(trace.name)
+    ]
+    assert len(profile) == 3
+    assert "Unbiased" in profile[0].name
 
 
 def test_uncertainty_figure_handles_offset_and_gapped_indices() -> None:
@@ -261,7 +271,13 @@ def test_analyze_archives(tmp_path) -> None:
         assert result["within"].shape == (2, 2)
         assert "within_unbiased" in result
         assert "between_unbiased" in result
-    assert (tmp_path / "protein_0000_uncertainty.html").exists()
+    html_files = list((tmp_path / "proteins").glob("*.html"))
+    assert len(html_files) == 1
+    assert "Unbiased" in html_files[0].read_text(errors="ignore")
+    assert "<table" in html_files[0].read_text(errors="ignore")
+    assert (tmp_path / "ensemble_report.html").exists()
+    assert (tmp_path / "ensemble_summary.json").exists()
+    assert (tmp_path / "ensemble_per_protein.csv").exists()
     np.savez(
         paths[1],
         ids=["p", "p"],
@@ -373,10 +389,12 @@ def test_analyze_writes_unbiased_npz_and_plotly_only(
     monkeypatch.setattr(sys, "meta_path", [_BlockBackend(), *sys.meta_path])
     analyze(paths, tmp_path, plots=1)
     npz_path = tmp_path / "protein_0000.npz"
-    html_path = tmp_path / "protein_0000_uncertainty.html"
+    html_files = sorted((tmp_path / "proteins").glob("*.html"))
     assert npz_path.exists()
-    assert html_path.exists()
-    assert "plotly" in html_path.read_text(errors="ignore").lower()
+    assert html_files
+    html_text = html_files[0].read_text(errors="ignore").lower()
+    assert "plotly" in html_text
+    assert "<table" in html_text
     with np.load(npz_path) as result:
         for key in (
             "within_unbiased",
@@ -389,3 +407,41 @@ def test_analyze_writes_unbiased_npz_and_plotly_only(
             assert key in result.files
             assert result[key].shape in ((4, 4), (4,))
     assert not (tmp_path / "protein_0000.png").exists()
+    assert list((tmp_path / "proteins").glob("*.html"))
+    report = (tmp_path / "ensemble_report.html").read_text(errors="ignore")
+    assert "Unbiased" in report
+    assert "Plug-in" in report
+
+
+@pytest.mark.parametrize("mode", ["missing", "all_nan"])
+def test_analyze_ground_truth_free(tmp_path, mode) -> None:
+    paths = [tmp_path / "a.npz", tmp_path / "b.npz"]
+    rng = np.random.default_rng(0)
+    coords = rng.normal(size=(2, 3, 4, 3))
+    mask = np.ones((2, 4), dtype=np.uint8)
+    for path in paths:
+        payload = {
+            "ids": ["p", "q"],
+            "chains": ["A", "B"],
+            "lengths": np.array([4, 4]),
+            "coords": coords,
+            "valid": mask,
+        }
+        if mode == "all_nan":
+            payload["true"] = np.full((2, 4, 3), np.nan)
+        np.savez(path, **payload)
+    out = tmp_path / "out"
+    analyze(paths, out, plots=2)
+    assert (out / "ensemble_summary.json").exists()
+    assert (out / "ensemble_per_protein.csv").exists()
+    assert (out / "ensemble_report.html").exists()
+    html = list((out / "proteins").glob("*.html"))
+    assert html
+    for path in html:
+        text = path.read_text(errors="ignore")
+        assert "<table" in text
+        assert "Unbiased" in text
+    summary = json.loads((out / "ensemble_summary.json").read_text())
+    assert summary["has_ground_truth"] is False
+    assert summary["consensus"] is None
+    assert summary["M"] == 2 and summary["K"] == 3 and summary["N"] == 2
