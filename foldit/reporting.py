@@ -491,19 +491,54 @@ def _align_structures_to_reference(
 
 def _add_ghost_structure(
     fig, coords, col, *, color="#8a94a6", width=1.2, opacity=0.22,
-    name="", showlegend=False, dash=None,
+    name="", showlegend=False,
 ) -> int:
     import plotly.graph_objects as go
 
-    line = dict(color=color, width=width)
-    if dash is not None:
-        line["dash"] = dash
     fig.add_trace(go.Scatter3d(
         x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
-        mode="lines", line=line, name=name, showlegend=showlegend,
-        opacity=opacity, hoverinfo="skip",
+        mode="lines", line=dict(color=color, width=width), name=name,
+        showlegend=showlegend, opacity=opacity, hoverinfo="skip",
     ), row=1, col=col)
     return len(fig.data) - 1
+
+
+def _add_gradient_ghost_structure(
+    fig, coords, residue_indices, col, *, colorscale="Viridis",
+    cmin=0.0, cmax=1.0, opacity=0.3, width=1.2,
+    show_markers=False, marker_size=3.0,
+) -> int:
+    """Add a translucent chain still colored by N→C residue order."""
+    import plotly.graph_objects as go
+
+    idx = np.asarray(residue_indices, dtype=np.float64)
+    line = dict(
+        color=idx, colorscale=colorscale, cmin=cmin, cmax=cmax,
+        width=width)
+    trace_kwargs = dict(
+        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
+        mode="lines+markers" if show_markers else "lines",
+        line=line, name="", showlegend=False, opacity=opacity,
+        hoverinfo="skip")
+    if show_markers:
+        trace_kwargs["marker"] = dict(
+            size=marker_size, color=idx, colorscale=colorscale,
+            cmin=cmin, cmax=cmax, showscale=False,
+            line=dict(width=0))
+    fig.add_trace(go.Scatter3d(**trace_kwargs), row=1, col=col)
+    return len(fig.data) - 1
+
+
+def _add_ground_truth_ghost(
+    fig, coords, col, *, name="Ground truth ghost", showlegend=False,
+    opacity=0.85,
+) -> List[int]:
+    """Add the solid light-gray GT trace used across protein plots."""
+    valid = np.ones(len(coords), dtype=bool)
+    return _add_chain(
+        fig, coords, valid, col, name=name, color="lightgray", width=3,
+        marker_size=4, opacity=opacity, show_legend=showlegend,
+        legendgroup="Ground Truth", show_colorbar=False)
 
 
 def _add_gradient_structure(
@@ -563,7 +598,8 @@ def ensemble_structure_figure(
         medoid_index = int(np.argmax(pair_tm.sum(axis=1)))
     medoid_index = int(np.clip(int(medoid_index), 0, n_members - 1))
     reference = medoids[medoid_index]
-    aligned_medoids = _align_structures_to_reference(medoids, reference)
+    aligned_medoids = np.round(
+        _align_structures_to_reference(medoids, reference), 2)
     consensus = aligned_medoids[medoid_index]
 
     aligned_draws = None
@@ -574,7 +610,8 @@ def ensemble_structure_figure(
             draws = draws.reshape(-1, draws.shape[-2], draws.shape[-1])
         if draws.ndim != 3 or draws.shape[1:] != consensus.shape:
             raise ValueError("all_draws must have shape (D, L, 3)")
-        aligned_draws = _align_structures_to_reference(draws, reference)
+        aligned_draws = np.round(
+            _align_structures_to_reference(draws, reference), 2)
         n_draws = aligned_draws.shape[0]
 
     indices = (
@@ -604,14 +641,13 @@ def ensemble_structure_figure(
     if true_coords is not None:
         true_arr = np.asarray(true_coords, dtype=np.float64)
         if true_arr.shape == consensus.shape and np.isfinite(true_arr).all():
-            aligned_true = _align_structures_to_reference(
-                true_arr[None], reference)[0]
+            aligned_true = np.round(_align_structures_to_reference(
+                true_arr[None], reference)[0], 2)
             for col in range(1, ncols + 1):
-                common_indices.append(_add_ghost_structure(
-                    fig, aligned_true, col, color="#4b5563", width=2.8,
-                    opacity=0.55,
+                common_indices.extend(_add_ground_truth_ghost(
+                    fig, aligned_true, col,
                     name="Ground truth ghost" if col == 1 else "",
-                    showlegend=(col == 1), dash="dash"))
+                    showlegend=(col == 1)))
 
     palette = qualitative.Plotly
     valid = np.ones(length, dtype=bool)
@@ -623,7 +659,7 @@ def ensemble_structure_figure(
             color=palette[member % len(palette)],
             width=4.5 if is_consensus else 2.2,
             marker_size=6 if is_consensus else 4,
-            opacity=1.0 if is_consensus else 0.8,
+            opacity=1.0 if is_consensus else 0.42,
             show_legend=False)
         plain_indices.extend(idxs)
 
@@ -635,7 +671,7 @@ def ensemble_structure_figure(
             plain_indices.append(_add_ghost_structure(
                 fig, aligned_draws[draw_idx], 2,
                 color=palette[model_idx % len(palette)],
-                width=1.4, opacity=0.12))
+                width=1.4, opacity=0.17))
 
     index_indices.append(_add_gradient_structure(
         fig, consensus, indices, 1, name="Consensus medoid (N → C)",
@@ -644,17 +680,18 @@ def ensemble_structure_figure(
     for member in range(n_members):
         if member == medoid_index:
             continue
-        index_indices.append(_add_ghost_structure(
-            fig, aligned_medoids[member], 1, color="#6b7280",
-            width=1.4, opacity=0.32))
+        index_indices.append(_add_gradient_ghost_structure(
+            fig, aligned_medoids[member], indices, 1,
+            cmin=cmin, cmax=cmax, opacity=0.42, width=1.4,
+            show_markers=True, marker_size=3.5))
     if aligned_draws is not None:
         index_indices.append(_add_gradient_structure(
             fig, consensus, indices, 2, name="Consensus medoid (N → C)",
             cmin=cmin, cmax=cmax, show_colorbar=False))
         for draw_idx in range(n_draws):
-            index_indices.append(_add_ghost_structure(
-                fig, aligned_draws[draw_idx], 2, color="#6b7280",
-                width=1.1, opacity=0.16))
+            index_indices.append(_add_gradient_ghost_structure(
+                fig, aligned_draws[draw_idx], indices, 2,
+                cmin=cmin, cmax=cmax, opacity=0.20, width=1.1))
 
     def visibility(mode: str) -> List[bool]:
         vis = [False] * len(fig.data)
@@ -1051,9 +1088,10 @@ def protein_figure(
             if k == medoid:
                 continue
             for run in segments:
-                index_traces.append(_add_ghost_structure(
-                    fig, aligned[k][run], 2, color="#6b7280",
-                    width=1.3, opacity=0.32))
+                index_traces.append(_add_gradient_ghost_structure(
+                    fig, aligned[k][run], res_indices[run], 2,
+                    cmin=cmin, cmax=cmax, opacity=0.38, width=1.3,
+                    show_markers=True, marker_size=3.0))
     if index_traces:
         groups["index"] = index_traces
 
@@ -1322,7 +1360,8 @@ def write_protein_html(
     if rmsf is not None:
         available.append("RMSF (Å)")
     available.append(
-        "Residue Index (medoid solid N→C gradient, other samples ghosts)")
+        "Residue Index (medoid solid N→C gradient, other samples "
+        "translucent N→C ghosts)")
     metric_text = "; ".join(available)
     if true_arr is not None:
         figure_caption = (
@@ -1445,11 +1484,10 @@ def uncertainty_backbone_figure(
             aligned_true = _align_structures_to_reference(
                 true_arr[None], xyz)[0]
             for col in (1, 2):
-                _add_ghost_structure(
-                    fig, aligned_true, col, color="#4b5563", width=2.8,
-                    opacity=0.55,
+                _add_ground_truth_ghost(
+                    fig, aligned_true, col,
                     name="Ground truth ghost" if col == 1 else "",
-                    showlegend=(col == 1), dash="dash")
+                    showlegend=(col == 1))
     cbar_col = 2 if np.isfinite(local_epi).any() else 1
     cbar = dict(
         title=dict(text=f"Local variance (Å²) — {label}", side="top"),
@@ -1771,7 +1809,7 @@ def write_uncertainty_html(
               "(self-pairs excluded)."))
 
     gt_note = (
-        "Ground truth is the dashed dark-gray ghost."
+        "Ground truth is the solid light-gray ghost."
         if true_coords is not None
         else "No ground truth reference is included on this page.")
     cards = []
@@ -1783,10 +1821,10 @@ def write_uncertainty_html(
             "Left: M per-model medoid structures aligned onto the "
             "pairwise-TM consensus medoid; right: all M×K individual "
             "model draws aligned onto the same consensus medoid. "
-            "Residue Index (default) shows the consensus medoid solid "
-            "with an N→C sequence gradient and all other structures as "
-            "faint gray ghosts; Plain colors each member/draw by source "
-            f"model. {gt_note}")
+            "Residue Index shows the consensus medoid solid with an "
+            "N→C sequence gradient and all other structures as "
+            "translucent N→C-colored ghosts; Plain colors each "
+            f"member/draw by source model. {gt_note}")
         cards.append(render_figure_card(
             fig_structure,
             title="Ensemble Structure Spread — Model Medoids & All Draws",
@@ -3455,11 +3493,10 @@ def calibration_3d_figure(
             aligned_true = _align_structures_to_reference(
                 true_arr[None], xyz)[0]
             for col in (1, 2):
-                _add_ghost_structure(
-                    fig, aligned_true, col, color="#4b5563", width=2.8,
-                    opacity=0.55,
+                _add_ground_truth_ghost(
+                    fig, aligned_true, col,
                     name="Ground truth ghost" if col == 1 else "",
-                    showlegend=False, dash="dash")
+                    showlegend=False)
     error_vals = np.where(valid, err_lddt, 0.0)
     error_sizes = _scaled_marker_sizes(
         error_vals, 1.0, base=5.0, span=16.0)
@@ -3749,7 +3786,7 @@ def write_calibration_protein_html(
             note=("Same ensemble medoid geometry in both panels: left "
                   "colored by true 1 − Hard lDDT-Cα, right by predicted "
                   f"local epistemic variance ({label} estimator, Å²). "
-                  "Ground truth is the dashed dark-gray ghost aligned "
+                  "Ground truth is the solid light-gray ghost aligned "
                   "onto the ensemble medoid.")),
     ]
     if per_residue.get("member_medoids") is not None:
@@ -3765,10 +3802,10 @@ def write_calibration_protein_html(
             note=("Left: M per-model medoid structures aligned onto the "
                   "pairwise-TM consensus medoid; right: all M×K draws "
                   "aligned onto the same consensus medoid. Residue Index "
-                  "(default) shows the consensus medoid solid with an "
-                  "N→C sequence gradient and all other structures as "
-                  "faint gray ghosts; Plain colors each member/draw by "
-                  "source model. Ground truth is the dashed dark-gray "
+                  "shows the consensus medoid solid with an N→C sequence "
+                  "gradient and all other structures as translucent "
+                  "N→C-colored ghosts; Plain colors each member/draw by "
+                  "source model. Ground truth is the solid light-gray "
                   "ghost.")))
     cards.extend([
         render_figure_card(

@@ -151,7 +151,7 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
         assert "Residue Index" in text
         assert "Synchronized 2-Row 1D Residue Track" in text
         assert "Per-Residue Calibration Scatter" in text
-        assert "Ground truth is the dashed dark-gray ghost" in text
+        assert "Ground truth is the solid light-gray ghost" in text
         assert text.count("Plotly.newPlot") == 4
         assert "<h1>" in text and '<p class="sub">Archetype:' in text
     report_text = (out / "calibration_report.html").read_text(
