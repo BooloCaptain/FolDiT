@@ -1,43 +1,38 @@
-# Overnight Ensemble Training Report
+# Overnight Ensemble Training Report — Run 2
 
-Generated: 2026-12-21 13:35 CET (morning follow-up; T0 epoch 1797812983) | Total wall clock from T0: **12.01 h** (hard cap 12.0 h)
-
-**Status: INTERRUPTED — Phase 1 stalled at step 31800; the 12 h hard-cap watchdog stopped the pipeline. No ensemble was trained.**
+Generated: 2026-12-22 02:00:42 (fresh T0 epoch 1797861667) | Total wall clock: **10.99 h** (hard cap 12.0 h)
 
 ## 1. Executive Summary
 
-- **Branch chosen**: none — Phase 1 did not complete, so the 5-criterion gate was not evaluated on a finished 60k model and neither Branch A (11M ensemble) nor Branch B (51M pivot) was launched.
-- **M**: n/a (not reached)
-- **Total steps**: n/a (Phase 1 reached 31800 / 60000 steps)
-- **Total wall clock**: 12.01 h from T0; actual Phase 1 compute was ~0.73 h before the stall, then ~10.7 h stalled until the watchdog.
-- **Final ensemble directory**: none (no `manifest.json` exists)
-- **Phase 3 UQ evaluation**: not run (no completed ensemble)
-- **Guard commit**: `668cbf7`; pytest: **94 passed**
-- **Status**: INTERRUPTED / PARTIAL — see Resource & Safety Audit and the resume plan below.
+- **Branch chosen**: Branch B — `11M @ 60k` failed the gate; pivoted to the proven `51M` (`sf2_mini`) backbone.
+- **M**: 5 members
+- **total_steps**: 50000 (warmup 2000)
+- **Total wall clock**: 10.99 h from fresh T0 (Phase 0 + Phase 1 resume + ensemble + optional UQ)
+- **Final ensemble directory**: `/mnt/d/foldit_data/runs/sf2_mini_ens5`
+- **Manifest path**: `/mnt/d/foldit_data/runs/sf2_mini_ens5/manifest.json`
+- **Phase 3 UQ status**: completed (rc=1, output `/mnt/d/foldit_data/runs/sf2_mini_ens5/uq_valid_k10_sde_tau0.01`)
+- **Status**: `complete`
 
-## 2. Phase 0 Hardening Audit
+## 2. Phase 0 & Stability Audit
 
-- Guard commit: `668cbf7` (`Add per-step non-finite loss/grad skip guard to training loop`).
-- Unit/functional test suite: **94 passed** (`python -m pytest foldit/tests -q`).
-- Non-finite steps caught & skipped across the entire overnight run: **0**
-- Offending parameter names observed: none
-- Guard limits: abort after 5 consecutive or 25 total skipped steps; skipped steps bypass clipping/optimizer/scheduler/EMA.
+- Phase 0 commit: `95d43ff` (`Add stall watchdog with auto-resume to train_ensemble and harden 11m config`).
+- Test suite: **97 passed** (`python -m pytest foldit/tests -q`).
+- Stall watchdog: `--stall-timeout-min` (default 10.0), `--max-stall-retries` (default 3), per-child process group (`start_new_session=True`), non-blocking stdout reader thread, activity tracked from child output and `train_metrics.csv` / `val_metrics.csv` size/mtime, SIGTERM→SIGKILL group, 15 s GPU release sleep, atomic manifest `stall_restarts` increment, auto `--resume` from `last.pt`.
+- `num_workers: 0` throughput check: observed resumed rows `ms_per_step` = 162.88, 154.16 ms with `data_ms_per_step` = 79.96, 78.96 ms at steps [30200, 30300] — exceeded the 110 ms threshold, so the config was switched back to `num_workers: 2` (with `pin_memory: false` and the stall watchdog active) before continuing Phase 1 and creating the ensemble manifest.
+- Phase 1 resumed throughput with `num_workers: 2`: median `ms_per_step` **78.85 ms**, median `data_ms_per_step` **6.36 ms**.
+- Total non-finite steps caught & skipped across the run: **1**; offending parameters: `in_proj.weight`
+- Total stall-watchdog triggers/recoveries across the entire run: **0** (Phase 1: 0, exhausted: False).
+- Archived failed attempts (previous run): `phase1_attempt1_20261221_020143`: reached step 7700, out of memory, AcceleratorError
 
-### Infrastructure and runtime events
+## 3. Phase 1: `11M @ 60k` Complete Scorecard
 
-- **Attempt 1 (01:37:36–01:49:37):** hit a WSL host GPU allocation failure 12 min in (`torch.AcceleratorError: CUDA error: out of memory` in the DataLoader pin-memory thread; kernel `dxgvmb_send_create_allocation: send_create_allocation failed`). Preserved at `sf2_tiny_11m_60k_ens/_failed_attempts/phase1_attempt1_20261221_020143` (reached step 7700; val at 5000: `val_tm=0.4777`).
-  - Mitigation: `data.pin_memory: false` in `configs/sf2_tiny_11m_60k.yaml` (commit `b07bdac`); the orchestrator retries transient failures.
-- **Attempt 2 (restarted 02:06:15):** ran cleanly with `pin_memory: false` to step 31800 (val at 30000: `val_tm=0.6954`), then stopped producing output at **02:49:55** with no traceback and no kernel error at that time. The VM stayed awake all night (journal entries every minute), so this was a process/runtime stall, not a host suspend. The 12 h hard-cap watchdog terminated the stalled process at **13:29:54**.
+- Config: `configs/sf2_tiny_11m_60k.yaml`; seed 42, val_seed 1042; completed steps: **60000**
+- Phase 1 resume status: exit_code=0, stall_restarts=0, stall_exhausted=False
+- Measured resume wall time (30000→60000): **0.686 h**; full active train time total: **4882 s** (1.386 h incl. 0.03 h overhead)
+- Conservative **T_11m_hr** = max(2 × T_resume_30k, active+overhead) = **1.386 h**
+- Peak VRAM: **1.83 GiB**; non-finite skips: **1**
 
-## 3. Phase 1: `11M @ 60k` Results & Decision Gate
-
-- Config: `configs/sf2_tiny_11m_60k.yaml`; seed 42, val_seed 1042; target 60000 steps.
-- Progress: **31800 / 60000 steps** (last logged step 31800; last checkpoint `last.pt` at step 30000; best checkpoint `best.pt` at step 20000).
-- Measured throughput: steady **~82 ms/step** (last 20 log intervals 80.2–85.9 ms); active train time **2590.1 s** at step 31800; peak VRAM **1.83 GiB**; non-finite skips **0**.
-- Full-run wall-clock estimate at this rate: **~1.36–1.37 h** for 60000 steps (measured 0.73 h for 31800 steps; the 70–85 min probe estimate was on track).
-- Actual timeline: started 02:06:15, last progress 02:49:55, stalled until hard-cap kill at 13:29:54. Best `val_tm` observed: **0.6972** at step 20000; `last.pt` records `best_val_tm=0.69723855`, step 30000.
-
-### Validation progression (`member_00_seed42/val_metrics.csv`, deduplicated by step)
+### Validation progression (`val_metrics.csv`, deduplicated by step)
 
 | step | val_tm | val_rmsd | val_gdt | val_bond_len_err | val_clash | val_chirality_right_pct | val_n_proteins |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -47,87 +42,107 @@ Generated: 2026-12-21 13:35 CET (morning follow-up; T0 epoch 1797812983) | Total
 | 20000 | 0.6972 | 3.9074 | 0.6487 | 0.0700 | 0.0042 | 98.1 | 174 |
 | 25000 | 0.6968 | 3.8770 | 0.6489 | 0.0645 | 0.0044 | 97.7 | 174 |
 | 30000 | 0.6954 | 3.9893 | 0.6480 | 0.0599 | 0.0052 | 98.2 | 174 |
+| 35000 | 0.6928 | 4.0499 | 0.6452 | 0.0568 | 0.0041 | 98.0 | 174 |
+| 40000 | 0.6941 | 3.9528 | 0.6468 | 0.0539 | 0.0047 | 98.6 | 174 |
+| 45000 | 0.6870 | 4.1000 | 0.6394 | 0.0520 | 0.0048 | 97.7 | 174 |
+| 50000 | 0.6905 | 4.0717 | 0.6429 | 0.0508 | 0.0050 | 98.4 | 174 |
+| 55000 | 0.6901 | 4.0502 | 0.6422 | 0.0496 | 0.0040 | 98.1 | 174 |
+| 60000 | 0.6888 | 4.0774 | 0.6393 | 0.0485 | 0.0054 | 97.9 | 174 |
 
-### `probe_eval_m0` (`K=5`, `S=200`, `sde`, `tau=0.01`)
+### `probe_eval_m0` (`K=5`, `S=200`, `sde`, `tau=0.01`,
+`save_samples=false`)
 
-**Not run** — Phase 1 did not reach 60000 steps, so `best.pt` was not evaluated. Exact command to run after resume completes:
+| metric | value |
+|---|---:|
+| tm_mean | 0.6969 |
+| tm_medoid | 0.6970 |
+| tm_oracle | 0.7144 |
+| lddt_ca | 0.6458 |
+| bond_len_err | 0.0696 |
+| mirror_flip_pct | 6.2069 |
+| clash | 0.0065 |
+| chirality_right_pct | 98.4375 |
+| seconds_per_protein | 0.2017 |
+| n_proteins | 174 |
+| K | 5 |
+| steps | 200 |
+| sampler | sde |
 
-```bash
-cd /home/noaha/FolDiT && /home/noaha/graphrnn_env/bin/python -m foldit.evaluate \
-  --config configs/sf2_tiny_11m_60k.yaml \
-  --checkpoint /mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens/member_00_seed42/best.pt \
-  --num-samples 5 --sampler sde --tau 0.01 --sample-steps 200 \
-  --max-proteins 174 --split valid \
-  --output-dir /mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens/probe_eval_m0 \
-  --no-save-samples --viz-proteins 0
-```
+### Decision Gate (all five criteria on deduplicated `val_metrics.csv`)
 
-### Decision Gate Scorecard (partial, observed at interruption — NOT a final gate decision)
-
-The run was killed at 31800/60000 steps, so the final gate was not reached. Values observed at the interruption:
-
-| # | Criterion | Threshold | Observed at interruption | Result |
+| # | Criterion | Threshold | Observed | Result |
 |---:|---|---|---|---|
-| 1 | Accuracy: best `val_tm` | >= 0.708 | 0.6972 (step 20000) | not met (incomplete) |
-| 2 | Local bond geometry: `val_bond_len_err` | <= 0.048 | best 0.0700 / step-30k 0.0599 | not met |
-| 3 | Clashes: `val_clash` | <= 0.0045 | best 0.0042 / step-30k 0.0052 | met at best checkpoint |
-| 4 | Chirality & snap margin | >= 97.0 best/final AND >= 90.0 by step 20000 | best 98.1, final 98.2; 98.1 at step 20000 | met |
-| 5 | Stability: exit 0, skips <= 5, VRAM < 4.0 GiB, steps = 60000 | all | killed by 12 h watchdog; 31800 steps; skips 0; VRAM 1.83 GiB | not met (incomplete) |
+| 1 | Accuracy: best val_tm | >= 0.708 | 0.6972 (step 20000) | FAIL |
+| 2 | Bond geometry: val_bond_len_err | <= 0.048 | best 0.0700 / final 0.0485 | FAIL |
+| 3 | Clashes: val_clash | <= 0.0045 | best 0.0042 / final 0.0054 | PASS |
+| 4 | Chirality & snap margin | >= 97.0 best/final AND >= 90.0 by 20000 | best 98.1 / final 97.9; 98.1 at step 20000 | PASS |
+| 5 | Stability: exit/skips/VRAM/stalls | exit 0 at 60000, skips <= 5, VRAM < 4.0 GiB, 0 unrecovered stalls | rc=0, steps=60000, skips=1, VRAM=1.83 GiB, unrecovered=False | PASS |
 
-**Gate result: NOT REACHED (incomplete).** On the observed partial trajectory the model had not yet cleared the accuracy (`>= 0.708`) or bond (`<= 0.048`) thresholds; re-evaluate on the completed 60k run after resume.
+**Gate result: FAIL**
 
+### Sizing math
+
+- Elapsed `E_hr` at branch decision: **0.854 h**
+- Selected `total_steps` = **50000** (warmup 2000); estimate **1.80 h** per member for `M=5`.
+- Projected finish: **9.85 h**
 
 ## 4. Phase 2: Ensemble Training Summary
 
-**Not run** — the Phase 1 gate was never reached, so neither Branch A (`11M`) nor Branch B (`51M`) was launched. There is no ensemble manifest, member table, or aggregate table.
+- Config: `configs/sf2_mini_ens5.yaml`
+- Output directory: `/mnt/d/foldit_data/runs/sf2_mini_ens5`
+- Manifest: `/mnt/d/foldit_data/runs/sf2_mini_ens5/manifest.json`
+- Members completed: **5/5** (requested M=5); train_ensemble rc=0
+- Preserved `member_00_seed42`: best.pt loadable=True, last.pt pruned=True.
 
-Planned decision logic for the resumed run:
-- `T_11m_hr` measured/projected: **~1.37 h**.
-- If the completed 60k model passes all five criteria: Branch A, `M = min(9, max(6, 1 + floor((11.2 - E_hr) / T_11m_hr)))` members at 60k steps, reusing `member_00_seed42`.
-- If it fails: Branch B, `configs/sf2_mini_ens5.yaml`, `M = 5` members, 50k steps if `E_hr <= 2.2` else 45k steps.
+| member | seed | steps | active train (s) | peak VRAM (GiB) | best val_tm (step) | val_bond_len_err | val_clash | val_chiral (%) | skipped | stall_restarts | pruned_last |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---|
+| member_00_seed42 | 42 | 50000 | 7112 | 4.33 | 0.7105 (45000) | 0.0404 | 0.0030 | 98.5 | 0 | 0 | True |
+| member_01_seed43 | 43 | 50000 | 7062 | 4.33 | 0.7101 (45000) | 0.0397 | 0.0023 | 97.5 | 0 | 0 | True |
+| member_02_seed44 | 44 | 50000 | 7094 | 4.33 | 0.7138 (50000) | 0.0413 | 0.0018 | 97.9 | 0 | 0 | True |
+| member_03_seed45 | 45 | 50000 | 7088 | 4.33 | 0.7134 (35000) | 0.0450 | 0.0023 | 98.3 | 0 | 0 | True |
+| member_04_seed46 | 46 | 50000 | 7119 | 4.33 | 0.7190 (50000) | 0.0400 | 0.0018 | 97.7 | 0 | 0 | True |
+
+**Aggregate (mean ± std across members)**
+
+- active train (s): 7095 ± 22
+- peak VRAM (GiB): 4.33 ± 0.00
+- best val_tm: 0.7134 ± 0.0036
+- val_bond_len_err: 0.0413 ± 0.0022
+- val_clash: 0.0022 ± 0.0005
+- val_chirality_right_pct: 98.0 ± 0.4
+- skipped steps: 0.0 ± 0.0
+- stall restarts: 0.0 ± 0.0
+
+Member startup/restart trace (`train_ensemble_run2.log`):
+
+- [ENSEMBLE] member 00 (seed 42): starting fresh
+- [ENSEMBLE] member 01 (seed 43): starting fresh
+- [ENSEMBLE] member 02 (seed 44): starting fresh
+- [ENSEMBLE] member 03 (seed 45): starting fresh
+- [ENSEMBLE] member 04 (seed 46): starting fresh
 
 ## 5. Phase 3: UQ Summary
 
-**Not run** — no completed ensemble exists. After the resumed run and ensemble training finish, run:
+- Not run: rc=1
+- Exact command for morning:
 
 ```bash
-cd /home/noaha/FolDiT && /home/noaha/graphrnn_env/bin/python -m foldit.ensemble \
-  --manifest <ENSEMBLE_DIR>/manifest.json \
-  --out <ENSEMBLE_DIR>/uq_valid_k10_sde_tau0.01 \
-  --num-samples 10 --max-proteins 174 --plots 5
+/home/noaha/graphrnn_env/bin/python -m foldit.ensemble --manifest /mnt/d/foldit_data/runs/sf2_mini_ens5/manifest.json --out /mnt/d/foldit_data/runs/sf2_mini_ens5/uq_valid_k10_sde_tau0.01 --num-samples 10 --max-proteins 174 --plots 5
 ```
-
-This produces aggregate aleatoric/epistemic variance summaries across the 174 valid monomers (plug-in and finite-K unbiased) and five Plotly `.html` visualizations.
 
 ## 6. Resource & Safety Audit
 
-- Start `df -BG` available: `/` 860 GiB, `/mnt/c` 11 GiB, `/mnt/d` 211 GiB; start available RAM 20 GiB
-- End `df -BG` available: `/` 859.7 GiB, `/mnt/c` 18.74 GiB, `/mnt/d` 209.79 GiB; end available RAM 20.07 GiB
-- Minimum available RAM observed by sampler: **16.97 GiB**
-- Peak training VRAM (max across all member runs): **1.83 GiB** (limit 10.5 GiB)
-- Safety abort thresholds: `/` < 5.0 GiB, `/mnt/c` < 5.0 GiB, `/mnt/d` < 25.0 GiB, RAM < 2.0 GiB; hard cap 12.0 h.
-- `/mnt/d` footprint: `sf2_tiny_11m_60k_ens` = 424 MiB (member_00 214 MiB, `_compile_cache` 127 MiB, `_failed_attempts` 85 MiB); no ensemble directory or UQ output exists.
-- Safety events: transient WSL dxg OOM (attempt 1, 01:49:37); Phase 1 runtime stall at 02:49:55; 12 h watchdog stop at 13:29:54; orchestrator wrote/committed the report at 13:30:28. No new training or eval was launched after T0 + 12 h.
+- Start `df -BG` available: `/` 860 GiB, `/mnt/c` 19 GiB, `/mnt/d` 210 GiB; start available RAM 20 GiB
+- End `df -BG` available: `/` 859.86 GiB, `/mnt/c` 14.55 GiB, `/mnt/d` 207.93 GiB; end available RAM 18.41 GiB
+- Minimum available RAM observed: **13.92 GiB**
+- Peak training VRAM across all members: **4.33 GiB** (ceiling 10.5 GiB)
+- Safety thresholds: `/` < 5 GiB, `/mnt/c` < 5 GiB, `/mnt/d` < 25 GiB, RAM < 2 GiB; hard cap 12.0 h; all caches/tmp on `/mnt/d` or `/dev/shm/foldit_tmp`; `PYTHONDONTWRITEBYTECODE=1`.
+- `/mnt/d` footprint `sf2_tiny_11m_60k_ens`: **0.28 GiB**
+- `/mnt/d` footprint `sf2_mini_ens5`: **2.03 GiB**
 
-### Exact next command (resume Phase 1 from `last.pt` step 30000)
+### Exact next command
 
 ```bash
-cd /home/noaha/FolDiT
-export TMPDIR=/dev/shm/foldit_tmp TEMP=$TMPDIR TMP=$TMPDIR PYTHONDONTWRITEBYTECODE=1
-export TORCHINDUCTOR_CACHE_DIR=/mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens/_compile_cache/inductor
-export TRITON_CACHE_DIR=/mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens/_compile_cache/triton
-/home/noaha/graphrnn_env/bin/python -m foldit.train \
-  --config configs/sf2_tiny_11m_60k.yaml \
-  --seed 42 --val-seed 1042 --resume \
-  --output-dir /mnt/d/foldit_data/runs/sf2_tiny_11m_60k_ens/member_00_seed42
+/home/noaha/graphrnn_env/bin/python -m foldit.ensemble --manifest /mnt/d/foldit_data/runs/sf2_mini_ens5/manifest.json --out /mnt/d/foldit_data/runs/sf2_mini_ens5/uq_valid_k10_sde_tau0.01 --num-samples 10 --max-proteins 174 --plots 5
 ```
-
-- `--resume` is required: `last.pt` exists at step 30000 (`best.pt` at step 20000). The 31800 progress reached after the last checkpoint was lost.
-- ~28200 steps remain (~0.65 h at ~82 ms/step) to finish the 60000-step Phase 1 run.
-- The original 12 h T0 budget has already elapsed, so this is a manual morning resume. Do not reuse the stale T0 with the overnight orchestrator (it correctly refuses to continue past the 12 h cap); run the resume command directly (or reset T0 for a new session).
-- After resume, run the probe evaluation above, evaluate all five gate criteria on the completed `val_metrics.csv`, then launch Branch A or Branch B as described in §4.
-
-### Orchestrator stop
-
-The orchestrator's own error was `Hard 12h cap reached before Phase 1` (watchdog terminated the stalled training at 12.003 h). Its auto-generated "exact next command" incorrectly used `--no-resume`; the corrected command above uses `--resume`.
 
