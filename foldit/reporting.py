@@ -734,6 +734,45 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
          "Small positive constant ε (Å²) added to predicted variance "
          "before NLL / PI computation; guards against zero variance "
          "(e.g. ODE / tau = 0 samples)."),
+        (("ODE", "ODE sampler"),
+         "Deterministic probability-flow ODE sampler: given an initial "
+         "noise draw x0 it produces one deterministic output; τ and η "
+         "are ignored."),
+        (("SDE", "SDE sampler"),
+         "Stochastic differential-equation sampler; τ scales the "
+         "injected noise and η stabilises the drift coefficient."),
+        (("Sampling temperature τ", "Sampling temperature",
+          "τ (tau)"),
+         "SDE temperature/noise scale τ; higher injects more noise "
+         "and spreads samples, while ODE ignores it; the sweep axis."),
+        (("Finite-K Bias", "Finite-K Subsampling Bias",
+          "Finite-K subsampling"),
+         "Recomputing the ANOVA decomposition on random subsets of K_s "
+         "draws per model (R repeats) to expose finite-K plug-in bias "
+         "versus the unbiased estimator."),
+        (("Subsample size K_s", "K_s"),
+         "Number of draws per model used in a finite-K subsampling "
+         "replicate (2 ≤ K_s ≤ K); a size, not a score."),
+        (("Zero-clipped pairs (%)", "% zero-clipped pairs",
+          "Zero-clipped pairs"),
+         "Percent of between-model (epistemic) variance entries clipped "
+         "to 0 by the unbiased max(0, ...) correction; higher means "
+         "uncertainty is pinned at the boundary."),
+        (("Aleatoric–Epistemic Collinearity",
+          "Aleatoric–Epistemic Collinearity ρ", "Collinearity ρ"),
+         "Spearman correlation between aleatoric and epistemic "
+         "variances; lower means the two uncertainty components are "
+         "more separable."),
+        (("TM Oracle-250", "TM Oracle (best-of-250)",
+          "TM Oracle-250 (best-of-MK)"),
+         "Per-protein maximum TM-score over all M×K draws, averaged "
+         "over chains; an optimistic upper bound."),
+        (("Single-Model Aleatoric", "Single-model aleatoric"),
+         "Within-model variance of a single model's K draws only "
+         "(no ensemble disagreement)."),
+        (("Deep-Ensemble Total", "Ensemble Total (Unbiased)"),
+         "Deep-ensemble predictive mean with total unbiased variance "
+         "(aleatoric + epistemic); lower NLL is better."),
         (("M Scaling", "Ensemble size M", "M ablation", "Subsets"),
          "Recomputing statistics from random subsets of ensemble members; "
          "Subsets is the number of random subsets per M."),
