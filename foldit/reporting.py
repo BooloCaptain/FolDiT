@@ -697,6 +697,43 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
           "Cα Error > 4.0 Å", "Cα Error &gt; 4.0 Å",
           "Cα error > 4 Å", "Cα error &gt; 4 Å"),
          "Binary high-error definition used by AUROC; descriptive threshold."),
+        (("Gaussian NLL", "NLL", "Pairwise-Distance Gaussian NLL",
+          "Probabilistic Calibration (NLL)"),
+         "Mean negative log-likelihood (nats) of true Cα–Cα pairwise "
+         "distances under a Gaussian predictive density "
+         "N(μ_ij, σ²_ij + ε); lower is better; scores both the predicted "
+         "mean distances and their predictive variances."),
+        (("95% PI coverage", "PI95 coverage",
+          "95% Prediction-Interval Coverage"),
+         "Fraction of true pairwise distances inside "
+         "μ_ij ± 1.959964·sqrt(σ²_ij + ε); 0–1, target 0.95 for a "
+         "scale-calibrated predictive variance."),
+        (("RMS z", "RMS z-score", "rms_z"),
+         "Root-mean-square standardized residual "
+         "z = (d_true − μ)/sqrt(σ² + ε); ideal ≈ 1.0; >1 means the "
+         "predictive variance is too small (under-dispersed)."),
+        (("CV-calibrated NLL", "cal NLL", "cal_nll"),
+         "Out-of-fold protein-level 5-fold CV Gaussian NLL after fitting "
+         "one global variance multiplier alpha > 0 on the training "
+         "folds; lower is better."),
+        (("alpha", "Variance scale alpha"),
+         "Global scalar multiplier applied to the predicted variance in "
+         "CV calibration (alpha·σ² + ε fitted on train folds); "
+         "alpha = 1 means no rescaling is needed."),
+        (("Homoscedastic Baseline", "Homoscedastic baseline"),
+         "5-fold CV constant-variance baseline: σ² is the train-fold mean "
+         "squared distance error (identical for every pair); lower NLL "
+         "is better."),
+        (("Single-Model Spread Baseline", "Baseline 1"),
+         "Formal baseline computed independently per model from its own "
+         "un-decomposed within-model distance variance / local variance "
+         "/ RMSF, summarised as mean ± std across M models plus "
+         "model_00 alone."),
+        (("Variance floor", "Variance-Floor Sensitivity",
+          "Variance-Floor"),
+         "Small positive constant ε (Å²) added to predicted variance "
+         "before NLL / PI computation; guards against zero variance "
+         "(e.g. ODE / tau = 0 samples)."),
         (("M Scaling", "Ensemble size M", "M ablation", "Subsets"),
          "Recomputing statistics from random subsets of ensemble members; "
          "Subsets is the number of random subsets per M."),
@@ -1703,6 +1740,12 @@ def _nanmean_or_nan(values: Any) -> float:
     return float(vals.mean()) if vals.size else float("nan")
 
 
+def _log_positive_mask(values: Any) -> np.ndarray:
+    """Finite positive values safe for a logarithmic axis."""
+    arr = np.asarray(values, dtype=np.float64)
+    return np.isfinite(arr) & (arr > 0.0)
+
+
 def _histogram_figure(
     values, *, title: str = "", xaxis_title: str, nbins: int = 30,
     height: int = 340, color: str = "#2b6cb0",
@@ -1735,9 +1778,9 @@ def _scatter_figure(
     y = np.asarray(y, dtype=np.float64)
     keep = np.isfinite(x) & np.isfinite(y)
     if log_x:
-        keep &= x > 0
+        keep &= _log_positive_mask(x)
     if log_y:
-        keep &= y > 0
+        keep &= _log_positive_mask(y)
     fig = go.Figure()
     if priority_mask is not None:
         pm = np.asarray(priority_mask, dtype=bool) & keep
@@ -1765,6 +1808,12 @@ def _scatter_figure(
         fig.add_trace(go.Scatter(
             x=[lo, hi], y=[lo, hi], mode="lines", name="y = x",
             line=dict(color="#8b95a3", width=1.5, dash="dash")))
+    if (log_x or log_y) and not bool(keep.any()):
+        fig.add_annotation(
+            text="No positive finite values for log axis",
+            xref="paper", yref="paper", x=0.5, y=0.5,
+            xanchor="center", yanchor="middle", showarrow=False,
+            font=dict(size=12, color="#8b95a3"))
     fig.update_layout(
         title=dict(text=title, x=0.02, xanchor="left"),
         height=height, margin=dict(l=60, r=18, t=48, b=52),
@@ -3611,6 +3660,32 @@ _PAIR_LABELS = {
         "Local Epistemic → 1 − Hard lDDT-Cα",
 }
 
+_NLL_MODEL_LABELS = {
+    "single_model_aleatoric":
+        "Single-Model Aleatoric (mean over M models)",
+    "single_model_aleatoric_model_00":
+        "Single-Model Aleatoric (model_00 alone)",
+    "ensemble_aleatoric_only":
+        "Ensemble Aleatoric Only (μ_ens + V_within, unbiased)",
+    "ensemble_total_unbiased":
+        "Ensemble Total Unbiased (μ_ens + V_total, unbiased)",
+    "ensemble_total_plugin":
+        "Ensemble Total Plug-in (μ_ens + V_total, plug-in)",
+    "homoscedastic_baseline":
+        "Homoscedastic Baseline (5-fold CV train MSE)",
+}
+
+_BASELINE_PRED_LABELS = {
+    "model_global_within_unbiased":
+        "Model Global Within-Unbiased",
+    "model_local_within_unbiased_mean":
+        "Model Local Within-Unbiased",
+    "model_rmsf_mean": "Model RMSF",
+    "model_local_within_unbiased":
+        "Model Local Within-Unbiased",
+    "model_rmsf": "Model RMSF",
+}
+
 _ARCHETYPE_DISPLAY = {
     "well_calibrated_confident": "Well-Calibrated Confident",
     "well_calibrated_uncertain": "Well-Calibrated Uncertain",
@@ -3823,9 +3898,7 @@ def protein_error_uncertainty_figure(
     tm = _value_array(per_protein, "tm_mean")
     lddt = _value_array(per_protein, "lddt_ca_hard_mean")
     y = 1.0 - tm
-    keep = (
-        np.isfinite(x) & (x > 0) & np.isfinite(y) & np.isfinite(lddt)
-    )
+    keep = _log_positive_mask(x) & np.isfinite(y) & np.isfinite(lddt)
     ids = [
         str(rec.get("id", "")) for rec in per_protein
     ]
@@ -4389,6 +4462,188 @@ def write_calibration_report(
         residue_corr_table + protein_corr_table
         + tm_sel_table + res_sel_table)
 
+    nll_block = summary.get("pairwise_nll") or {}
+    nll_regions = nll_block.get("regions") or {}
+    sm_baseline = summary.get("single_model_baseline") or {}
+    bl_aggregate = sm_baseline.get("aggregate") or {}
+    bl_model0 = sm_baseline.get("model_00") or {}
+    nll_order = (
+        "single_model_aleatoric",
+        "single_model_aleatoric_model_00",
+        "ensemble_aleatoric_only",
+        "ensemble_total_unbiased",
+        "ensemble_total_plugin",
+        "homoscedastic_baseline",
+    )
+    nll_rows: List[List[str]] = []
+    for region_name in ("global", "local"):
+        block = nll_regions.get(region_name) or {}
+        for model_name in nll_order:
+            item = block.get(model_name)
+            if not item:
+                continue
+            nll_rows.append([
+                region_name.capitalize(),
+                _NLL_MODEL_LABELS.get(model_name, model_name),
+                f"{_fmt(item.get('nll'), 4)} "
+                f"{_ci_text(item.get('nll_ci'), 4)}",
+                _fmt(item.get("median_nll"), 4),
+                _fmt(item.get("rms_z"), 3),
+                _fmt(item.get("pi95_coverage"), 3),
+                _fmt(item.get("cal_nll"), 4),
+                _mean_std_text(
+                    item.get("alpha_mean"), item.get("alpha_std"), 3),
+            ])
+    nll_table = render_summary_table(
+        "Pairwise-Distance Gaussian NLL — Global (i < j) & Local "
+        "(true d < 15 Å)",
+        ["Region", "Variance model",
+         "Mean NLL (nats) [95% CI]", "Median NLL", "RMS z",
+         "95% PI coverage", "CV-calibrated NLL",
+         "alpha (mean ± std)"],
+        nll_rows, raw_html=True,
+        note=("Gaussian NLL of true Cα–Cα pairwise distances under "
+              "N(μ_ij, σ²_ij + ε) with ε = 0.01 Å²; lower NLL is "
+              "better; RMS z ≈ 1 and 95% PI coverage ≈ 0.95 indicate a "
+              "scale-calibrated predictive variance. CIs are "
+              "protein-clustered bootstrap 95% intervals; CV-calibrated "
+              "NLL and alpha come from 5-fold protein-level "
+              "cross-validation fitting one global variance multiplier."))
+    floor_keys = [
+        f"{float(f):g}" for f in (nll_block.get("floors") or [])
+    ]
+    floor_model_order = (
+        "single_model_aleatoric",
+        "ensemble_aleatoric_only",
+        "ensemble_total_unbiased",
+        "ensemble_total_plugin",
+        "homoscedastic_baseline",
+    )
+    floor_rows: List[List[str]] = []
+    for region_name in ("global", "local"):
+        block = nll_regions.get(region_name) or {}
+        sensitivity = block.get("floor_sensitivity") or {}
+        for model_name in floor_model_order:
+            row = [
+                region_name.capitalize(),
+                _NLL_MODEL_LABELS.get(model_name, model_name),
+            ]
+            for key in floor_keys:
+                row.append(_fmt(
+                    (sensitivity.get(key) or {}).get(model_name), 4))
+            floor_rows.append(row)
+    floor_table = render_summary_table(
+        "Variance-Floor Sensitivity — Mean Gaussian NLL (nats)",
+        ["Region", "Variance model",
+         *[f"ε = {key} Å²" for key in floor_keys]],
+        floor_rows, raw_html=True,
+        note=("Protein-averaged mean NLL at each variance floor ε "
+              "(0.0001 / 0.01 / 0.1 Å²); the floor guards against zero "
+              "predicted variance (e.g. ODE / tau = 0)."))
+    baseline_metric_specs = (
+        ("spearman_vs_tm_err",
+         "Across-protein ρ vs 1 − TM Mean", 3),
+        ("spearman_vs_lddt_err",
+         "Across-protein ρ vs 1 − Hard lDDT-Cα", 3),
+        ("aurc_tm", "Protein AURC (risk 1 − TM Mean)", 3),
+        ("e_aurc_tm", "Protein E-AURC (risk 1 − TM Mean)", 3),
+        ("retained_tm_80", "Retained TM @ 80%", 3),
+        ("auroc_tm50", "AUROC (TM Mean < 0.50)", 3),
+        ("auroc_lddt60", "AUROC (Hard lDDT-Cα < 0.60)", 3),
+    )
+    bl_protein_rows: List[List[str]] = []
+    for predictor in (sm_baseline.get("predictors") or []):
+        agg_item = (
+            (bl_aggregate.get("proteins") or {}).get(predictor) or {})
+        m0_item = (
+            ((bl_model0.get("proteins") or {}).get(predictor)) or {})
+        for key, label, digits in baseline_metric_specs:
+            stats = agg_item.get(key) or {}
+            bl_protein_rows.append([
+                _BASELINE_PRED_LABELS.get(predictor, predictor),
+                label,
+                _mean_std_text(
+                    stats.get("mean"), stats.get("std"), digits),
+                _fmt(m0_item.get(key), digits),
+            ])
+    bl_protein_table = render_summary_table(
+        "Single-Model Spread Baseline (Baseline 1) — "
+        "Protein-Level Ranking",
+        ["Predictor", "Metric", "Mean ± std across M models",
+         "model_00 alone"],
+        bl_protein_rows, raw_html=True,
+        note=("Each model's own un-decomposed spread signal "
+              "(within-model distance variance / local variance / RMSF) "
+              "is evaluated independently on that model's own errors, "
+              "then summarised as mean ± std across M plus model_00 "
+              "alone. Lower AURC/E-AURC is better; higher ρ and AUROC "
+              "are better."))
+    bl_res_specs = (
+        ("spearman_lddt",
+         "Pooled residue ρ vs 1 − Hard lDDT-Cα", 3),
+        ("within_chain_median_rho", "Within-chain median ρ", 3),
+        ("within_chain_fraction_positive",
+         "Within-chain fraction ρ > 0", 3),
+        ("auroc_lddt60",
+         "AUROC (residue Hard lDDT-Cα < 0.60)", 3),
+    )
+    bl_res_rows: List[List[str]] = []
+    for predictor in (sm_baseline.get("residue_predictors") or []):
+        agg_item = (
+            (bl_aggregate.get("residues") or {}).get(predictor) or {})
+        m0_item = (
+            ((bl_model0.get("residues") or {}).get(predictor)) or {})
+        for key, label, digits in bl_res_specs:
+            stats = agg_item.get(key) or {}
+            bl_res_rows.append([
+                _BASELINE_PRED_LABELS.get(predictor, predictor),
+                label,
+                _mean_std_text(
+                    stats.get("mean"), stats.get("std"), digits),
+                _fmt(m0_item.get(key), digits),
+            ])
+    bl_res_table = render_summary_table(
+        "Single-Model Spread Baseline (Baseline 1) — Residue-Level "
+        "Ranking",
+        ["Predictor", "Metric", "Mean ± std across M models",
+         "model_00 alone"],
+        bl_res_rows, raw_html=True,
+        note=("Residue-level Baseline 1 signals are each model's own "
+              "local within-model variance and RMSF, paired with that "
+              "model's own per-residue hard lDDT error."))
+    sm_nll_rows: List[List[str]] = []
+    for region_name, agg_key in (
+        ("global", "nll_global"), ("local", "nll_local")
+    ):
+        agg_item = bl_aggregate.get(agg_key) or {}
+        m0_item = bl_model0.get(agg_key) or {}
+        for key, label, digits in (
+            ("nll", f"{region_name.capitalize()} NLL (nats)", 4),
+            ("rms_z", f"{region_name.capitalize()} RMS z", 3),
+            ("pi95_coverage",
+             f"{region_name.capitalize()} 95% PI coverage", 3),
+        ):
+            stats = agg_item.get(key) or {}
+            sm_nll_rows.append([
+                label,
+                _mean_std_text(
+                    stats.get("mean"), stats.get("std"), digits),
+                _fmt(m0_item.get(key), digits),
+            ])
+    sm_nll_table = render_summary_table(
+        "Single-Model NLL & PI Coverage (Baseline 1)",
+        ["Metric", "Mean ± std across M models", "model_00 alone"],
+        sm_nll_rows, raw_html=True,
+        note=("Global/Local Gaussian NLL, RMS z and 95% PI coverage of "
+              "each single model's own aleatoric variance at "
+              "ε = 0.01 Å²; the ensemble comparison rows appear in the "
+              "NLL table above."))
+    section_nll = render_section(
+        "nll",
+        "Probabilistic Calibration (NLL) & Single-Model Baseline",
+        nll_table + floor_table
+        + _grid([bl_protein_table, bl_res_table + sm_nll_table]))
+
     fig_m_corr = corr_vs_m_figure(ablation, height=350)
     fig_m_acc = accuracy_stability_vs_m_figure(ablation, height=350)
     m_rows = []
@@ -4610,13 +4865,15 @@ def write_calibration_report(
     nav = [
         ("calibration", "Calibration & Selective Prediction"),
         ("metrics", "Headline Calibration Metrics"),
+        ("nll",
+         "Probabilistic Calibration (NLL) & Single-Model Baseline"),
         ("m-scaling", "Ensemble Size (M) Scaling"),
         ("cases", "Diagnostic Case Studies"),
         ("auxiliary", "Auxiliary Diagnostics"),
         ("glossary", "Glossary"),
     ]
     body_sections = [
-        section1, section2, section3, section4, details,
+        section1, section2, section_nll, section3, section4, details,
     ]
     glossary = render_glossary(
         reference_html="\n".join(body_sections)

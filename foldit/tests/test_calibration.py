@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from foldit.calibration import (
     CalibrationDataset,
@@ -14,6 +15,11 @@ from foldit.calibration import (
     _make_subsets,
     run_calibration,
 )
+from foldit.metrics import (
+    cv_scale_calibrated_nll,
+    pairwise_distance_gaussian_nll,
+)
+from foldit.reporting import _scatter_figure
 from foldit.uncertainty import decompose_uncertainty
 from report_helpers import (
     find_aux_details,
@@ -241,3 +247,129 @@ def test_calibration_separates_epistemic_and_aleatoric(tmp_path: Path) -> None:
             if key == "M_s":
                 continue
             assert value is None or np.isfinite(value), key
+
+
+def test_pairwise_distance_gaussian_nll_formula_and_floor() -> None:
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(8, 3))
+    true = np.linalg.norm(x[:, None] - x[None], axis=-1)
+    mu = true + 0.2
+    var = np.full((8, 8), 0.5)
+    mask = np.triu(np.ones((8, 8), dtype=bool), k=1)
+    out = pairwise_distance_gaussian_nll(
+        mu, var, true, mask, var_floor=1e-2)
+    err = true[mask] - mu[mask]
+    scaled = 0.5 + 1e-2
+    expected = 0.5 * float(np.mean(
+        np.log(2.0 * np.pi * scaled) + err**2 / scaled))
+    assert np.isclose(out["nll"], expected)
+    assert out["n_pairs"] == int(mask.sum())
+    assert np.isclose(out["rmse_dist_angstrom"], 0.2)
+    assert 0.0 <= out["pi95_coverage"] <= 1.0
+    cover = float(np.mean(np.abs(err) <= 1.959964 * np.sqrt(scaled)))
+    assert np.isclose(out["pi95_coverage"], cover)
+    assert np.isclose(out["rms_z"], np.sqrt(np.mean(err**2 / scaled)))
+    zero = pairwise_distance_gaussian_nll(
+        mu, np.zeros_like(var), true, mask, var_floor=1e-2)
+    assert np.isfinite(zero["nll"]) and np.isfinite(zero["rms_z"])
+    empty = pairwise_distance_gaussian_nll(
+        mu, var, true, np.zeros_like(mask), var_floor=1e-2)
+    assert empty["n_pairs"] == 0 and np.isnan(empty["nll"])
+
+
+def test_cv_scale_calibrated_nll_recovers_underdispersion() -> None:
+    rng = np.random.default_rng(11)
+    per_sq = []
+    per_var = []
+    for _ in range(12):
+        var = rng.uniform(0.05, 1.0, size=400)
+        per_sq.append(4.0 * var * rng.chisquare(1, size=400))
+        per_var.append(var)
+    out = cv_scale_calibrated_nll(
+        per_sq, per_var, var_floor=1e-2, n_folds=5, seed=3)
+    assert 3.0 < out["alpha_mean"] < 5.0
+    assert out["alpha_std"] >= 0.0
+    assert 0.85 < out["cal_pi95_coverage"] < 1.0
+    assert 0.7 < out["cal_rms_z"] < 1.3
+    repeat = cv_scale_calibrated_nll(
+        per_sq, per_var, var_floor=1e-2, n_folds=5, seed=3)
+    assert repeat == out
+    single = cv_scale_calibrated_nll(
+        [np.ones(4)], [np.ones(4)], n_folds=5, seed=0)
+    assert single["n_proteins"] == 1.0 and np.isfinite(single["cal_nll"])
+    with pytest.raises(ValueError):
+        cv_scale_calibrated_nll([np.ones(3)], [np.ones(4)])
+
+
+def test_calibration_report_nll_and_baseline_section(
+    tmp_path: Path,
+) -> None:
+    archives = _make_archives(tmp_path, m=3, k=3, n=6, seed=4)
+    out = tmp_path / "cal_nll"
+    report = run_calibration(
+        archives, out, cutoff=15.0, m_ablation=[2, 3], m_repeats=1,
+        n_boot=10, seed=0, examples=2, plotly_js="directory")
+    summary = json.loads((out / "calibration_summary.json").read_text())
+    nll = summary["pairwise_nll"]
+    assert nll["var_floor"] == 1e-2
+    assert set(nll["regions"]) == {"global", "local"}
+    for region in ("global", "local"):
+        block = nll["regions"][region]
+        for model_name in (
+            "single_model_aleatoric",
+            "single_model_aleatoric_model_00",
+            "ensemble_aleatoric_only",
+            "ensemble_total_unbiased",
+            "ensemble_total_plugin",
+            "homoscedastic_baseline",
+        ):
+            item = block[model_name]
+            for key in (
+                "nll", "nll_ci", "median_nll", "rms_z",
+                "pi95_coverage", "cal_nll", "alpha_mean", "alpha_std",
+            ):
+                assert key in item
+            assert np.isfinite(item["nll"])
+            assert len(item["nll_ci"]) == 2
+        assert set(block["floor_sensitivity"]) == {
+            "0.0001", "0.01", "0.1"}
+    baseline = summary["single_model_baseline"]
+    assert baseline["n_models"] == 3
+    assert len(baseline["per_model"]) == 3
+    assert baseline["model_00"]["model"] == "model_00"
+    for predictor in baseline["predictors"]:
+        agg = baseline["aggregate"]["proteins"][predictor]
+        for key in (
+            "spearman_vs_tm_err", "spearman_vs_lddt_err", "aurc_tm",
+            "e_aurc_tm", "retained_tm_80", "auroc_tm50",
+            "auroc_lddt60",
+        ):
+            assert key in agg
+    for predictor in baseline["residue_predictors"]:
+        agg = baseline["aggregate"]["residues"][predictor]
+        assert "spearman_lddt" in agg and "auroc_lddt60" in agg
+    assert "nll_global" in baseline["aggregate"]
+    assert "nll_local" in baseline["aggregate"]
+    text = report.read_text(errors="ignore")
+    plain = re.sub(r"<[^>]+>", "", text)
+    assert "Probabilistic Calibration (NLL)" in plain
+    assert "Single-Model Baseline" in plain
+    assert "Pairwise-Distance Gaussian NLL" in plain
+    assert "Variance-Floor Sensitivity" in plain
+    assert "Single-Model Spread Baseline (Baseline 1)" in plain
+    assert "Single-Model NLL" in plain
+    assert "PI Coverage (Baseline 1)" in plain
+    assert max(table_row_counts(text)) < 174
+    assert not unused_glossary_terms(text)
+
+
+def test_scatter_log_axis_zero_guard() -> None:
+    fig = _scatter_figure(
+        [0.0, 0.0, 1.0], [0.0, 1.0, 2.0],
+        xaxis_title="x", yaxis_title="y", log_x=True, diagonal=True)
+    assert fig.layout.xaxis.type == "log"
+    fig_zero = _scatter_figure(
+        [0.0, 0.0], [0.0, 0.0],
+        xaxis_title="x", yaxis_title="y", log_x=True, log_y=True,
+        diagonal=True)
+    assert fig_zero.layout.annotations

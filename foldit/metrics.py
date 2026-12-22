@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Optional
 
 import numpy as np
 
 BOND_LEN = 3.80
+PI95_Z = 1.959964
 
 
 def _safe_norm(v: np.ndarray):
@@ -385,3 +387,215 @@ def aligned_residue_errors(
         aligned = kabsch_align(true_valid, flat[k, v])
         res[k, v] = np.linalg.norm(aligned - true_valid, axis=-1)
     return out
+
+
+def pairwise_distance_gaussian_nll(
+    pred_mean: np.ndarray,
+    pred_var: np.ndarray,
+    true_dist: np.ndarray,
+    pair_mask: np.ndarray,
+    *,
+    var_floor: float = 1e-2,
+) -> dict[str, float]:
+    """Mean Gaussian NLL of true pairwise distances under predictions.
+
+    ``pred_mean`` (Å), ``pred_var`` (Å²) and ``true_dist`` (Å) share shape
+    ``(..., L, L)``; only entries selected by the boolean ``pair_mask``
+    with finite values contribute.  The variance is floored by
+    ``var_floor`` (Å²) before scoring, keeping the NLL finite when a
+    variance model collapses to zero (e.g. ODE / tau = 0 samples).
+
+    Returns the mean negative log-likelihood in nats, the distance RMSE,
+    the RMS z-score, the 95% prediction-interval coverage and the number
+    of scored pairs.
+    """
+    if not np.isfinite(var_floor) or var_floor < 0:
+        raise ValueError("var_floor must be finite and non-negative")
+    mean = np.asarray(pred_mean, dtype=np.float64)
+    var = np.asarray(pred_var, dtype=np.float64)
+    true = np.asarray(true_dist, dtype=np.float64)
+    mask = np.asarray(pair_mask, dtype=bool)
+    mean, var, true, mask = np.broadcast_arrays(mean, var, true, mask)
+    mask = (
+        mask
+        & np.isfinite(mean)
+        & np.isfinite(var)
+        & np.isfinite(true)
+    )
+    n_pairs = int(mask.sum())
+    if n_pairs == 0:
+        nan = float("nan")
+        return {
+            "nll": nan,
+            "rmse_dist_angstrom": nan,
+            "rms_z": nan,
+            "pi95_coverage": nan,
+            "n_pairs": 0,
+        }
+    scaled = np.maximum(var[mask], 0.0) + float(var_floor)
+    err = true[mask] - mean[mask]
+    nll_terms = 0.5 * (np.log(2.0 * np.pi * scaled) + err**2 / scaled)
+    z = err / np.sqrt(scaled)
+    return {
+        "nll": float(nll_terms.mean()),
+        "rmse_dist_angstrom": float(np.sqrt(np.mean(err**2))),
+        "rms_z": float(np.sqrt(np.mean(z**2))),
+        "pi95_coverage": float(np.mean(np.abs(z) <= PI95_Z)),
+        "n_pairs": n_pairs,
+    }
+
+
+def _fit_scale_alpha(
+    sq_err: np.ndarray,
+    var: np.ndarray,
+    var_floor: float,
+) -> float:
+    """Fit one scalar ``alpha > 0`` minimising Gaussian NLL of a*var+eps.
+
+    The objective is 1-D and smooth; a safeguarded Newton iteration on the
+    gradient (with a bracket fallback) converges in a handful of passes
+    over the flattened pair vectors.
+    """
+    e = np.asarray(sq_err, dtype=np.float64).ravel()
+    v = np.maximum(np.asarray(var, dtype=np.float64).ravel(), 0.0)
+    keep = np.isfinite(e) & np.isfinite(v)
+    e, v = e[keep], v[keep]
+    if e.size == 0:
+        return float("nan")
+    if not np.any(v > 0.0):
+        return 1.0
+    eps = float(var_floor)
+    v_mean = float(v.mean())
+    e_mean = float(e.mean())
+    alpha = (
+        max((e_mean - eps) / v_mean, 1e-8) if v_mean > 0.0 else 1.0
+    )
+    lo, hi = 0.0, math.inf
+    for _ in range(100):
+        scaled = alpha * v + eps
+        inv = 1.0 / scaled
+        grad = float(np.mean(v * inv - e * v * inv * inv))
+        if grad == 0.0:
+            break
+        if grad < 0.0:
+            lo = max(lo, alpha)
+        else:
+            hi = min(hi, alpha)
+        hess = float(
+            np.mean(v * v * (2.0 * e - scaled) * inv * inv * inv)
+        )
+        candidate = alpha - grad / hess if hess > 0.0 else math.nan
+        if (
+            not np.isfinite(candidate)
+            or candidate <= 0.0
+            or candidate <= lo
+            or candidate >= hi
+        ):
+            if np.isfinite(hi):
+                candidate = (
+                    0.5 * (lo + hi) if lo > 0.0 else 0.5 * hi)
+            else:
+                candidate = alpha * 2.0 if grad < 0.0 else alpha * 0.5
+        if abs(candidate - alpha) <= 1e-12 * max(alpha, 1e-12):
+            alpha = candidate
+            break
+        alpha = candidate
+    return float(alpha)
+
+
+def cv_scale_calibrated_nll(
+    per_protein_sq_err: Any,
+    per_protein_var: Any,
+    *,
+    var_floor: float = 1e-2,
+    n_folds: int = 5,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Protein-level K-fold CV for one global variance scale ``alpha``.
+
+    ``per_protein_sq_err`` and ``per_protein_var`` are equal-length
+    sequences whose ``i``-th entries hold the squared distance residuals
+    (Å²) and predicted variances (Å²) for protein ``i``.  Each fold fits a
+    single scalar ``alpha > 0`` by minimising the train-fold Gaussian NLL
+    of ``alpha * var + var_floor``, then scores held-out proteins with
+    that fold's alpha.  Returned ``cal_nll``, ``cal_rms_z`` and
+    ``cal_pi95_coverage`` are out-of-fold protein-averaged means.
+    """
+    sq_list = [
+        np.asarray(item, dtype=np.float64).ravel()
+        for item in per_protein_sq_err
+    ]
+    var_list = [
+        np.asarray(item, dtype=np.float64).ravel()
+        for item in per_protein_var
+    ]
+    if len(sq_list) != len(var_list):
+        raise ValueError("sq_err and var must have the same protein count")
+    for sq, var in zip(sq_list, var_list, strict=True):
+        if sq.shape != var.shape:
+            raise ValueError("sq_err and var arrays must match per protein")
+    n_proteins = len(sq_list)
+    nan = float("nan")
+    if n_proteins == 0:
+        return {
+            "cal_nll": nan,
+            "cal_rms_z": nan,
+            "cal_pi95_coverage": nan,
+            "alpha_mean": nan,
+            "alpha_std": nan,
+            "n_proteins": 0.0,
+            "n_folds": 0.0,
+        }
+    rng = np.random.default_rng(int(seed))
+    order = rng.permutation(n_proteins)
+    effective_folds = max(1, min(int(n_folds), n_proteins))
+    folds = [
+        arr for arr in np.array_split(order, effective_folds)
+        if len(arr) > 0
+    ]
+    eps = float(var_floor)
+    per_protein_nll = np.full(n_proteins, np.nan, dtype=np.float64)
+    per_protein_rms_z = np.full(n_proteins, np.nan, dtype=np.float64)
+    per_protein_cov = np.full(n_proteins, np.nan, dtype=np.float64)
+    alphas: list[float] = []
+    all_idx = np.arange(n_proteins)
+    for fold in folds:
+        test_idx = np.asarray(fold, dtype=np.int64)
+        train_mask = np.ones(n_proteins, dtype=bool)
+        train_mask[test_idx] = False
+        train_idx = all_idx[train_mask]
+        if train_idx.size == 0 or effective_folds == 1:
+            train_idx = test_idx
+            test_idx = np.asarray(all_idx, dtype=np.int64)
+        train_sq = np.concatenate([sq_list[i] for i in train_idx])
+        train_var = np.concatenate([var_list[i] for i in train_idx])
+        alpha = _fit_scale_alpha(train_sq, train_var, eps)
+        alphas.append(alpha)
+        for i in test_idx:
+            scaled = alpha * np.maximum(var_list[i], 0.0) + eps
+            keep = np.isfinite(sq_list[i]) & np.isfinite(scaled)
+            if not keep.any():
+                continue
+            sq = sq_list[i][keep]
+            sc = scaled[keep]
+            per_protein_nll[i] = 0.5 * float(
+                np.mean(np.log(2.0 * np.pi * sc) + sq / sc))
+            per_protein_rms_z[i] = float(
+                np.sqrt(np.mean(sq / sc)))
+            per_protein_cov[i] = float(
+                np.mean(np.sqrt(sq) <= PI95_Z * np.sqrt(sc)))
+    alpha_arr = np.asarray(
+        [a for a in alphas if np.isfinite(a)], dtype=np.float64)
+    return {
+        "cal_nll": float(np.nanmean(per_protein_nll)),
+        "cal_rms_z": float(np.nanmean(per_protein_rms_z)),
+        "cal_pi95_coverage": float(np.nanmean(per_protein_cov)),
+        "alpha_mean": (
+            float(alpha_arr.mean()) if alpha_arr.size else nan),
+        "alpha_std": (
+            float(alpha_arr.std(ddof=1))
+            if alpha_arr.size > 1
+            else (0.0 if alpha_arr.size else nan)),
+        "n_proteins": float(n_proteins),
+        "n_folds": float(len(folds)),
+    }

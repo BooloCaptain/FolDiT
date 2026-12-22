@@ -24,11 +24,14 @@ import numpy as np
 
 from .ensemble import read_manifest_members
 from .metrics import (
+    PI95_Z,
     aligned_residue_errors,
     auroc,
     bootstrap_ci,
     calculate_tm_score,
+    cv_scale_calibrated_nll,
     kabsch_align,
+    pairwise_distance_gaussian_nll,
     pairwise_tm,
     pearson,
     risk_coverage_curve,
@@ -62,6 +65,25 @@ RESIDUE_PREDICTORS = (
 )
 
 RESIDUE_ERRORS = ("res_err_lddt_hard", "res_err_ca_angstrom")
+
+NLL_VAR_FLOORS = (1e-4, 1e-2, 1e-1)
+NLL_PRIMARY_FLOOR = 1e-2
+NLL_VARIANCE_MODELS = (
+    "single_model_aleatoric",
+    "ensemble_aleatoric_only",
+    "ensemble_total_unbiased",
+    "ensemble_total_plugin",
+    "homoscedastic_baseline",
+)
+SINGLE_MODEL_SPREAD_PREDICTORS = (
+    "model_global_within_unbiased",
+    "model_local_within_unbiased_mean",
+    "model_rmsf_mean",
+)
+SINGLE_MODEL_RESIDUE_PREDICTORS = (
+    "model_local_within_unbiased",
+    "model_rmsf",
+)
 
 
 @dataclass
@@ -120,6 +142,160 @@ def _rank_fraction(values: np.ndarray) -> np.ndarray:
     ranks = np.empty(n, dtype=np.float64)
     ranks[order] = np.arange(n, dtype=np.float64)
     out[keep] = ranks / max(n - 1, 1)
+    return out
+
+
+def _local_neighbor_mean(
+    matrix: np.ndarray, mean_distance: np.ndarray, cutoff: float
+) -> np.ndarray:
+    """Row-average ``matrix`` over same-model neighbours within cutoff."""
+    length = matrix.shape[0]
+    neighbours = (mean_distance <= float(cutoff)) & ~np.eye(
+        length, dtype=bool)
+    counts = neighbours.sum(axis=1)
+    sums = (matrix * neighbours).sum(axis=1)
+    return np.divide(
+        sums,
+        counts,
+        out=np.full(length, np.nan, dtype=np.float64),
+        where=counts > 0,
+    )
+
+
+def _mean_ci(
+    values: Sequence[float], *, n_boot: int, seed: int
+) -> list[float]:
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size < 2:
+        return [float("nan"), float("nan")]
+    return list(bootstrap_ci(
+        lambda idx: float(arr[idx].mean()),
+        arr.size, n_boot=n_boot, seed=seed))
+
+
+def _cv_constant_variance_nll(
+    per_protein_sq: Sequence[np.ndarray],
+    *,
+    var_floor: float,
+    n_folds: int,
+    seed: int,
+) -> dict[str, np.ndarray]:
+    """Protein-level K-fold CV homoscedastic Gaussian baseline.
+
+    Each fold uses ``sigma^2 = train-fold mean squared distance error``
+    for held-out proteins.  Returns per-protein out-of-fold NLL, RMS
+    z-score and 95% PI coverage arrays.
+    """
+    sq_list = [
+        np.asarray(item, dtype=np.float64).ravel()
+        for item in per_protein_sq
+    ]
+    n = len(sq_list)
+    out_nll = np.full(n, np.nan, dtype=np.float64)
+    out_rms_z = np.full(n, np.nan, dtype=np.float64)
+    out_cov = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return {
+            "nll": out_nll, "rms_z": out_rms_z,
+            "pi95_coverage": out_cov,
+        }
+    rng = np.random.default_rng(int(seed))
+    order = rng.permutation(n)
+    effective = max(1, min(int(n_folds), n))
+    folds = [
+        arr for arr in np.array_split(order, effective) if len(arr) > 0
+    ]
+    eps = float(var_floor)
+    all_idx = np.arange(n)
+    for fold in folds:
+        test_idx = np.asarray(fold, dtype=np.int64)
+        train_mask = np.ones(n, dtype=bool)
+        train_mask[test_idx] = False
+        train_idx = all_idx[train_mask]
+        if train_idx.size == 0 or effective == 1:
+            train_idx = test_idx
+            test_idx = np.asarray(all_idx, dtype=np.int64)
+        train_sq = np.concatenate([sq_list[i] for i in train_idx])
+        finite = train_sq[np.isfinite(train_sq)]
+        sigma2 = (
+            float(finite.mean()) if finite.size else float(var_floor))
+        scaled = sigma2 + eps
+        for i in test_idx:
+            sq = sq_list[i]
+            keep = np.isfinite(sq)
+            if not keep.any():
+                continue
+            sq = sq[keep]
+            out_nll[i] = 0.5 * float(np.mean(
+                np.log(2.0 * np.pi * scaled) + sq / scaled))
+            out_rms_z[i] = float(np.sqrt(np.mean(sq / scaled)))
+            out_cov[i] = float(
+                np.mean(np.sqrt(sq) <= PI95_Z * np.sqrt(scaled)))
+    return {
+        "nll": out_nll,
+        "rms_z": out_rms_z,
+        "pi95_coverage": out_cov,
+    }
+
+
+def _nll_summary_entry(
+    nll_values: Sequence[float],
+    rms_z_values: Sequence[float],
+    pi95_values: Sequence[float],
+    rmse_values: Sequence[float],
+    n_pairs_values: Sequence[int],
+    *,
+    n_boot: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Protein-averaged NLL block with bootstrap CI and median."""
+    arr = np.asarray(nll_values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return {
+            "nll": float("nan"),
+            "nll_ci": [float("nan"), float("nan")],
+            "median_nll": float("nan"),
+            "rms_z": float("nan"),
+            "pi95_coverage": float("nan"),
+            "rmse_dist_angstrom": float("nan"),
+            "n_pairs_mean": float("nan"),
+            "n_proteins": 0,
+        }
+    return {
+        "nll": float(finite.mean()),
+        "nll_ci": _mean_ci(finite, n_boot=n_boot, seed=seed),
+        "median_nll": float(np.median(finite)),
+        "rms_z": _nanmean(rms_z_values),
+        "pi95_coverage": _nanmean(pi95_values),
+        "rmse_dist_angstrom": _nanmean(rmse_values),
+        "n_pairs_mean": _nanmean(n_pairs_values),
+        "n_proteins": int(finite.size),
+    }
+
+
+def _mean_std_across_models(
+    values: Sequence[float]
+) -> dict[str, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return {"mean": float("nan"), "std": float("nan")}
+    return {
+        "mean": float(finite.mean()),
+        "std": (
+            float(finite.std(ddof=1)) if finite.size > 1 else 0.0),
+    }
+
+
+def _aggregate_model_entries(
+    entries: Sequence[Mapping[str, Any]], keys: Sequence[str]
+) -> dict[str, dict[str, float]]:
+    out: dict[str, dict[str, float]] = {}
+    for key in keys:
+        out[key] = _mean_std_across_models(
+            [float(entry.get(key, np.nan)) for entry in entries])
     return out
 
 
@@ -557,6 +733,65 @@ def run_calibration(
     member_tm_mean = np.zeros((n, M), dtype=np.float64)
     pairwise_medoid_tm = np.zeros((n, M, M), dtype=np.float64)
     records: list[ProteinCalibrationRecord] = []
+    regions = ("global", "local")
+    nll_scalar_models = NLL_VARIANCE_MODELS[:4]
+    nll_protein: dict[tuple[str, float, str], list[float]] = {
+        (region, float(floor), model): []
+        for region in regions
+        for floor in NLL_VAR_FLOORS
+        for model in nll_scalar_models
+    }
+    nll_rms_z_protein: dict[tuple[str, float, str], list[float]] = {
+        key: [] for key in nll_protein
+    }
+    nll_pi95_protein: dict[tuple[str, float, str], list[float]] = {
+        key: [] for key in nll_protein
+    }
+    nll_rmse_protein: dict[tuple[str, float, str], list[float]] = {
+        key: [] for key in nll_protein
+    }
+    nll_pairs_protein: dict[str, list[int]] = {
+        region: [] for region in regions
+    }
+    nll_pairs: dict[
+        tuple[str, str], list[tuple[np.ndarray, np.ndarray]]
+    ] = {
+        (region, model): []
+        for region in regions
+        for model in nll_scalar_models
+    }
+    model0_pairs: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {
+        region: [] for region in regions
+    }
+    homoscedastic_sq: dict[str, list[np.ndarray]] = {
+        region: [] for region in regions
+    }
+    sm_nll: dict[str, dict[str, list[list[float]]]] = {
+        region: {
+            "nll": [[] for _ in range(M)],
+            "rms_z": [[] for _ in range(M)],
+            "pi95_coverage": [[] for _ in range(M)],
+            "rmse_dist_angstrom": [[] for _ in range(M)],
+        }
+        for region in regions
+    }
+    sm_protein_preds: dict[str, list[list[float]]] = {
+        predictor: [[] for _ in range(M)]
+        for predictor in SINGLE_MODEL_SPREAD_PREDICTORS
+    }
+    sm_protein_tm_err: list[list[float]] = [[] for _ in range(M)]
+    sm_protein_lddt_err: list[list[float]] = [[] for _ in range(M)]
+    sm_protein_tm_mean: list[list[float]] = [[] for _ in range(M)]
+    sm_protein_lddt: list[list[float]] = [[] for _ in range(M)]
+    sm_res_preds: dict[str, list[list[np.ndarray]]] = {
+        predictor: [[] for _ in range(M)]
+        for predictor in SINGLE_MODEL_RESIDUE_PREDICTORS
+    }
+    sm_res_err: list[list[np.ndarray]] = [[] for _ in range(M)]
+    sm_within_rho: dict[str, list[list[float]]] = {
+        predictor: [[] for _ in range(M)]
+        for predictor in SINGLE_MODEL_RESIDUE_PREDICTORS
+    }
 
     for i in range(n):
         valid = reference["valid"][i]
@@ -576,7 +811,7 @@ def run_calibration(
             for m in range(M)
         ])
         smooth_med: list[float] = []
-        rmsf_models: list[np.ndarray] = []
+        per_model_rmsf: list[np.ndarray | None] = []
         medoids: list[int] = []
         tm_draws: list[np.ndarray] = []
         for m, archive in enumerate(loaded):
@@ -587,8 +822,10 @@ def run_calibration(
                     archive["lddt_smooth"][i], dtype=np.float64)
                 smooth_med.append(float(np.nanmean(smooth[medoid][valid])))
             if archive["rmsf"] is not None:
-                rmsf_models.append(np.asarray(
+                per_model_rmsf.append(np.asarray(
                     archive["rmsf"][i], dtype=np.float64)[valid])
+            else:
+                per_model_rmsf.append(None)
             tm_arr = archive["tm_vs_true"]
             if tm_arr is not None:
                 tm_draws.append(np.asarray(tm_arr[i], dtype=np.float64))
@@ -599,8 +836,134 @@ def run_calibration(
                         kabsch_align(t_valid, draws[k]), t_valid)
                     for k in range(K)
                 ]))
+        rmsf_arrays: list[np.ndarray] = []
+        for m in range(M):
+            arr = per_model_rmsf[m]
+            if arr is None:
+                draws = coords_stack[m]
+                ref = draws[medoids[m]]
+                aligned = np.stack([
+                    kabsch_align(ref, draws[k]) for k in range(K)
+                ])
+                centered = aligned - aligned.mean(axis=0)
+                arr = np.sqrt(
+                    np.mean(np.sum(centered ** 2, axis=-1), axis=0))
+            rmsf_arrays.append(np.asarray(arr, dtype=np.float64))
+        ens_rmsf = np.mean(np.stack(rmsf_arrays), axis=0)
         tm_stack = np.stack(tm_draws)
         scores = decompose_uncertainty(coords_stack, cutoff)
+        model_dists = np.empty(
+            (M, K, length, length), dtype=np.float64)
+        for m in range(M):
+            model_dists[m] = np.linalg.norm(
+                coords_stack[m][:, :, None, :]
+                - coords_stack[m][:, None, :, :],
+                axis=-1,
+            )
+        model_means = model_dists.mean(axis=1)
+        model_vars = model_dists.var(axis=1, ddof=1)
+        mu_ens = model_dists.mean(axis=(0, 1))
+        d_true = np.linalg.norm(
+            t_valid[:, None, :] - t_valid[None, :, :], axis=-1)
+        upper = np.triu(np.ones((length, length), dtype=bool), k=1)
+        region_masks = {
+            "global": upper,
+            "local": upper & (d_true < float(cutoff)),
+        }
+        var_matrices = {
+            "ensemble_aleatoric_only": scores["within_unbiased"],
+            "ensemble_total_unbiased": scores["total_unbiased"],
+            "ensemble_total_plugin": scores["total"],
+        }
+        for region, mask in region_masks.items():
+            nll_pairs_protein[region].append(int(mask.sum()))
+            for floor in NLL_VAR_FLOORS:
+                floor_f = float(floor)
+                for name in (
+                    "ensemble_aleatoric_only",
+                    "ensemble_total_unbiased",
+                    "ensemble_total_plugin",
+                ):
+                    stats = pairwise_distance_gaussian_nll(
+                        mu_ens, var_matrices[name], d_true, mask,
+                        var_floor=floor_f)
+                    key = (region, floor_f, name)
+                    nll_protein[key].append(stats["nll"])
+                    nll_rms_z_protein[key].append(stats["rms_z"])
+                    nll_pi95_protein[key].append(stats["pi95_coverage"])
+                    nll_rmse_protein[key].append(
+                        stats["rmse_dist_angstrom"])
+                per_model_stats = [
+                    pairwise_distance_gaussian_nll(
+                        model_means[m], model_vars[m], d_true, mask,
+                        var_floor=floor_f)
+                    for m in range(M)
+                ]
+                key = (region, floor_f, "single_model_aleatoric")
+                nll_protein[key].append(float(np.mean(
+                    [s["nll"] for s in per_model_stats])))
+                nll_rms_z_protein[key].append(float(np.mean(
+                    [s["rms_z"] for s in per_model_stats])))
+                nll_pi95_protein[key].append(float(np.mean(
+                    [s["pi95_coverage"] for s in per_model_stats])))
+                nll_rmse_protein[key].append(float(np.mean(
+                    [s["rmse_dist_angstrom"]
+                     for s in per_model_stats])))
+                if floor_f == float(NLL_PRIMARY_FLOOR):
+                    for m, stats_m in enumerate(per_model_stats):
+                        sm_nll[region]["nll"][m].append(stats_m["nll"])
+                        sm_nll[region]["rms_z"][m].append(
+                            stats_m["rms_z"])
+                        sm_nll[region]["pi95_coverage"][m].append(
+                            stats_m["pi95_coverage"])
+                        sm_nll[region]["rmse_dist_angstrom"][m].append(
+                            stats_m["rmse_dist_angstrom"])
+            sq_ens = (d_true - mu_ens) ** 2
+            homoscedastic_sq[region].append(sq_ens[mask])
+            for name in (
+                "ensemble_aleatoric_only",
+                "ensemble_total_unbiased",
+                "ensemble_total_plugin",
+            ):
+                nll_pairs[(region, name)].append(
+                    (sq_ens[mask], var_matrices[name][mask]))
+            sq_single = []
+            var_single = []
+            for m in range(M):
+                sq_m = (d_true - model_means[m]) ** 2
+                sq_single.append(sq_m[mask])
+                var_single.append(model_vars[m][mask])
+            nll_pairs[(region, "single_model_aleatoric")].append((
+                np.concatenate(sq_single),
+                np.concatenate(var_single),
+            ))
+            model0_pairs[region].append((sq_single[0], var_single[0]))
+        for m in range(M):
+            local_within_m = _local_neighbor_mean(
+                model_vars[m], model_means[m], cutoff)
+            sm_protein_preds["model_global_within_unbiased"][m].append(
+                off_diagonal_upper_mean(model_vars[m]))
+            sm_protein_preds[
+                "model_local_within_unbiased_mean"][m].append(
+                _nanmean(local_within_m))
+            sm_protein_preds["model_rmsf_mean"][m].append(
+                _nanmean(rmsf_arrays[m]))
+            tm_m = float(tm_stack[m].mean())
+            lddt_m = float(hard_stack[m].mean())
+            sm_protein_tm_mean[m].append(tm_m)
+            sm_protein_lddt[m].append(lddt_m)
+            sm_protein_tm_err[m].append(1.0 - tm_m)
+            sm_protein_lddt_err[m].append(1.0 - lddt_m)
+            res_err_m = 1.0 - hard_stack[m].mean(axis=0)
+            sm_res_err[m].append(res_err_m)
+            for pred_name, pred_vec in (
+                ("model_local_within_unbiased", local_within_m),
+                ("model_rmsf", rmsf_arrays[m]),
+            ):
+                sm_res_preds[pred_name][m].append(
+                    np.asarray(pred_vec, dtype=np.float64))
+                sm_within_rho[pred_name][m].append(
+                    spearman(pred_vec, res_err_m))
 
         aligned_errors = []
         rmsd_all = []
@@ -645,20 +1008,6 @@ def run_calibration(
             scores[f"local_within{bias}"], dtype=np.float64)
         local_tot = np.asarray(
             scores[f"local_total{bias}"], dtype=np.float64)
-        if len(rmsf_models) == M:
-            ens_rmsf = np.mean(np.stack(rmsf_models), axis=0)
-        else:
-            per_model = []
-            for m in range(M):
-                draws = coords_stack[m]
-                ref = draws[medoids[m]]
-                aligned = np.stack([
-                    kabsch_align(ref, draws[k]) for k in range(K)
-                ])
-                centered = aligned - aligned.mean(axis=0)
-                per_model.append(np.sqrt(
-                    np.mean(np.sum(centered ** 2, axis=-1), axis=0)))
-            ens_rmsf = np.mean(np.stack(per_model), axis=0)
 
         plugin_fields = {
             "aleatoric": off_diagonal_upper_mean(scores["within"]),
@@ -804,6 +1153,195 @@ def run_calibration(
 
     if not records:
         raise RuntimeError("No proteins with ground truth were loaded")
+
+    nll_block: dict[str, Any] = {
+        "var_floor": float(NLL_PRIMARY_FLOOR),
+        "floors": [float(f) for f in NLL_VAR_FLOORS],
+        "regions": {},
+    }
+    for r_idx, region in enumerate(regions):
+        region_block: dict[str, Any] = {}
+        for m_idx, model_name in enumerate(NLL_VARIANCE_MODELS):
+            if model_name == "homoscedastic_baseline":
+                continue
+            key = (region, float(NLL_PRIMARY_FLOOR), model_name)
+            entry = _nll_summary_entry(
+                nll_protein[key], nll_rms_z_protein[key],
+                nll_pi95_protein[key], nll_rmse_protein[key],
+                nll_pairs_protein[region],
+                n_boot=n_boot, seed=seed + 900 + 10 * r_idx + m_idx)
+            pair_list = nll_pairs[(region, model_name)]
+            cv = cv_scale_calibrated_nll(
+                [item[0] for item in pair_list],
+                [item[1] for item in pair_list],
+                var_floor=float(NLL_PRIMARY_FLOOR), n_folds=5,
+                seed=seed)
+            entry.update({
+                "cal_nll": cv["cal_nll"],
+                "cal_rms_z": cv["cal_rms_z"],
+                "cal_pi95_coverage": cv["cal_pi95_coverage"],
+                "alpha_mean": cv["alpha_mean"],
+                "alpha_std": cv["alpha_std"],
+            })
+            region_block[model_name] = entry
+            if model_name == "single_model_aleatoric":
+                entry0 = _nll_summary_entry(
+                    sm_nll[region]["nll"][0],
+                    sm_nll[region]["rms_z"][0],
+                    sm_nll[region]["pi95_coverage"][0],
+                    sm_nll[region]["rmse_dist_angstrom"][0],
+                    nll_pairs_protein[region],
+                    n_boot=n_boot,
+                    seed=seed + 900 + 10 * r_idx + m_idx + 1)
+                pair_list0 = model0_pairs[region]
+                cv0 = cv_scale_calibrated_nll(
+                    [item[0] for item in pair_list0],
+                    [item[1] for item in pair_list0],
+                    var_floor=float(NLL_PRIMARY_FLOOR), n_folds=5,
+                    seed=seed)
+                entry0.update({
+                    "cal_nll": cv0["cal_nll"],
+                    "cal_rms_z": cv0["cal_rms_z"],
+                    "cal_pi95_coverage": cv0["cal_pi95_coverage"],
+                    "alpha_mean": cv0["alpha_mean"],
+                    "alpha_std": cv0["alpha_std"],
+                })
+                region_block["single_model_aleatoric_model_00"] = entry0
+        homo_rmse = [
+            float(np.sqrt(np.mean(sq))) if sq.size else float("nan")
+            for sq in homoscedastic_sq[region]
+        ]
+        cv_homo = _cv_constant_variance_nll(
+            homoscedastic_sq[region],
+            var_floor=float(NLL_PRIMARY_FLOOR), n_folds=5, seed=seed)
+        entry_h = _nll_summary_entry(
+            cv_homo["nll"], cv_homo["rms_z"],
+            cv_homo["pi95_coverage"], homo_rmse,
+            nll_pairs_protein[region],
+            n_boot=n_boot, seed=seed + 950 + r_idx)
+        entry_h.update({
+            "cal_nll": entry_h["nll"],
+            "cal_rms_z": entry_h["rms_z"],
+            "cal_pi95_coverage": entry_h["pi95_coverage"],
+            "alpha_mean": 1.0,
+            "alpha_std": 0.0,
+        })
+        region_block["homoscedastic_baseline"] = entry_h
+        floor_block: dict[str, dict[str, float]] = {}
+        for floor in NLL_VAR_FLOORS:
+            floor_f = float(floor)
+            floor_map: dict[str, float] = {}
+            for model_name in NLL_VARIANCE_MODELS:
+                if model_name == "homoscedastic_baseline":
+                    cv_f = _cv_constant_variance_nll(
+                        homoscedastic_sq[region], var_floor=floor_f,
+                        n_folds=5, seed=seed)
+                    floor_map[model_name] = _nanmean(cv_f["nll"])
+                else:
+                    floor_map[model_name] = _nanmean(
+                        nll_protein[(region, floor_f, model_name)])
+            floor_block[f"{floor_f:g}"] = floor_map
+        region_block["floor_sensitivity"] = floor_block
+        nll_block["regions"][region] = region_block
+
+    single_model_block: dict[str, Any] = {
+        "n_models": M,
+        "predictors": list(SINGLE_MODEL_SPREAD_PREDICTORS),
+        "residue_predictors": list(SINGLE_MODEL_RESIDUE_PREDICTORS),
+        "per_model": [],
+    }
+    for m in range(M):
+        sm_entry: dict[str, Any] = {
+            "model": f"model_{m:02d}",
+            "proteins": {},
+            "residues": {},
+            "nll_global": {
+                "nll": _nanmean(sm_nll["global"]["nll"][m]),
+                "rms_z": _nanmean(sm_nll["global"]["rms_z"][m]),
+                "pi95_coverage": _nanmean(
+                    sm_nll["global"]["pi95_coverage"][m]),
+                "rmse_dist_angstrom": _nanmean(
+                    sm_nll["global"]["rmse_dist_angstrom"][m]),
+            },
+            "nll_local": {
+                "nll": _nanmean(sm_nll["local"]["nll"][m]),
+                "rms_z": _nanmean(sm_nll["local"]["rms_z"][m]),
+                "pi95_coverage": _nanmean(
+                    sm_nll["local"]["pi95_coverage"][m]),
+                "rmse_dist_angstrom": _nanmean(
+                    sm_nll["local"]["rmse_dist_angstrom"][m]),
+            },
+        }
+        tm_err = np.asarray(sm_protein_tm_err[m], dtype=np.float64)
+        lddt_err = np.asarray(sm_protein_lddt_err[m], dtype=np.float64)
+        tm_vals = np.asarray(sm_protein_tm_mean[m], dtype=np.float64)
+        lddt_vals = np.asarray(sm_protein_lddt[m], dtype=np.float64)
+        for predictor in SINGLE_MODEL_SPREAD_PREDICTORS:
+            x = np.asarray(
+                sm_protein_preds[predictor][m], dtype=np.float64)
+            curve = risk_coverage_curve(x, tm_err)
+            at80 = curve["risk_at_coverage"].get(
+                "80%", float("nan"))
+            sm_entry["proteins"][predictor] = {
+                "spearman_vs_tm_err": spearman(x, tm_err),
+                "spearman_vs_lddt_err": spearman(x, lddt_err),
+                "aurc_tm": float(curve["aurc"]),
+                "e_aurc_tm": float(curve["e_aurc"]),
+                "retained_tm_80": (
+                    1.0 - float(at80) if np.isfinite(at80)
+                    else float("nan")),
+                "auroc_tm50": auroc(x, tm_vals < 0.50),
+                "auroc_lddt60": auroc(x, lddt_vals < 0.60),
+            }
+        for pred_name in SINGLE_MODEL_RESIDUE_PREDICTORS:
+            xs = np.concatenate(sm_res_preds[pred_name][m])
+            errs = np.concatenate(sm_res_err[m])
+            rhos = np.asarray(
+                sm_within_rho[pred_name][m], dtype=np.float64)
+            finite_rhos = rhos[np.isfinite(rhos)]
+            sm_entry["residues"][pred_name] = {
+                "spearman_lddt": spearman(xs, errs),
+                "within_chain_median_rho": _nanmean(rhos),
+                "within_chain_fraction_positive": (
+                    float(np.mean(finite_rhos > 0))
+                    if finite_rhos.size else float("nan")),
+                "auroc_lddt60": auroc(xs, (1.0 - errs) < 0.60),
+            }
+        single_model_block["per_model"].append(sm_entry)
+    agg_proteins: dict[str, dict[str, dict[str, float]]] = {}
+    for predictor in SINGLE_MODEL_SPREAD_PREDICTORS:
+        entries = [
+            pm["proteins"][predictor]
+            for pm in single_model_block["per_model"]
+        ]
+        agg_proteins[predictor] = _aggregate_model_entries(
+            entries,
+            ("spearman_vs_tm_err", "spearman_vs_lddt_err", "aurc_tm",
+             "e_aurc_tm", "retained_tm_80", "auroc_tm50",
+             "auroc_lddt60"))
+    agg_residues: dict[str, dict[str, dict[str, float]]] = {}
+    for predictor in SINGLE_MODEL_RESIDUE_PREDICTORS:
+        entries = [
+            pm["residues"][predictor]
+            for pm in single_model_block["per_model"]
+        ]
+        agg_residues[predictor] = _aggregate_model_entries(
+            entries,
+            ("spearman_lddt", "within_chain_median_rho",
+             "within_chain_fraction_positive", "auroc_lddt60"))
+    agg_nll_global = _aggregate_model_entries(
+        [pm["nll_global"] for pm in single_model_block["per_model"]],
+        ("nll", "rms_z", "pi95_coverage", "rmse_dist_angstrom"))
+    agg_nll_local = _aggregate_model_entries(
+        [pm["nll_local"] for pm in single_model_block["per_model"]],
+        ("nll", "rms_z", "pi95_coverage", "rmse_dist_angstrom"))
+    single_model_block["aggregate"] = {
+        "proteins": agg_proteins,
+        "residues": agg_residues,
+        "nll_global": agg_nll_global,
+        "nll_local": agg_nll_local,
+    }
+    single_model_block["model_00"] = single_model_block["per_model"][0]
 
     pooled = _pooled_stats(
         records, RESIDUE_PREDICTORS, RESIDUE_ERRORS,
@@ -1169,6 +1707,8 @@ def run_calibration(
         "auroc_residue": auroc_residue,
         "reliability": reliability,
         "ablation": ablation_rows,
+        "pairwise_nll": nll_block,
+        "single_model_baseline": single_model_block,
         "examples": example_records,
         "source_archives": [str(path) for path in archives],
         "metadata": {
