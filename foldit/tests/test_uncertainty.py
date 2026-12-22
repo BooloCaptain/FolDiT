@@ -175,6 +175,31 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     )
 
 
+def test_uncertainty_figure_handles_offset_and_gapped_indices() -> None:
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=(2, 2, 5, 3))
+    scores = decompose_uncertainty(x)
+    xyz = x[0, 0]
+    offset = uncertainty_figure(xyz, np.arange(1, 6), scores)
+    offset_lines = [
+        trace for trace in offset.data
+        if trace.type == "scatter3d" and trace.mode == "lines"
+    ]
+    assert len(offset_lines) == 2
+    for trace in offset_lines:
+        np.testing.assert_allclose(trace.x, xyz[:, 0])
+    gapped = uncertainty_figure(xyz, np.array([1, 2, 3, 5, 6]), scores)
+    gapped_lines = [
+        trace for trace in gapped.data
+        if trace.type == "scatter3d" and trace.mode == "lines"
+    ]
+    assert len(gapped_lines) == 4
+    for trace in gapped_lines[0::2]:
+        np.testing.assert_allclose(trace.x, xyz[:3, 0])
+    for trace in gapped_lines[1::2]:
+        np.testing.assert_allclose(trace.x, xyz[3:, 0])
+
+
 def test_uncertainty_figure_skips_nonfinite_local_scores() -> None:
     x = np.zeros((2, 2, 3, 3))
     x[:, :, 1, 0] = [[1, 3], [3, 5]]

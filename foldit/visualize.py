@@ -280,7 +280,18 @@ def uncertainty_figure(xyz, indices, scores: Mapping[str, np.ndarray],
             "Pairwise epistemic (between) variance",
         ),
     )
-    segments = _index_runs(indices)
+    if len(xyz) != len(indices):
+        raise ValueError(
+            f"xyz length {len(xyz)} does not match indices length "
+            f"{len(indices)}"
+        )
+    if len(indices):
+        positions = np.arange(len(indices))
+        segments = np.split(
+            positions, np.flatnonzero(np.diff(indices) > 1) + 1
+        )
+    else:
+        segments = []
     colorscale = "Magma"
     for col, values, label in (
         (1, local_within, "local within"),
