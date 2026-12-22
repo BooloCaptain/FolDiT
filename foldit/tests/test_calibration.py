@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -141,30 +142,36 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
     assert examples and len(examples) <= 4
     for path in examples:
         text = path.read_text(errors="ignore")
+        plain = re.sub(r"<[^>]+>", "", text)
         assert "<table" in text
-        assert "Unbiased" in text
-        assert "Headline Diagnostic Summary" in text
+        assert "Unbiased" in plain
+        assert "Headline Diagnostic Summary" in plain
         assert "max-width: 1240px" in text
         assert '<details class="aux"' in text
-        assert "3D Error vs. Uncertainty Comparison" in text
-        assert "Ensemble Structure Spread" in text
-        assert "Residue Index" in text
-        assert "Synchronized 2-Row 1D Residue Track" in text
-        assert "Per-Residue Calibration Scatter" in text
-        assert "Ground truth is the solid light-gray ghost" in text
+        assert "3D Error vs. Uncertainty Comparison" in plain
+        assert "Ensemble Structure Spread" in plain
+        assert "Residue Index" in plain
+        assert "Synchronized 2-Row 1D Residue Track" in plain
+        assert "Per-Residue Calibration Scatter" in plain
+        assert "Ground truth is the solid light-gray ghost" in plain
+        assert 'class="tip"' in text and 'data-tip=' in text
+        assert "glossary-group" in text
         assert text.count("Plotly.newPlot") == 4
         assert "<h1>" in text and '<p class="sub">Archetype:' in text
     report_text = (out / "calibration_report.html").read_text(
         errors="ignore")
+    report_plain = re.sub(r"<[^>]+>", "", report_text)
     assert "<table" in report_text
-    assert "Unbiased" in report_text
-    assert "Ensemble Size (M) Scaling" in report_text
+    assert "Unbiased" in report_plain
+    assert "Ensemble Size (M) Scaling" in report_plain
     assert report_text.count("Plotly.newPlot") >= 6
     assert "max-width: 1240px" in report_text
     assert '<details class="aux"' in report_text
     assert "tm_ens_medoid_mean" not in report_text
     assert "prot_spearman_epistemic_tm_err_mean" not in report_text
-    assert "Headline Calibration Metrics" in report_text
+    assert "Headline Calibration Metrics" in report_plain
+    assert "Binned Error vs. Uncertainty (Deciles)" in report_plain
+    assert 'class="tip"' in report_text and "glossary-group" in report_text
     assert (out / "plotly.min.js").exists()
 
 

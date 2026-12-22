@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from pathlib import Path
 from typing import Any, List, Mapping, Sequence
 
@@ -73,6 +74,21 @@ details.aux > summary::before { content: "▸"; color: #6b7684;
   transition: transform .15s ease; }
 details.aux[open] > summary::before { transform: rotate(90deg); }
 details.aux > .aux-body { padding: 0 16px 16px; }
+.tip { border-bottom: 1px dotted #8b95a3; cursor: help; }
+.tip:focus { outline: 1px dotted #1b5fbe; outline-offset: 2px; }
+#tip-popup { position: fixed; z-index: 9999; max-width: 360px;
+  padding: 8px 10px; border-radius: 6px; background: #1c2430;
+  color: #fff; font-size: 12px; line-height: 1.45;
+  box-shadow: 0 4px 14px rgba(0,0,0,.25); pointer-events: none;
+  opacity: 0; transition: opacity .08s ease; }
+#tip-popup.on { opacity: 1; }
+.glossary-group { margin: 4px 0 14px; }
+.glossary-group h4 { margin: 10px 0 6px; font-size: 13px;
+  color: #1b5fbe; }
+.glossary-item { margin: 0 0 7px; font-size: 12.5px; }
+.glossary-term { font-weight: 600; color: #1c2430; }
+.glossary-alias { color: #8b95a3; font-weight: 400; font-size: 11.5px; }
+.glossary-def { color: #3d4754; }
 @media (max-width: 1100px) {
   .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -116,6 +132,72 @@ _RESIZE_SCRIPT = """
       window.setTimeout(function () { resizePlots(event.target); }, 0);
     }
   }, true);
+})();
+</script>
+"""
+
+_TIP_SCRIPT = """
+<script>
+(function () {
+  var popup = null;
+  function ensure() {
+    if (popup) { return popup; }
+    popup = document.createElement('div');
+    popup.id = 'tip-popup';
+    document.body.appendChild(popup);
+    return popup;
+  }
+  function place(x, y) {
+    var el = ensure();
+    var rect = el.getBoundingClientRect();
+    var pad = 12;
+    var left = Math.min(x + pad, window.innerWidth - rect.width - 8);
+    var top = y + pad;
+    if (top + rect.height > window.innerHeight - 8) {
+      top = y - rect.height - pad;
+    }
+    el.style.left = Math.max(8, left) + 'px';
+    el.style.top = Math.max(8, top) + 'px';
+  }
+  function show(target, x, y) {
+    var el = ensure();
+    el.textContent = target.getAttribute('data-tip') || '';
+    el.classList.add('on');
+    place(x, y);
+  }
+  function hide() {
+    if (popup) { popup.classList.remove('on'); }
+  }
+  function targetOf(event) {
+    return event.target && event.target.closest
+      ? event.target.closest('.tip') : null;
+  }
+  document.addEventListener('mouseover', function (event) {
+    var target = targetOf(event);
+    if (target) { show(target, event.clientX, event.clientY); }
+  });
+  document.addEventListener('mousemove', function (event) {
+    if (popup && popup.classList.contains('on')) {
+      place(event.clientX, event.clientY);
+    }
+  });
+  document.addEventListener('mouseout', function (event) {
+    var target = targetOf(event);
+    if (!target) { return; }
+    var next = event.relatedTarget;
+    if (!next || !target.contains(next)) { hide(); }
+  });
+  document.addEventListener('focusin', function (event) {
+    var target = targetOf(event);
+    if (!target) { return; }
+    var rect = target.getBoundingClientRect();
+    show(target, rect.left, rect.bottom);
+  });
+  document.addEventListener('focusout', hide);
+  window.addEventListener('scroll', hide, true);
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') { hide(); }
+  });
 })();
 </script>
 """
@@ -199,6 +281,648 @@ def _protein_identity(protein_id: Any, chain: Any, length: Any) -> str:
     return f"{stem} · Chain {chain} (L = {int(length)})"
 
 
+_DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
+                           ...] = (
+    ("Notation & metadata", (
+        (("L", "Length", "Valid Length", "Valid Length (L)",
+          "Valid length (residues)"),
+         "Number of valid Cα residues in a chain (L ≥ 1); a size, not a "
+         "quality score, so higher is neither better nor worse."),
+        (("K", "K samples"),
+         "Number of stochastic samples drawn per model for each protein "
+         "(positive integer). Larger K gives smoother variance estimates "
+         "at higher compute cost."),
+        (("M", "Ensemble size M"),
+         "Number of independently trained ensemble members (positive "
+         "integer; M ≥ 2 for the aleatoric/epistemic decomposition)."),
+        (("N", "N proteins"),
+         "Number of proteins/chains summarised in the report (positive "
+         "integer)."),
+        (("Seed", "seed"),
+         "Random seed used for training, sampling, or bootstrap resampling; "
+         "no direction, only reproducibility."),
+        (("Checkpoint", "checkpoint"),
+         "Model checkpoint evaluated; metadata, not a score."),
+        (("Split", "split"),
+         "Dataset split evaluated in this report (e.g. valid; test is held "
+         "out until final evaluation)."),
+        (("Sampler", "sampler"),
+         "Stochastic sampler used to generate draws (e.g. SDE); metadata."),
+        (("Tau", "tau"),
+         "SDE sampling temperature (noise scale); metadata, not a score."),
+        (("Sample steps", "steps"),
+         "Number of flow-matching integration steps per draw (SDE or ODE "
+         "sampler); more steps usually cost more compute."),
+        (("Seconds / protein", "seconds_per_protein"),
+         "Wall-clock generation time per protein (s); lower is faster."),
+        (("Cutoff (Å)", "cutoff", "15 Å cutoff"),
+         "Spatial distance cutoff (15 Å here) defining residue neighbourhoods "
+         "for local uncertainty and lDDT; only pairs inside the cutoff count."),
+        (("Å", "Ångström"),
+         "Ångström, a distance unit equal to 0.1 nm; in error metrics "
+         "larger values are worse."),
+        (("Å²", "Å² (variance)"),
+         "Squared Ångström, the unit of pairwise-distance variance; lower "
+         "means a tighter ensemble for the same metric."),
+        (("Ground truth", "ground-truth", "Ground Truth"),
+         "Reference experimental Cα structure used only to compute errors; "
+         "it is never fed to the model."),
+        (("Residue Position (0-indexed)",),
+         "Zero-based residue index along the chain; not a score."),
+        (("M×K draws",),
+         "All samples for a protein: M models times K draws per model."),
+        (("Median",),
+         "Middle value (50th percentile) of a distribution; robust to "
+         "outliers."),
+        (("Mean",),
+         "Arithmetic average; can be sensitive to outliers."),
+        (("Std", "SD", "SE"),
+         "Standard deviation (spread across items/subsets) or standard "
+         "error (uncertainty of a mean), depending on context; lower means "
+         "less spread or more precision."),
+        (("IQR",),
+         "Interquartile range (25th–75th percentile); a robust spread "
+         "measure."),
+        (("95% CI",),
+         "95% bootstrap confidence interval for an estimate; narrower means "
+         "more precise."),
+        (("min–max", "min / median / max"),
+         "Minimum-to-maximum observed range; descriptive only."),
+        (("log–log", "log scale"),
+         "Logarithmic axis scaling for positive heavy-tailed values; it does "
+         "not by itself indicate better or worse."),
+        (("y = x", "y=x"),
+         "Diagonal reference where the two plotted quantities are equal."),
+        (("RMS", "Implied RMS Spread"),
+         "Root-mean-square; square root of a variance, reported in Å; lower "
+         "means a tighter spread."),
+        (("CV", "Cross-Subset CV"),
+         "Coefficient of variation (std/mean) across random M-subsets; "
+         "≥ 0, lower means more stable estimates."),
+        (("SO(3)",),
+         "Proper 3D rotations only (no reflections); the standard alignment "
+         "group for TM-score and RMSD."),
+        (("O(3)",),
+         "Proper rotations plus mirror reflections; used for "
+         "mirror-invariant scores."),
+        (("Kabsch alignment", "proper Kabsch"),
+         "Least-squares optimal rigid-body superposition before "
+         "distance/error computation."),
+        (("Bootstrap", "protein-clustered bootstrap"),
+         "Resampling whole proteins with replacement to form a 95% CI; "
+         "respects within-chain dependence."),
+        (("Local Geometry",),
+         "KPI combining bond-length error and steric-clash excess; lower is "
+         "better for both components."),
+        (("Chirality & Flips",),
+         "KPI combining right-handed α-helical block chirality (higher "
+         "better) and mirror flips (lower better)."),
+        (("Active Estimator",),
+         "Whether displayed variances use the Unbiased or Plug-in estimator; "
+         "see each estimator's definition."),
+    )),
+    ("Accuracy & structure metrics", (
+        (("TM-score", "TM", "TM Mean (SO(3))", "TM Mean"),
+         "Global fold similarity to ground truth after a single global "
+         "Kabsch superposition (proper rotations only; conservative relative "
+         "to iterative TMalign); range 0–1, higher is better (roughly >0.5 "
+         "means same fold). Mean is over the draws in the current report "
+         "(K for one model, M×K for an ensemble)."),
+        (("TM Medoid (SO(3))", "TM Medoid"),
+         "TM-score of the sample medoid; range 0–1, higher is better."),
+        (("TM Oracle (SO(3))", "TM Oracle"),
+         "Best TM-score among the draws; range 0–1, higher is better; an "
+         "optimistic upper bound."),
+        (("TM Mirror-Inv (O(3))", "TM Mirror-Inv"),
+         "Best TM-score over proper and mirrored alignments (O(3)); range "
+         "0–1, higher is better; ignores handedness."),
+        (("TM Ens-Medoid (SO(3))", "TM Ens-Medoid"),
+         "TM-score of the pairwise-TM consensus medoid selected among member "
+         "medoids; range 0–1, higher is better."),
+        (("TM Mean / Medoid / Oracle",
+          "TM Mean / Ens-Medoid / Mirror-Inv"),
+         "Three TM-score summaries in slash order; all are in 0–1 with "
+         "higher better."),
+        (("1 − TM Mean", "1 − TM Mirror-Inv", "1 − Ens-Medoid TM"),
+         "TM-derived fold error proxy; range 0–1, lower is better (0 = "
+         "perfect fold similarity, 1 = worst); not an Ångström distance."),
+        (("Hard lDDT-Cα", "Hard lDDT", "lDDT-Cα", "lDDT",
+          "Hard lDDT-Cα (Mean / Medoid)",
+          "Hard lDDT-Cα (K-draw mean / medoid)"),
+         "Canonical hard-threshold Cα local distance agreement; range 0–1, "
+         "higher is better; thresholds 0.5/1/2/4 Å with 15 Å cutoff. It "
+         "ignores pairs beyond 15 Å, so local lDDT can be high even when the "
+         "global fold is wrong."),
+        (("Hard lDDT-Cα (mean)", "Hard lDDT-Cα (M×K mean)",
+          "Hard lDDT-Cα (mean over K draws)",
+          "Hard lDDT-Cα (mean over M×K draws)"),
+         "Mean hard lDDT-Cα over valid residues and the stated draws (K for "
+         "one model, M×K for an ensemble); range 0–1, higher is better."),
+        (("Hard lDDT-Cα (medoid)",),
+         "Hard lDDT-Cα of the medoid structure; range 0–1, higher is "
+         "better."),
+        (("Smooth lDDT-Cα", "Smooth lDDT-Cα (medoid)",
+          "Smooth lDDT-Cα (medoid, sigmoid)",
+          "Smooth lDDT-Cα (mean over member medoids)"),
+         "Differentiable sigmoid-surrogate lDDT using the same thresholds "
+         "0.5/1/2/4 Å and 15 Å cutoff as hard lDDT; averaging "
+         "sigmoid(c − |Δd|) over those thresholds saturates at ≈0.804 even "
+         "at zero error, so it is not on the same 0–1 scale as hard lDDT; "
+         "higher is better."),
+        (("1 − Hard lDDT-Cα", "1 − Hard lDDT-Cα (M×K mean)",
+          "1 − Hard lDDT-Cα (mean over M×K draws)",
+          "1 − Hard lDDT-Cα (per residue)",
+          "1 − Hard lDDT-Cα (per residue, M×K mean)",
+          "Ground-truth 1 − Hard lDDT-Cα (mean over M×K draws)",
+          "Ground-truth 1 − Hard lDDT-Cα (per residue, M×K mean)"),
+         "lDDT error proxy: 1 minus hard lDDT-Cα against ground truth; "
+         "range 0–1, lower is better; a local-distance residual (not Å) "
+         "averaged over draws when stated."),
+        (("Hard lDDT-Cα < 0.60", "lDDT < 0.60",
+          "Hard lDDT-Cα &lt; 0.60", "lDDT &lt; 0.60"),
+         "Binary high-error flag when mean hard lDDT-Cα is below 0.60; a "
+         "descriptive threshold."),
+        (("Cα Error (Å)", "Cα error", "Cα error (Å)",
+          "Ground-truth Cα error (mean over M×K draws)",
+          "Ground-truth Cα Error (Å, M×K mean)", "True Cα Error (Å)",
+          "Ground-truth Cα error (Å)"),
+         "Per-residue Euclidean Cα distance after Kabsch alignment to ground "
+         "truth; Å, ≥ 0, lower is better; averaged over draws when stated."),
+        (("RMSD (Å)", "RMSD Medoid (Å)", "Mean RMSD over M×K draws (Å)"),
+         "Root-mean-square Cα deviation after Kabsch alignment; Å, ≥ 0, "
+         "lower is better."),
+        (("GDT-TS",),
+         "Global Distance Test Total Score: average fraction of aligned Cα "
+         "residues with per-residue distance ≤ 1/2/4/8 Å after a single "
+         "global Kabsch superposition (conservative relative to iterative "
+         "LGA); range 0–1, higher is better."),
+        (("Bond Length Error (Å)", "Bond Err (Å)"),
+         "Mean absolute deviation of consecutive Cα–Cα virtual bond "
+         "(pseudo-bond) lengths from 3.80 Å; Å, ≥ 0, lower is better."),
+        (("Steric Clash Excess (Å/res)", "Clash (Å/res)"),
+         "Mean excess overlap over non-local Cα pairs with sequence "
+         "separation ≥ 3: sum of max(0, 3.8 Å − d_ij) divided by L; Å/res, "
+         "≥ 0, lower is better."),
+        (("Chirality Right (%)",),
+         "Percent of contiguous α-helix-like four-residue Cα blocks (true "
+         "Cα dihedral 30–80°) whose mean predicted dihedral is positive "
+         "(right-handed); 0–100%, higher is better; NaN if no such blocks "
+         "exist."),
+        (("Mirror Flip (%)", "Mirror Flip %", "Mirror Flip Rate (%)"),
+         "Percent of draws where a mirror-reflected alignment beats the "
+         "proper alignment; 0–100%, lower is better; indicates handedness "
+         "ambiguity, not direct accuracy."),
+        (("Mean Cα RMSF (Å)", "RMSF (Å)", "RMSF",
+          "Ensemble RMSF (Å)", "Ens RMSF", "Ensemble RMSF"),
+         "Root-mean-square Cα fluctuation across samples after alignment; "
+         "Å, ≥ 0, lower means a tighter ensemble; it is spread, not "
+         "ground-truth error."),
+        (("Mean Pairwise Dist σ (Å)",),
+         "Mean per-pair standard deviation of Cα–Cα distances across draws; "
+         "Å, ≥ 0, lower means more consistent distances."),
+        (("Neighbor Count (min / median / max)",),
+         "Number of valid residues within the cutoff around each residue; "
+         "integer ≥ 0; context only, not a score."),
+    )),
+    ("Uncertainty decomposition", (
+        (("Aleatoric", "Aleatoric variance", "ALE"),
+         "Within-model variance across a model's K draws; Å², ≥ 0; lower "
+         "means less stochastic spread, though it is not an accuracy score."),
+        (("Epistemic", "Epistemic variance", "EPI"),
+         "Between-model variance of per-model means across M members; Å², "
+         "≥ 0; lower means models agree more, though it is not an accuracy "
+         "score."),
+        (("Total variance", "Total", "TOT", "Total Var"),
+         "Sum of aleatoric and epistemic variances; Å², ≥ 0; lower means a "
+         "tighter ensemble, not necessarily smaller error."),
+        (("Global", "Global variance", "Global Aleatoric",
+          "Global Epistemic", "Global Total"),
+         "Variance averaged over all off-diagonal residue pairs (strict "
+         "upper triangle); Å², ≥ 0; lower means a tighter ensemble."),
+        (("Local", "Local 15 Å", "Local variance", "Local Aleatoric",
+          "Local Epistemic", "Local Total", "Local Aleatoric Mean",
+          "Local Epistemic Mean", "Local Total Mean",
+          "Local 15 Å Aleatoric", "Local 15 Å Epistemic",
+          "Local 15 Å Total"),
+         "Per-residue average of neighbour-pair variances within 15 Å; "
+         "averaged across valid residues when reported as a protein-level "
+         "scalar; Å², ≥ 0; lower means a tighter local ensemble."),
+        (("Global Aleatoric — Unbiased (Å²)",
+          "Global Epistemic — Unbiased (Å²)",
+          "Global Total — Unbiased (Å²)",
+          "Local Aleatoric — Unbiased (Å²)",
+          "Local Epistemic — Unbiased (Å²)",
+          "Local Total — Unbiased (Å²)",
+          "Global Aleatoric Var — Unbiased (Å²)",
+          "Global Epistemic Var — Unbiased (Å²)",
+          "Local 15 Å Aleatoric — Unbiased (Å²)",
+          "Local 15 Å Epistemic — Unbiased (Å²)",
+          "Local 15 Å Total — Unbiased (Å²)"),
+         "Unbiased (finite-K corrected) version of the named variance; Å², "
+         "≥ 0."),
+        (("Global Aleatoric — Plug-in (Å²)",
+          "Local Aleatoric — Plug-in (Å²)"),
+         "Plug-in (ddof=0) within-model variance; expected value is "
+         "(K−1)/K × true variance, so downward-biased for small K; Å², ≥ 0."),
+        (("Global Epistemic — Plug-in (Å²)",
+          "Local Epistemic — Plug-in (Å²)"),
+         "Plug-in (ddof=0) between-model variance of model means; expected "
+         "value combines a downward (M−1)/M Bessel factor with upward "
+         "within-model leakage σ_w²/K, so bias direction depends on M, K, "
+         "and the variance ratio; Å², ≥ 0."),
+        (("Global Total — Plug-in (Å²)",
+          "Local Total — Plug-in (Å²)"),
+         "Plug-in sum of aleatoric and epistemic variance; slightly "
+         "downward-biased: the ±σ_w²/K within-model leakage cancels in the "
+         "sum, leaving finite-M and finite-MK Bessel shrinkage; Å², ≥ 0."),
+        (("Unbiased",),
+         "Finite-K bias-corrected variance estimator (ddof=1; between-model "
+         "variance subtracts within/K and clips at 0); Å², ≥ 0."),
+        (("Plug-in",),
+         "Biased finite-sample estimator using population variance "
+         "(ddof=0); Å², ≥ 0; see component-specific plug-in definitions "
+         "for direction."),
+        (("Epistemic Share", "Epistemic Share (%)",
+          "Epistemic Share — Unbiased (%)",
+          "Global Epistemic Share", "Global Epistemic Share (%)",
+          "Global Epistemic Share — Unbiased (%)",
+          "Global Epistemic Share (global, Unbiased) (%)"),
+         "100 × global epistemic variance / global total variance "
+         "(Unbiased); 0–100%, higher means model disagreement dominates; "
+         "direction depends on calibration, not inherently good or bad. "
+         "In one-way random-effects ANOVA this is the Intraclass "
+         "Correlation Coefficient (ICC), the variance share attributable "
+         "to model-to-model disagreement."),
+        (("Epistemic Fraction", "Epistemic Fraction (global, ...)",
+          "Epistemic Fraction (global, Unbiased) (%)"),
+         "Synonym for epistemic share (the one-way random-effects ANOVA "
+         "Intraclass Correlation Coefficient, ICC); 0–100%."),
+        (("Implied RMS Spread",),
+         "Square root of a variance, in Å; ≥ 0, lower means a tighter "
+         "ensemble."),
+        (("Pairwise Aleatoric", "Pairwise Epistemic"),
+         "Entry-wise pairwise-distance variance matrices; Å², ≥ 0; lower "
+         "means more consistent distances."),
+        (("Variance Decomposition",),
+         "ANOVA split of distance variance into within-model (aleatoric) and "
+         "between-model (epistemic) components."),
+    )),
+    ("Correlation & calibration", (
+        (("Spearman ρ", "Spearman rank correlation", "ρ"),
+         "Rank correlation in [−1,1]; +1 = perfect monotonic increase, −1 = "
+         "perfect monotonic decrease, 0 = no monotonic association; robust "
+         "to outliers and monotone transforms. For uncertainty vs an error "
+         "target, positive is the desired direction."),
+        (("Pearson r", "Pearson"),
+         "Linear correlation in [−1,1]; +1/−1 = perfect linear increase/"
+         "decrease, 0 = no linear association; sensitive to outliers. For "
+         "uncertainty vs error, positive is the desired direction."),
+        (("Pooled", "Pooled residue ρ", "Pooled ρ [95% CI]",
+          "Pooled residue ρ [95% CI]", "Pooled Residue Correlations",
+          "Pooled residue ρ (all residues concatenated; protein-clustered CI)"),
+         "Correlation computed after concatenating all residues from all "
+         "chains; [−1,1]; can be dominated by between-protein differences; "
+         "pooled CIs resample whole chains."),
+        (("Within-chain ρ", "Within-chain median ρ",
+          "Within-chain Spearman ρ", "Within-chain Pearson r",
+          "Within-protein Spearman ρ", "Within-protein Pearson r",
+          "Within-Protein ρ", "Within-Protein Median ρ",
+          "Within-Chain ρ",
+          "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+          "Within-chain ρ (local epistemic vs Cα error)",
+          "Within-chain ρ (1 − Hard lDDT-Cα / Cα error)",
+          "Within-chain Spearman ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+          "Within-chain Pearson r (local epistemic vs 1 − Hard lDDT-Cα)",
+          "Within-chain Spearman ρ (local epistemic vs Cα error)",
+          "Within-chain Pearson r (local epistemic vs Cα error)"),
+         "Correlation computed across the residues inside each chain (one ρ "
+         "per chain), then summarised (median/IQR/fraction > 0) across "
+         "chains; [−1,1]; tests residue ranking within a chain, not between "
+         "proteins."),
+        (("Across-protein ρ", "Protein ρ", "Protein Correlation Summary",
+          "Per-Protein Correlations",
+          "Across-Protein Correlations",
+          "Across-protein ρ (global epistemic vs 1 − TM Mean)"),
+         "Correlation of one scalar per chain across chains; [−1,1]; a "
+         "between-protein association, not a within-protein correlation."),
+        (("Fraction > 0", "Fraction of chains with ρ > 0",
+          "Fraction &gt; 0",
+          "Fraction of chains with ρ &gt; 0"),
+         "Fraction of chains whose within-chain ρ is positive; 0–1 (or "
+         "0–100%), 0.5 = chance."),
+        (("AURC", "AURC (mean selective risk)"),
+         "Area under the risk–coverage curve = mean selective risk over all "
+         "coverage levels; lower is better; 0–1 for normalized risks; "
+         "depends on the ranking and risk scale."),
+        (("Oracle AURC",),
+         "AURC when items are ordered by true error; a best-possible "
+         "reference; lower is better; 0–1."),
+        (("E-AURC", "E-AURC (AURC − oracle)",
+          "E-AURC (AURC − oracle AURC)"),
+         "Excess AURC = AURC − Oracle AURC; ≥ 0, lower is better; 0 means "
+         "the ordering matches the oracle."),
+        (("Selective risk",),
+         "Mean error among retained items at a given coverage; 0–1, lower "
+         "is better."),
+        (("Coverage (%)",),
+         "Fraction of items retained when ranking by uncertainty; 0–100%."),
+        (("Retained TM @ Coverage", "Retained TM @ 50%",
+          "Retained TM @ 80%", "Retained TM @ 100%", "Retained @ 50%",
+          "Retained @ 70%", "Retained @ 80%", "Retained @ 90%",
+          "Retained @ 100%"),
+         "Mean TM-score of the retained lowest-uncertainty fraction at "
+         "the stated coverage; 0–1, higher is better; retained quality = "
+         "1 − selective risk."),
+        (("Risk–coverage", "Risk–coverage curve"),
+         "Curve of selective risk against coverage; a ranking is better when "
+         "it keeps risk lower at high coverage."),
+        (("AUROC", "AUROC (TM < 0.50)",
+          "AUROC (TM Mean < 0.50)",
+          "AUROC (Hard lDDT-Cα < 0.60)", "AUROC (lDDT < 0.60)",
+          "AUROC (Cα > 4 Å)", "AUROC (Cα error > 4 Å)",
+          "AUROC (TM Mean &lt; 0.50)",
+          "AUROC (Hard lDDT-Cα &lt; 0.60)",
+          "AUROC (Cα error &gt; 4 Å)"),
+         "Area under the ROC curve for a binary high-error flag; 0–1, "
+         "0.5 = chance, 1 = perfect ranking, higher is better; probability "
+         "a random high-error item outranks a random low-error item."),
+        (("High-Error AUROC (Protein)",
+          "High-Error AUROC (protein level)"),
+         "AUROC for detecting high-error proteins (one scalar per chain); "
+         "0–1, 0.5 = chance, 1 = perfect, higher is better."),
+        (("High-Error AUROC (Residue)",
+          "High-Error AUROC (residue level)"),
+         "AUROC for detecting high-error residues across all chains; 0–1, "
+         "0.5 = chance, 1 = perfect, higher is better."),
+        (("Random",),
+         "Random ordering of items; the no-information baseline for "
+         "selective prediction and AUROC."),
+        (("Oracle",),
+         "Best-possible ordering by true error; a lower-bound reference for "
+         "risk/AURC that is not attainable in practice."),
+        (("Binned Error vs. Uncertainty (Deciles)", "Reliability",
+          "Decile Reliability", "Reliability Diagram",
+          "Uncertainty Decile"),
+         "Error–uncertainty stratification check: sorts items into "
+         "uncertainty deciles and compares mean error per bin; ideally "
+         "error rises with uncertainty. Like Spearman ρ, AUROC, and AURC, "
+         "it evaluates error–uncertainty stratification/ranking, not "
+         "scale-matched probabilistic calibration against y = x."),
+        (("Mean uncertainty",),
+         "Average predicted uncertainty within a binned error-vs-uncertainty "
+         "decile bin; descriptive, no direction by itself."),
+        (("Mean error",),
+         "Average target error within a binned error-vs-uncertainty decile "
+         "bin; 0–1, lower is better."),
+        (("Within-bin SD", "Std error", "Within-bin standard deviation"),
+         "Within-bin standard deviation of target error; the binned "
+         "error-vs-uncertainty plot's error bars use SE = SD/√count."),
+        (("Count",),
+         "Number of items in a binned error-vs-uncertainty decile bin."),
+        (("Flag", "TM Mean < 0.50", "TM Mean &lt; 0.50",
+          "Cα Error > 4.0 Å", "Cα Error &gt; 4.0 Å",
+          "Cα error > 4 Å", "Cα error &gt; 4 Å"),
+         "Binary high-error definition used by AUROC; descriptive threshold."),
+        (("M Scaling", "Ensemble size M", "M ablation", "Subsets"),
+         "Recomputing statistics from random subsets of ensemble members; "
+         "Subsets is the number of random subsets per M."),
+        (("Ens-Medoid TM Err", "Ens-Medoid TM Error",
+          "1 − Ens-Medoid TM"),
+         "1 − TM-score of the consensus ensemble medoid vs ground truth; "
+         "0–1, lower is better."),
+        (("Protein E-AURC (Ens-Medoid TM)",
+          "Across-protein E-AURC (1 − Ens-Medoid TM)",
+          "Protein E-AURC"),
+         "E-AURC when ranking proteins by global epistemic uncertainty "
+         "against risk 1 − consensus-medoid TM; lower is better; ≥ 0."),
+        (("Archetype", "Diagnostic Archetype"),
+         "Heuristic diagnostic label based on quantile ranks of "
+         "uncertainty/error; not a formal statistical test."),
+        (("Well-Calibrated Confident",),
+         "Low error and low uncertainty; calibration is well-behaved."),
+        (("Well-Calibrated Uncertain",),
+         "High error is correctly signalled by high uncertainty."),
+        (("Overconfident Failure",),
+         "Low global uncertainty despite large global fold error (low TM "
+         "Mean); local lDDT may still be high."),
+        (("Underconfident Conservative",),
+         "Low error despite high uncertainty; uncertainty is over-conservative."),
+        (("High-Aleatoric Flexible",),
+         "Error/uncertainty dominated by within-model aleatoric spread."),
+        (("Mirror-Flip Case",),
+         "Mirror-inverted draws dominate; a chirality/fold-sign issue."),
+        (("Evenly Spaced",),
+         "Fallback representative protein not chosen by an archetype rule."),
+        (("High Epistemic", "High Aleatoric", "Low Uncertainty",
+          "Highlighted"),
+         "Selection group in the highlight table; descriptive, not a metric."),
+        (("Global Epi / Ale (Å²)",
+          "Global Epi / Ale — Unbiased (Å²)"),
+         "Shorthand pair: global epistemic / global aleatoric variance in "
+         "Å²."),
+    )),
+    ("Structures & display terms", (
+        (("Medoid", "medoids", "Member medoid", "Member medoids",
+          "member medoids"),
+         "A sample chosen to maximise total pairwise TM similarity to the "
+         "other samples (not necessarily the most accurate draw)."),
+        (("Ensemble medoid", "Ensemble medoids", "ensemble medoids",
+          "Consensus medoid", "Consensus medoids", "Ens-Medoid",
+          "Pairwise-TM consensus"),
+         "The member medoid with the largest sum of pairwise TM similarities "
+         "across members; used as the ensemble representative."),
+        (("Ground Truth Ghost", "ground-truth ghost", "light-gray ghost"),
+         "Solid light-gray ground-truth Cα trace, rigidly superposed with "
+         "the prediction (alignment direction varies by view); reference "
+         "only."),
+        (("Ghost", "translucent ghost"),
+         "Non-medoid structures drawn with reduced opacity while retaining "
+         "their model/residue colour."),
+        (("Residue Index", "Residue index (N → C)",
+          "Residue Index (medoid solid N→C gradient, other samples "
+          "translucent N→C ghosts)"),
+         "Sequence-order colouring from N- to C-terminus; a visual ordering, "
+         "not an error metric."),
+        (("Plain",),
+         "Structure colouring mode: each sample/member uses its source-model "
+         "colour."),
+        (("N → C",),
+         "N-terminus to C-terminus direction along the sequence."),
+        (("All K Samples", "All M×K draws"),
+         "All stochastic samples displayed together."),
+        (("3D Error vs. Uncertainty Comparison",),
+         "Two panels on the same consensus-medoid geometry: ground-truth "
+         "1 − hard lDDT-Cα (left) and predicted local epistemic variance "
+         "(right)."),
+        (("Ensemble Structure Spread",),
+         "Medoid and draw ensemble overlays showing structural spread."),
+        (("Per-Residue Profile",),
+         "Synchronised per-residue error/uncertainty traces along the chain."),
+        (("Per-Residue Calibration Scatter",),
+         "Scatter of local epistemic variance against ground-truth "
+         "1 − hard lDDT-Cα."),
+        (("Selective risk (1 − TM Mean)",),
+         "Selective risk measured as 1 − TM Mean; 0–1, lower is better."),
+        (("Selective risk (1 − Hard lDDT-Cα)",),
+         "Selective risk measured as 1 − Hard lDDT-Cα; 0–1, lower is better."),
+    )),
+    ("Table & page terms", (
+        (("Ensemble",),
+         "Collection of M independently trained models, each with K draws "
+         "per protein."),
+        (("Proteins",),
+         "Number of evaluated proteins/chains (N)."),
+        (("Predictor",),
+         "Uncertainty signal being tested as a score; not a quality score "
+         "by itself."),
+        (("Target Error", "Error"),
+         "Reference error used as the prediction/ranking target (e.g. "
+         "1 − TM Mean, 1 − Hard lDDT-Cα, Cα error, or RMSD)."),
+        (("Metric",),
+         "Name of a reported quantity; hover the metric for its definition."),
+        (("Component",),
+         "Variance component being decomposed (aleatoric, epistemic, total; "
+         "global or local)."),
+        (("Protein",),
+         "Protein/chain identifier."),
+        (("Field",),
+         "Metadata field name."),
+        (("Best",),
+         "Top-ranked proteins by TM Mean (top 3 curated examples in this "
+         "report)."),
+        (("Worst",),
+         "Bottom-ranked proteins by TM Mean (bottom 3 curated examples in "
+         "this report)."),
+        (("Ranked by",),
+         "Uncertainty score used to sort items from most to least certain."),
+        (("Risk",),
+         "Error metric being selectively reduced (e.g. 1 − TM Mean or "
+         "1 − Hard lDDT-Cα)."),
+        (("Pair",),
+         "Uncertainty-to-error pair shown in the binned error-vs-uncertainty "
+         "table."),
+        (("Group",),
+         "Curated selection group (Best/Median/Worst or highlight group)."),
+        (("Archetype & Diagnosis",),
+         "Archetype label plus short interpretation; heuristic, not a "
+         "formal statistical test."),
+        (("Protein / Chain / L",),
+         "Protein identifier, chain letter, and valid residue count."),
+        (("Protein ID", "Chain"),
+         "Metadata identifying the evaluated protein and chain."),
+        (("Member",),
+         "Ensemble member model directory/name."),
+        (("Best Step",),
+         "Checkpoint step with the best validation TM for this member; not "
+         "comparable across unrelated training runs."),
+        (("Bin",),
+         "Uncertainty decile bin index (1 = lowest uncertainty)."),
+        (("n pos",),
+         "Number of positive cases for the binary AUROC flag."),
+        (("n neg",),
+         "Number of negative cases for the binary AUROC flag."),
+    )),
+)
+
+_DEFINITIONS: dict[str, str] = {}
+_DEF_GROUPS_RESOLVED: List[
+    tuple[str, List[tuple[str, tuple[str, ...], str]]]
+] = []
+for _group_name, _items in _DEFINITION_GROUPS:
+    _resolved: List[tuple[str, tuple[str, ...], str]] = []
+    for _terms, _definition in _items:
+        _resolved.append((_terms[0], tuple(_terms[1:]), _definition))
+        for _term in _terms:
+            _DEFINITIONS[_term] = _definition
+    _DEF_GROUPS_RESOLVED.append((_group_name, _resolved))
+
+_DEFINITIONS_CI = {
+    term.casefold(): definition for term, definition in _DEFINITIONS.items()
+}
+_TIP_MULTI = sorted(
+    (term for term in _DEFINITIONS if len(term) > 1),
+    key=len, reverse=True,
+)
+_TIP_SINGLE = {term.casefold() for term in _DEFINITIONS if len(term) == 1}
+_TIP_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(re.escape(term) for term in _TIP_MULTI)
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _definition_for(term: str) -> str | None:
+    return _DEFINITIONS.get(term) or _DEFINITIONS_CI.get(term.casefold())
+
+
+def _tip_span(term: str, definition: str) -> str:
+    tip = html.escape(definition, quote=True)
+    return (
+        f'<span class="tip" tabindex="0" role="note" data-tip="{tip}">'
+        f'{term}</span>'
+    )
+
+
+def _decorate_text_node(segment: str) -> str:
+    if not segment or not segment.strip():
+        return segment
+
+    def repl(match: re.Match) -> str:
+        term = match.group(0)
+        definition = _definition_for(term)
+        if not definition:
+            return term
+        return _tip_span(term, definition)
+
+    stripped = segment.strip()
+    key = stripped.casefold()
+    if key in _TIP_SINGLE and '<span class="tip"' not in segment:
+        definition = _definition_for(stripped)
+        if definition:
+            lead = len(segment) - len(segment.lstrip())
+            trail = len(segment) - len(segment.rstrip())
+            end = len(segment) - trail
+            return (
+                segment[:lead]
+                + _tip_span(stripped, definition)
+                + segment[end:]
+            )
+    return _TIP_RE.sub(repl, segment)
+
+
+def _decorate_html_fragment(text: str) -> str:
+    if not text:
+        return text
+    parts = re.split(r"(<[^>]*>)", text)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _decorate_text_node(parts[idx])
+    return "".join(parts)
+
+
+def _decorate_text(value: Any) -> str:
+    return _decorate_html_fragment(html.escape(str(value)))
+
+
+def _glossary_body() -> str:
+    parts: List[str] = []
+    for group_name, entries in _DEF_GROUPS_RESOLVED:
+        items: List[str] = []
+        for canonical, _aliases, definition in entries:
+            items.append(
+                '<p class="glossary-item">'
+                f'<span class="glossary-term">'
+                f'{html.escape(canonical)}</span> — '
+                f'<span class="glossary-def">'
+                f'{html.escape(definition)}</span></p>'
+            )
+        parts.append(
+            f'<div class="glossary-group"><h4>{html.escape(group_name)}</h4>'
+            + "".join(items) + "</div>"
+        )
+    return "".join(parts)
+
+
 def render_summary_table(
     title: str,
     headers: Sequence[str],
@@ -208,23 +932,27 @@ def render_summary_table(
     raw_html: bool = False,
 ) -> str:
     """Render a titled card with a scrollable, sticky-header table."""
-    head = "".join(f"<th>{html.escape(str(h))}</th>" for h in headers)
+    head = "".join(
+        f"<th>{_decorate_text(h)}</th>" for h in headers)
     body: List[str] = []
     for row in rows:
         cells = []
         for cell in row:
             text = str(cell)
+            numeric = _is_numeric_cell(text)
             if raw_html:
-                cells.append(f'<td class="num">{text}</td>'
-                             if _is_numeric_cell(text) else f"<td>{text}</td>")
+                marked = _decorate_html_fragment(text)
             else:
-                escaped = html.escape(text)
-                cells.append(
-                    f'<td class="num">{escaped}</td>'
-                    if _is_numeric_cell(text) else f"<td>{escaped}</td>")
+                marked = _decorate_text(text)
+            cells.append(
+                f'<td class="num">{marked}</td>'
+                if numeric else f"<td>{marked}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
-    note_html = f'<div class="note">{note}</div>' if note else ""
-    title_html = f"<h3>{html.escape(title)}</h3>" if title else ""
+    note_html = (
+        f'<div class="note">{_decorate_html_fragment(note)}</div>'
+        if note else "")
+    title_html = (
+        f"<h3>{_decorate_text(title)}</h3>" if title else "")
     card_class = "card compact" if len(headers) == 2 else "card"
     return (
         f'<div class="{card_class}">{title_html}<div class="table-wrap">'
@@ -245,17 +973,19 @@ def render_html_page(
     nav: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """Assemble a standalone report page inside a constrained container."""
-    kpi_html = "".join(
-        "<div class=\"kpi\">"
-        f'<div class="label">{html.escape(str(label))}</div>'
-        f'<div class="value">{html.escape(str(value))}</div>'
-        + (
-            f'<div class="hint">{html.escape(str(hint))}</div>'
+    kpi_parts: List[str] = []
+    for label, value, hint in kpis:
+        hint_html = (
+            f'<div class="hint">{_decorate_text(hint)}</div>'
             if hint else ""
         )
-        + "</div>"
-        for label, value, hint in kpis
-    )
+        kpi_parts.append(
+            '<div class="kpi">'
+            f'<div class="label">{_decorate_text(label)}</div>'
+            f'<div class="value">{html.escape(str(value))}</div>'
+            f"{hint_html}</div>"
+        )
+    kpi_html = "".join(kpi_parts)
     if plotly_js_src is True:
         from plotly.offline import get_plotlyjs
 
@@ -295,7 +1025,8 @@ def render_html_page(
         '<div class="page">'
         f"{back_html}<h1>{html.escape(title)}</h1>"
         f'<p class="sub">{subtitle}</p>'
-        f"{nav_html}{kpi_block}{body}</div>{resize_script}</body></html>"
+        f"{nav_html}{kpi_block}{body}</div>"
+        f"{resize_script}{_TIP_SCRIPT}</body></html>"
     )
 
 
@@ -303,7 +1034,7 @@ def render_section(section_id: str, title: str, content: str) -> str:
     """Render a top-level h2 section with an anchor id."""
     return (
         f'<section id="{html.escape(section_id)}">'
-        f"<h2>{html.escape(title)}</h2>{content}</section>"
+        f"<h2>{_decorate_text(title)}</h2>{content}</section>"
     )
 
 
@@ -316,9 +1047,17 @@ def render_details(
     )
     return (
         f'<details class="aux"{id_attr}>'
-        f"<summary>{summary}</summary>"
+        f"<summary>{_decorate_text(summary)}</summary>"
         f'<div class="aux-body">{body}</div></details>'
     )
+
+
+def render_glossary(
+    *, details_id: str = "glossary",
+    title: str = "Glossary & Metric Definitions",
+) -> str:
+    """Render the full grouped glossary as a collapsible card."""
+    return render_details(title, _glossary_body(), details_id=details_id)
 
 
 def _figure_html(fig) -> str:
@@ -335,8 +1074,11 @@ def render_figure_card(
     """Render a Plotly figure inside a titled card."""
     if title:
         fig.update_layout(title_text="")
-    heading = f"<h3>{html.escape(title)}</h3>" if title else ""
-    note_html = f'<div class="note">{html.escape(note)}</div>' if note else ""
+    heading = (
+        f"<h3>{_decorate_text(title)}</h3>" if title else "")
+    note_html = (
+        f'<div class="note">{_decorate_text(note)}</div>'
+        if note else "")
     return (
         f'<div class="card fig">{heading}'
         f"{_figure_html(fig)}{note_html}</div>"
@@ -904,7 +1646,7 @@ _PROTEIN_TABLE_ORDER = (
     ("TM Oracle (SO(3))", "tm_oracle", 3),
     ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 3),
     ("Hard lDDT-Cα (medoid)", "lddt_ca_hard_medoid", 4),
-    ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
+    ("Hard lDDT-Cα (mean over K draws)", "lddt_ca_hard_mean", 4),
     ("Smooth lDDT-Cα (medoid, sigmoid)", "lddt_ca_smooth_medoid", 4),
     ("RMSD Medoid (Å)", "rmsd_medoid_angstrom", 3),
     ("GDT-TS", "gdt_ts", 3),
@@ -1184,16 +1926,16 @@ def protein_profile_figure(
     if err_ca is not None:
         fig.add_trace(go.Scatter(
             x=indices, y=np.asarray(err_ca, dtype=np.float64),
-            mode="lines+markers", name="True Cα Error (Å)",
+            mode="lines+markers", name="Ground-truth Cα Error (Å)",
             line=dict(color="#e67e22", width=1.8, dash="dot"),
             marker=dict(size=4, color="#e67e22"),
             hovertemplate=(
-                "Residue %{x}<br>True Cα Error = %{y:.3f} Å"
+                "Residue %{x}<br>Ground-truth Cα error = %{y:.3f} Å"
                 "<extra></extra>"
             ),
         ), row=top_row, col=1, secondary_y=True)
         fig.update_yaxes(
-            title_text="Cα Error (Å)", row=top_row, col=1,
+            title_text="Ground-truth Cα error (Å)", row=top_row, col=1,
             secondary_y=True)
     if rmsf is not None:
         fig.add_trace(go.Scatter(
@@ -1321,7 +2063,7 @@ def write_protein_html(
          triple("tm_mean", "tm_medoid", "tm_oracle", digits=3)],
         ["TM Mirror-Inv (O(3))",
          _fmt(source.get("tm_mirror_inv_mean"), 4)],
-        ["Hard lDDT-Cα (Mean / Medoid)",
+        ["Hard lDDT-Cα (K-draw mean / medoid)",
          triple("lddt_ca_hard_mean", "lddt_ca_hard_medoid", digits=4)],
         ["RMSD Medoid (Å)", _fmt(source.get("rmsd_medoid_angstrom"), 3)],
         ["Bond Length Error (Å)",
@@ -1340,7 +2082,8 @@ def write_protein_html(
     full_table = render_summary_table(
         "Full Metric Table", ["Metric", "Value"], full_rows,
         note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
-              "Smooth lDDT-Cα is the sigmoid surrogate used in training."))
+              "Smooth lDDT-Cα uses the same thresholds with a sigmoid "
+              "surrogate (max ≈0.804 at zero error)."))
     fig = protein_figure(
         coords_arr, true_arr, valid_arr, lddt=lddt, lddt_hard=lddt_hard,
         rmsf=rmsf, medoid=medoid, title="",
@@ -1396,9 +2139,9 @@ def write_protein_html(
         profile_parts = []
         if profile_lddt is not None:
             profile_parts.append(
-                f"top: medoid 1−{profile_label} (left axis)")
+                f"top: medoid 1 − {profile_label} (left axis)")
         if profile_err_ca is not None:
-            profile_parts.append("true Cα error Å (right axis)")
+            profile_parts.append("ground-truth Cα error (Å, right axis)")
         if profile_rmsf is not None:
             profile_parts.append("ensemble RMSF Å (bottom panel)")
         if profile_parts:
@@ -1430,10 +2173,12 @@ def write_protein_html(
     if profile_card is not None:
         sections.append(profile_card)
     sections.append(details)
+    sections.append(render_glossary())
     page = render_html_page(
         display_title, context, [], sections,
         plotly_js_src=js_src, back_link=back_link,
-        nav=[("auxiliary", "Auxiliary Diagnostics")],
+        nav=[("auxiliary", "Auxiliary Diagnostics"),
+             ("glossary", "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path
@@ -1703,7 +2448,8 @@ def _uncertainty_summary_rows(
         else float("nan")
     )
     rows.append((
-        f"Epistemic Fraction (global, {active}) (%)", _fmt(fraction, 2)))
+        f"Global Epistemic Share (global, {active}) (%)",
+        _fmt(fraction, 2)))
     counts = scores.get("neighbor_count")
     if counts is not None:
         arr = np.asarray(counts, dtype=np.float64)
@@ -1718,8 +2464,10 @@ def _uncertainty_summary_rows(
         for label, key, digits in (
             ("TM Mean (SO(3))", "tm_mean", 4),
             ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 4),
-            ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
-            ("Smooth lDDT-Cα (medoid)", "lddt_ca_smooth_medoid", 4),
+            ("Hard lDDT-Cα (mean over M×K draws)",
+             "lddt_ca_hard_mean", 4),
+            ("Smooth lDDT-Cα (mean over member medoids)",
+             "lddt_ca_smooth_medoid", 4),
             ("RMSD Medoid (Å)", "rmsd_medoid_angstrom", 3),
             ("Mean Cα RMSF (Å)", "rmsf_mean_angstrom", 4),
         ):
@@ -1785,7 +2533,7 @@ def write_uncertainty_html(
         if np.isfinite(global_epi) and np.isfinite(global_tot)
         and global_tot > 0 else float("nan")
     )
-    rows.append(("Epistemic Share (%)", _fmt(fraction, 2)))
+    rows.append(("Global Epistemic Share (%)", _fmt(fraction, 2)))
     counts = scores.get("neighbor_count")
     if counts is not None:
         arr = np.asarray(counts, dtype=np.float64)
@@ -1800,13 +2548,14 @@ def write_uncertainty_html(
         rows.append(("TM Mean (SO(3))", _fmt(info.get("tm_mean"), 4)))
     if info.get("lddt_ca_hard_mean") is not None:
         rows.append((
-            "Hard lDDT-Cα (mean)",
+            "Hard lDDT-Cα (mean over M×K draws)",
             _fmt(info.get("lddt_ca_hard_mean"), 4)))
     headline = render_summary_table(
         "Headline Summary", ["Metric", "Value"], rows,
         note=("Active estimator values are highlighted; variances are in "
-              "Å². Global variances are strict-upper-triangle means "
-              "(self-pairs excluded)."))
+              "Å². Global variances average over all off-diagonal residue "
+              "pairs (self-pairs excluded); local variances average each "
+              "residue's neighbours within 15 Å."))
 
     gt_note = (
         "Ground truth is the solid light-gray ghost."
@@ -1818,7 +2567,7 @@ def write_uncertainty_html(
             member_medoids, all_draws, medoid_index=ens_medoid_index,
             residue_indices=indices, true_coords=true_coords)
         structure_caption = (
-            "Left: M per-model medoid structures aligned onto the "
+            "Left: M member-medoid structures aligned onto the "
             "pairwise-TM consensus medoid; right: all M×K individual "
             "model draws aligned onto the same consensus medoid. "
             "Residue Index shows the consensus medoid solid with an "
@@ -1840,10 +2589,11 @@ def write_uncertainty_html(
         render_figure_card(
             fig_backbone,
             title=(f"3D Local Variance Backbones — {label} estimator"),
-            note=("Consensus ensemble medoid geometry colored by local "
-                  f"aleatoric (left) and local epistemic (right) variance "
-                  f"in Å² with a shared color scale ({label} estimator; "
-                  f"15 Å cutoff). {gt_note}")),
+            note=("Consensus ensemble-medoid geometry colored by local "
+                  f"aleatoric (within-model, left) and local epistemic "
+                  f"(between-model, right) variance in Å² with a shared "
+                  f"color scale ({label} estimator; 15 Å cutoff). "
+                  f"{gt_note}")),
         render_figure_card(
             fig_matrix,
             title=(f"Pairwise Distance Variance Matrices — {label} "
@@ -1869,6 +2619,7 @@ def write_uncertainty_html(
         f"Auxiliary Diagnostics — Full Metric Breakdown ({len(aux_rows)} "
         "rows)",
         aux_table, details_id="auxiliary")
+    glossary = render_glossary()
 
     display_title = title or "Uncertainty"
     context = subtitle
@@ -1878,9 +2629,10 @@ def write_uncertainty_html(
     js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
     page = render_html_page(
         display_title, context, [],
-        [headline, *cards, details],
+        [headline, *cards, details, glossary],
         plotly_js_src=js_src, back_link=back_link,
-        nav=[("auxiliary", "Auxiliary Diagnostics")],
+        nav=[("auxiliary", "Auxiliary Diagnostics"),
+             ("glossary", "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path
@@ -1991,7 +2743,7 @@ def write_evaluation_report(
         ("TM Mean (SO(3))", _mean_text(tm),
          f"Medoid {_mean_text(tm_medoid)} · Mirror-Inv "
          f"{_mean_text(tm_mirror)}"),
-        ("Hard lDDT-Cα (mean)", _mean_text(lddt_hard),
+        ("Hard lDDT-Cα (mean over K draws)", _mean_text(lddt_hard),
          f"Medoid {_mean_text(lddt_hard_medoid)}"),
         ("RMSD Medoid (Å)", _mean_text(rmsd, 3), "proper Kabsch"),
         ("Local Geometry", f"Bond {_mean_text(bond, 3)} Å",
@@ -2008,9 +2760,10 @@ def write_evaluation_report(
          "Kabsch (SO(3)); higher is better."),
         (_histogram_figure(
             lddt_hard, xaxis_title="Hard lDDT-Cα", height=340),
-         "Hard lDDT-Cα (mean) distribution",
-         "Per-protein mean Hard lDDT-Cα against ground truth (hard "
-         "thresholds 0.5/1/2/4 Å at 15 Å cutoff); higher is better."),
+         "Hard lDDT-Cα (mean over K draws) distribution",
+         "Per-protein mean Hard lDDT-Cα over K draws against ground "
+         "truth (hard thresholds 0.5/1/2/4 Å at 15 Å cutoff); higher is "
+         "better."),
         (_scatter_figure(
             lengths, tm, xaxis_title="Valid length (residues)",
             yaxis_title="TM Mean (SO(3))", height=340),
@@ -2033,8 +2786,9 @@ def write_evaluation_report(
     curated_rows = _eval_curated_rows(records, link_by_idx)
     curated_table = render_summary_table(
         "Curated Examples — Best 3 / Median 3 / Worst 3",
-        ["Group", "Protein", "L", "TM Mean", "Hard lDDT-Cα",
-         "RMSD (Å)", "Mirror Flip %"],
+        ["Group", "Protein", "L", "TM Mean (SO(3))",
+         "Hard lDDT-Cα (mean over K draws)", "RMSD Medoid (Å)",
+         "Mirror Flip %"],
         curated_rows, raw_html=True,
         note=("Balanced examples ranked by TM Mean; rows link to the "
               "per-protein pages below."))
@@ -2058,9 +2812,11 @@ def write_evaluation_report(
          "(Å; larger means more within-model spread)."),
     ], cls="grid-3")
     full_headers = [
-        "#", "Protein", "Chain", "L", "TM Mean", "TM Medoid",
-        "TM Mirror-Inv", "Hard lDDT-Cα", "Smooth lDDT-Cα",
-        "RMSD (Å)", "Mirror Flip %",
+        "#", "Protein", "Chain", "L", "TM Mean (SO(3))",
+        "TM Medoid (SO(3))", "TM Mirror-Inv (O(3))",
+        "Hard lDDT-Cα (mean over K draws)",
+        "Smooth lDDT-Cα (medoid)", "RMSD Medoid (Å)",
+        "Mirror Flip %",
     ]
     full_rows: List[List[str]] = []
     for i, rec in enumerate(records):
@@ -2081,8 +2837,8 @@ def write_evaluation_report(
         f"Full Per-Protein Table ({n} proteins)", full_headers, full_rows,
         raw_html=True,
         note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å "
-              "cutoff; Smooth lDDT-Cα is the sigmoid surrogate used "
-              "during training."))
+              "cutoff; Smooth lDDT-Cα uses the same thresholds with a "
+              "sigmoid surrogate (max ≈0.804 at zero error)."))
     meta_keys = (
         ("Checkpoint", "checkpoint"), ("Split", "split"),
         ("Sampler", "sampler"), ("Tau", "tau"),
@@ -2097,13 +2853,15 @@ def write_evaluation_report(
     meta_table = render_summary_table(
         "Run Metadata", ["Field", "Value"], meta_rows, raw_html=True,
         note=("Hard lDDT-Cα = hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
-              "Smooth lDDT-Cα = sigmoid surrogate."))
+              "Smooth lDDT-Cα = same thresholds, sigmoid surrogate "
+              "(max ≈0.804 at zero error)."))
     aux_body = (
         '<h3>Secondary Diagnostics</h3>' + secondary
         + '<h3 style="margin-top:18px">Full Per-Protein Table</h3>'
         + full_table
         + '<h3 style="margin-top:18px">Run Metadata</h3>' + meta_table
     )
+    glossary = render_glossary()
     details = render_details(
         f"Auxiliary Diagnostics — Secondary Charts, Full Per-Protein Table "
         f"({n} proteins) & Run Metadata",
@@ -2129,10 +2887,11 @@ def write_evaluation_report(
         ("charts", "Headline Diagnostics"),
         ("examples", "Curated Examples"),
         ("auxiliary", "Auxiliary Diagnostics"),
+        ("glossary", "Glossary"),
     ]
     page = render_html_page(
         title, subtitle, kpi_rows,
-        [charts_section, examples_section, details],
+        [charts_section, examples_section, details, glossary],
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "evaluation_report.html"
     path.write_text(page, encoding="utf-8")
@@ -2237,7 +2996,7 @@ def write_ensemble_report(
         ("Global Aleatoric — Unbiased (Å²)", _fmt(ale_mean, 4),
          f"RMS {_fmt(math.sqrt(max(ale_mean, 0.0)), 2)} Å"
          if np.isfinite(ale_mean) else "—"),
-        ("Epistemic Share — Unbiased (%)",
+        ("Global Epistemic Share — Unbiased (%)",
          f"{_fmt(share_mean, 1)}%" if np.isfinite(share_mean) else "—",
          f"Ratio of global means: {_fmt(ratio, 1)}%"
          if np.isfinite(ratio) else "—"),
@@ -2327,15 +3086,17 @@ def write_ensemble_report(
         log_x=True, log_y=True, diagonal=True, marker_label="proteins",
         height=360)
     fig_share = _histogram_figure(
-        share, xaxis_title="Epistemic Share — Unbiased (%)", height=360)
+        share,
+        xaxis_title="Global Epistemic Share — Unbiased (%)",
+        height=360)
     charts = _fig_grid([
         (fig_global, "Global Aleatoric vs. Epistemic — Unbiased (Å²) "
          "(log–log)",
          "Per-protein global aleatoric vs epistemic variance (Unbiased, "
          "Å²), log–log; dashed y=x line marks equal contributions. "
          "Points above the line are epistemic-dominated."),
-        (fig_share, "Per-Protein Epistemic Share — Unbiased (%)",
-         "Histogram of per-protein epistemic share of total global "
+        (fig_share, "Per-Protein Global Epistemic Share — Unbiased (%)",
+         "Histogram of per-protein global epistemic share of total global "
          "variance (%)."),
     ])
     charts_section = render_section(
@@ -2393,8 +3154,9 @@ def write_ensemble_report(
         "Group", "Protein", "L",
         "Global Epistemic — Unbiased (Å²)",
         "Global Aleatoric — Unbiased (Å²)",
-        "Epistemic Share — Unbiased (%)",
-        "TM Mean" if has_tm else "Local Epistemic — Unbiased (Å²)",
+        "Global Epistemic Share — Unbiased (%)",
+        "TM Mean (SO(3))" if has_tm
+        else "Local Epistemic — Unbiased (Å²)",
     ]
     highlight_table = render_summary_table(
         "Curated Highlight Proteins (linked pages)", hl_headers,
@@ -2405,9 +3167,9 @@ def write_ensemble_report(
         "highlights", "Highlight Proteins", highlight_table)
 
     member_headers = [
-        "Member", "Seed", "Best Step", "TM Mean", "TM Medoid",
-        "Hard lDDT-Cα", "Bond Err (Å)", "Clash (Å/res)",
-        "Mirror Flip %",
+        "Member", "Seed", "Best Step", "TM Mean (SO(3))",
+        "TM Medoid (SO(3))", "Hard lDDT-Cα (mean over K draws)",
+        "Bond Err (Å)", "Clash (Å/res)", "Mirror Flip %",
     ]
     member_rows = []
     for member in members:
@@ -2443,7 +3205,7 @@ def write_ensemble_report(
         "Global Aleatoric — Unbiased (Å²)",
         "Global Epistemic — Unbiased (Å²)",
         "Global Total — Unbiased (Å²)",
-        "Epistemic Share — Unbiased (%)",
+        "Global Epistemic Share — Unbiased (%)",
         "Local Aleatoric — Unbiased (Å²)",
         "Local Epistemic — Unbiased (Å²)",
     ]
@@ -2479,6 +3241,7 @@ def write_ensemble_report(
         f"Auxiliary Diagnostics — Member Summary (M={M}), Local "
         f"Uncertainty & Full UQ Table ({n_rec} proteins)",
         aux_body, details_id="auxiliary")
+    glossary = render_glossary()
 
     subtitle = (
         f"M={M} · K={K} · N={N} · sampler={summary.get('sampler', '—')} · "
@@ -2491,11 +3254,12 @@ def write_ensemble_report(
         ("charts", "Uncertainty Charts"),
         ("highlights", "Highlight Proteins"),
         ("auxiliary", "Auxiliary Diagnostics"),
+        ("glossary", "Glossary"),
     ]
     page = render_html_page(
         title, subtitle, kpi_rows,
         [render_section("overview", "Overview Tables", overview),
-         charts_section, highlights_section, details],
+         charts_section, highlights_section, details, glossary],
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "ensemble_report.html"
     path.write_text(page, encoding="utf-8")
@@ -2517,7 +3281,7 @@ _PREDICTOR_LABELS = {
 
 _ERROR_LABELS = {
     "res_err_lddt_hard": "1 − Hard lDDT-Cα",
-    "res_err_ca_angstrom": "Cα Error (Å)",
+    "res_err_ca_angstrom": "Ground-truth Cα error (Å)",
     "prot_err_tm_mean": "1 − TM Mean",
     "prot_err_tm_ens_medoid": "1 − Ens-Medoid TM",
     "prot_err_tm_mirror_inv": "1 − TM Mirror-Inv",
@@ -2572,7 +3336,8 @@ _ARCHETYPE_NOTES = {
     "well_calibrated_uncertain":
         "High error is correctly signalled by high uncertainty.",
     "overconfident_failure":
-        "Low uncertainty despite large global error — inspect closely.",
+        "Low global uncertainty despite large global fold error (low TM "
+        "Mean) — inspect closely; local lDDT may still be high.",
     "underconfident_conservative":
         "Low error despite high uncertainty; uncertainty is conservative.",
     "high_aleatoric_flexible":
@@ -2862,11 +3627,12 @@ def corr_vs_m_figure(
     fig = go.Figure()
     series = (
         ("prot_spearman_epistemic_tm_err",
-         "Protein ρ (Ens-Medoid TM Err)", "#2b6cb0"),
+         "Across-protein ρ (1 − Ens-Medoid TM)", "#2b6cb0"),
         ("prot_spearman_epistemic_lddt_err",
-         "Protein ρ (Hard lDDT Err)", "#e67e22"),
+         "Across-protein ρ (1 − Hard lDDT-Cα)", "#e67e22"),
         ("res_spearman_local_epistemic_vs_lddt_err",
-         "Residue ρ (Local Epi vs Hard lDDT)", "#27ae60"),
+         "Pooled residue ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+         "#27ae60"),
     )
     for key, label, color in series:
         x, mean, std = _ablation_xy(ablation, key)
@@ -3088,26 +3854,27 @@ def write_calibration_report(
         "ca_err_angstrom > 4.0", "auroc")
 
     kpi_rows = [
-        ("Residue ρ (Epistemic vs. Hard lDDT)",
+        ("Pooled residue ρ (local epistemic vs 1 − Hard lDDT-Cα)",
          _signed(res_lddt.get("spearman"), 3),
          f"95% CI {_ci_text(res_lddt.get('spearman_ci'))} · "
          f"within-chain median {_fmt(res_lddt_within.get('median'), 3)} · "
-         f"vs Cα Err {_signed(res_ca.get('spearman'), 3)}"),
-        ("Protein ρ (Epistemic vs. TM Err)",
+         f"vs Cα error {_signed(res_ca.get('spearman'), 3)}"),
+        ("Across-protein ρ (global epistemic vs 1 − TM Mean)",
          _signed(prot_tm.get("spearman"), 3),
          f"95% CI {_ci_text(prot_tm.get('spearman_ci'))} · "
-         f"vs Hard lDDT {_signed(prot_lddt_hint.get('spearman'), 3)} "
-         "(local epi)"),
-        ("Selective TM @ 80% Coverage", _fmt(tm_80, 3),
+         f"vs 1 − Hard lDDT-Cα "
+         f"{_signed(prot_lddt_hint.get('spearman'), 3)} "
+         "(local epistemic mean)"),
+        ("Retained TM @ 80% Coverage", _fmt(tm_80, 3),
          f"vs {_fmt(tm_100, 3)} @ 100% · TM E-AURC "
-         f"{_fmt(tm_e_aurc, 3)} · Hard lDDT E-AURC "
+         f"{_fmt(tm_e_aurc, 3)} · 1 − Hard lDDT-Cα E-AURC "
          f"{_fmt(lddt_prot_e, 3)}"),
-        ("High-Error AUROC (Protein)", _fmt(auroc_prot_tm, 3),
-         f"TM < 0.50 · {_fmt(auroc_prot_lddt, 3)} Hard lDDT < 0.60 "
-         "(local epi)"),
-        ("High-Error AUROC (Residue)", _fmt(auroc_res_lddt, 3),
-         f"Hard lDDT < 0.60 · {_fmt(auroc_res_ca, 3)} Cα Err > 4 Å "
-         f"(RMSF {_fmt(auroc_res_rmsf, 3)})"),
+        ("High-Error AUROC (protein level)", _fmt(auroc_prot_tm, 3),
+         f"TM Mean < 0.50 · {_fmt(auroc_prot_lddt, 3)} "
+         "Hard lDDT-Cα < 0.60 (local epistemic mean)"),
+        ("High-Error AUROC (residue level)", _fmt(auroc_res_lddt, 3),
+         f"Hard lDDT-Cα < 0.60 · {_fmt(auroc_res_ca, 3)} "
+         f"Cα error > 4 Å (RMSF {_fmt(auroc_res_rmsf, 3)})"),
     ]
 
     prot_block = tm_sel
@@ -3143,15 +3910,19 @@ def write_calibration_report(
              "Risk–coverage curves for 1 − Hard lDDT-Cα (lower is better). "
              "Residues are ranked by local epistemic/aleatoric/total "
              "uncertainty or Ens RMSF; random and oracle curves are shown."),
-            (fig_rel, "Decile Reliability (Mean Error ± SE)",
+            (fig_rel, "Binned Error vs. Uncertainty (Deciles) — "
+             "Mean Error ± SE",
              "Equal-count uncertainty deciles: mean error ± standard "
              "error for global epistemic → 1 − TM Mean and local "
-             "epistemic → 1 − Hard lDDT-Cα."),
+             "epistemic → 1 − Hard lDDT-Cα. Error bars are SE = SD/√n. "
+             "This evaluates error–uncertainty stratification/ranking, not "
+             "scale-matched probabilistic calibration against y = x."),
             (fig_unc, "Protein Error vs. Uncertainty — Diagnostic "
              "Archetypes",
              "Per-protein 1 − TM Mean vs global epistemic variance "
-             "(Unbiased, Å², log x); marker color is mean Hard lDDT-Cα; "
-             "stars/labels mark the six diagnostic archetypes."),
+             "(Unbiased, Å², log x); marker color is mean Hard lDDT-Cα "
+             "over M×K draws; stars/labels mark the six diagnostic "
+             "archetypes."),
         ]))
 
     residue_corr_rows = []
@@ -3169,14 +3940,17 @@ def write_calibration_report(
                 _fmt(w_item.get("fraction_positive"), 3),
             ])
     residue_corr_table = render_summary_table(
-        "Residue Correlation Summary (Pooled & Within-Protein)",
-        ["Predictor", "Target Error", "Pooled ρ [95% CI]",
-         "Pearson r [95% CI]", "Within-Protein Median ρ",
-         "Fraction > 0"],
+        "Residue Correlation Summary (Pooled vs. Within-Chain)",
+        ["Predictor", "Target Error", "Pooled residue ρ [95% CI]",
+         "Pooled Pearson r [95% CI]", "Within-chain median ρ",
+         "Fraction of chains with ρ > 0"],
         residue_corr_rows, raw_html=True,
-        note=("CIs are protein-clustered percentile bootstrap CIs; all "
-              "four predictors are shown against both residue error "
-              "targets."))
+        note=("Pooled correlations concatenate all residues across "
+              "chains; protein-clustered percentile bootstrap 95% CIs "
+              "resample whole chains. Within-chain ρ is computed across "
+              "the residues of each chain, then summarised by median and "
+              "fraction > 0. All targets are error variables: "
+              "1 − Hard lDDT-Cα or Cα error."))
 
     protein_corr_rows = []
     for predictor in ("global_epistemic", "global_aleatoric",
@@ -3192,12 +3966,14 @@ def write_calibration_report(
             _fmt(lddt_item.get("pearson"), 4),
         ])
     protein_corr_table = render_summary_table(
-        "Protein Correlation Summary (Balanced Targets)",
+        "Across-Protein Correlation Summary (Balanced Targets)",
         ["Predictor", "1 − TM Mean: ρ [95% CI]",
          "1 − TM Mean: Pearson r",
          "1 − Hard lDDT-Cα: ρ [95% CI]",
          "1 − Hard lDDT-Cα: Pearson r"],
-        protein_corr_rows, raw_html=True)
+        protein_corr_rows, raw_html=True,
+        note=("One scalar per chain; correlations are across chains "
+              "(between-protein), not within a chain."))
 
     tm_sel_rows = []
     for ranker, label in (
@@ -3220,13 +3996,15 @@ def write_calibration_report(
             _fmt(auroc_value, 4),
         ])
     tm_sel_table = render_summary_table(
-        "Selective Prediction & AUROC — TM (Protein)",
-        ["Ranked by", "AURC", "E-AURC", "Retained TM @ 50%",
+        "Selective Prediction & AUROC — TM (protein level)",
+        ["Ranked by", "AURC (mean selective risk)",
+         "E-AURC (AURC − oracle)", "Retained TM @ 50%",
          "Retained TM @ 80%", "Retained TM @ 100%",
-         "AUROC (TM < 0.50)"],
+         "AUROC (TM Mean < 0.50)"],
         tm_sel_rows, raw_html=True,
-        note=("Lower AURC/E-AURC is better; retained TM = 1 − risk at "
-              "the listed coverage."))
+        note=("Lower AURC/E-AURC is better; retained TM = 1 − selective "
+              "risk at the listed coverage; AUROC >=0.5 means ranking "
+              "high-error proteins above low-error ones."))
 
     res_sel_rows = []
     for ranker, label in (
@@ -3248,11 +4026,14 @@ def write_calibration_report(
             _fmt(auroc_ca, 4),
         ])
     res_sel_table = render_summary_table(
-        "Selective Prediction & AUROC — Residue Hard lDDT",
-        ["Ranked by", "AURC", "E-AURC", "AUROC (lDDT < 0.60)",
-         "AUROC (Cα > 4 Å)"],
+        "Selective Prediction & AUROC — Residue 1 − Hard lDDT-Cα",
+        ["Ranked by", "AURC (mean selective risk)",
+         "E-AURC (AURC − oracle)", "AUROC (Hard lDDT-Cα < 0.60)",
+         "AUROC (Cα error > 4 Å)"],
         res_sel_rows, raw_html=True,
-        note=("Residue-level CIs use a protein-clustered bootstrap."))
+        note=("Lower AURC/E-AURC is better; AUROC 0.5 = chance, 1.0 = "
+              "perfect ranking of high-error residues; CIs use a "
+              "protein-clustered bootstrap."))
 
     section2 = render_section(
         "metrics", "Headline Calibration Metrics",
@@ -3282,21 +4063,22 @@ def write_calibration_report(
     m_table = render_summary_table(
         "Ensemble Size (M) Scaling Summary",
         ["M", "Subsets", "Ens-Medoid TM",
-         "Protein ρ (Ens-Medoid TM Err)",
-         "Residue ρ (Hard lDDT Err)",
-         "Protein E-AURC (Ens-Medoid TM)",
+         "Across-protein ρ (1 − Ens-Medoid TM)",
+         "Pooled residue ρ (1 − Hard lDDT-Cα)",
+         "Across-protein E-AURC (1 − Ens-Medoid TM)",
          "Global Epistemic Mean (Å²) & CV"],
         m_rows, raw_html=True,
         note=("Each row averages unique random member subsets of size M; "
-              "Ens-Medoid TM Err is explicitly the ensemble-medoid error "
-              "target, distinct from Section 2's single-member TM Mean."))
+              "Ens-Medoid TM error is 1 − TM of the pairwise-TM "
+              "consensus medoid, distinct from the single-member TM Mean "
+              "above."))
     section3 = render_section(
         "m-scaling", "Ensemble Size (M) Scaling",
         _fig_grid([
             (fig_m_corr, "Correlation vs. Ensemble Size M",
              "Spearman correlations vs ensemble size M (mean ± std across "
              "random member subsets) for protein/residue epistemic "
-             "uncertainty against TM and Hard lDDT errors."),
+             "uncertainty against 1 − TM and 1 − Hard lDDT-Cα errors."),
             (fig_m_acc, "Accuracy & Estimator Stability vs. M",
              "Ensemble-medoid TM (SO(3); left axis, mean ± std) and "
              "epistemic cross-subset CV (right axis) vs ensemble size M."),
@@ -3327,18 +4109,20 @@ def write_calibration_report(
         ])
     case_table = render_summary_table(
         "Diagnostic Case Studies",
-        ["Archetype", "Protein", "L", "TM Mean", "Hard lDDT-Cα",
-         "Global Epi / Ale (Å²)", "Within-Chain ρ (lDDT / Cα)",
-         "Takeaway"],
+        ["Archetype", "Protein", "L", "TM Mean (SO(3))",
+         "Hard lDDT-Cα (M×K mean)", "Global Epi / Ale — Unbiased (Å²)",
+         "Within-chain ρ (1 − Hard lDDT-Cα / Cα error)", "Takeaway"],
         case_rows, raw_html=True,
         note=("Examples link to individual diagnostic pages; the six "
-              "archetypes cover the balanced success/failure spectrum."))
+              "archetypes cover the balanced success/failure spectrum. "
+              "Within-chain ρ is local epistemic vs the two residue error "
+              "targets, computed across residues of each chain."))
     section4 = render_section(
         "cases", "Diagnostic Case Studies", case_table)
 
     full_corr_tables = (
         render_summary_table(
-            "Per-Protein Correlations (Full)",
+            "Across-Protein Correlations (Full)",
             ["Predictor", "Error", "Spearman ρ [95% CI]",
              "Pearson r [95% CI]", "N"],
             _corr_rows_full(
@@ -3352,20 +4136,21 @@ def write_calibration_report(
                 pooled, res_predictors, res_errors, n_key="n_residues"),
             raw_html=True)
         + render_summary_table(
-            "Within-Protein Localization (Full)",
+            "Within-Chain Residue Correlations (Full)",
             ["Predictor", "Error", "Median ρ", "Mean ρ", "IQR",
-             "Fraction > 0", "N proteins"],
+             "Fraction of chains with ρ > 0", "N proteins"],
             _within_rows_full(within, res_predictors, res_errors),
             raw_html=True)
     )
     sel_headers_full = [
-        "Risk", "Ranked by", "AURC [95% CI]", "Oracle AURC",
-        "E-AURC [95% CI]", "Retained @ 50%", "Retained @ 70%",
-        "Retained @ 80%", "Retained @ 90%", "Retained @ 100%",
+        "Risk", "Ranked by", "AURC (mean selective risk) [95% CI]",
+        "Oracle AURC", "E-AURC (AURC − oracle) [95% CI]",
+        "Retained @ 50%", "Retained @ 70%", "Retained @ 80%",
+        "Retained @ 90%", "Retained @ 100%",
     ]
     full_sel_tables = (
         render_summary_table(
-            "Protein Selective Prediction (All Risk Blocks)",
+            "Across-Protein Selective Prediction (All Risk Blocks)",
             sel_headers_full, _selective_rows_full(sel_prot),
             raw_html=True)
         + render_summary_table(
@@ -3373,7 +4158,7 @@ def write_calibration_report(
             sel_headers_full, _selective_rows_full(sel_res),
             raw_html=True)
         + render_summary_table(
-            "Protein High-Error AUROC (Full)",
+            "Across-Protein High-Error AUROC (Full)",
             ["Predictor", "Flag", "AUROC", "95% CI", "n pos", "n neg"],
             _auroc_rows_full(auroc_prot), raw_html=True)
         + render_summary_table(
@@ -3393,16 +4178,21 @@ def write_calibration_report(
                 str(item.get("count", "")),
             ])
     rel_table = render_summary_table(
-        "Raw Decile Reliability Table (10 equal-count bins)",
+        "Binned Error vs. Uncertainty (Deciles) — Raw Table "
+        "(10 equal-count bins)",
         ["Pair", "Bin", "Mean uncertainty", "Mean error",
-         "Std error", "Count"],
-        rel_rows, raw_html=True)
+         "Within-bin SD", "Count"],
+        rel_rows, raw_html=True,
+        note=("The binned error-vs-uncertainty plot's error bars use "
+              "SE = SD/√bin count."))
     pp_headers = [
-        "#", "Protein", "Chain", "Length", "TM Mean", "TM Mirror-Inv",
-        "Hard lDDT-Cα", "RMSD (Å)",
+        "#", "Protein", "Chain", "Length", "TM Mean (SO(3))",
+        "TM Mirror-Inv (O(3))", "Hard lDDT-Cα (M×K mean)",
+        "Mean RMSD over M×K draws (Å)",
         "Global Epistemic — Unbiased (Å²)",
-        "Global Aleatoric — Unbiased (Å²)", "Epistemic Share (%)",
-        "Within-Protein ρ (Epistemic vs Hard lDDT)",
+        "Global Aleatoric — Unbiased (Å²)",
+        "Global Epistemic Share — Unbiased (%)",
+        "Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
         "Mirror Flip Rate (%)",
     ]
     pp_rows: List[List[str]] = []
@@ -3431,15 +4221,18 @@ def write_calibration_report(
         '<h3>Full Correlation Matrices</h3>' + full_corr_tables
         + '<h3 style="margin-top:18px">Selective Prediction & AUROC '
           'Matrices</h3>' + full_sel_tables
-        + '<h3 style="margin-top:18px">Raw Decile Reliability</h3>'
+        + '<h3 style="margin-top:18px">Binned Error vs. Uncertainty '
+          '(Deciles)</h3>'
         + rel_table
         + '<h3 style="margin-top:18px">Full Per-Protein Calibration '
           'Table</h3>' + pp_table
     )
     details = render_details(
         f"Auxiliary Diagnostics — Full Correlation, Selective Prediction, "
-        f"Reliability & Per-Protein Tables ({len(per_protein)} proteins)",
+        f"Binned Error vs. Uncertainty & Per-Protein Tables "
+        f"({len(per_protein)} proteins)",
         aux_body, details_id="auxiliary")
+    glossary = render_glossary()
 
     subtitle = (
         f"M={summary.get('M', '—')} · K={summary.get('K', '—')} · "
@@ -3454,10 +4247,11 @@ def write_calibration_report(
         ("m-scaling", "Ensemble Size (M) Scaling"),
         ("cases", "Diagnostic Case Studies"),
         ("auxiliary", "Auxiliary Diagnostics"),
+        ("glossary", "Glossary"),
     ]
     page = render_html_page(
         title, subtitle, kpi_rows,
-        [section1, section2, section3, section4, details],
+        [section1, section2, section3, section4, details, glossary],
         plotly_js_src=js_src, nav=nav)
     path = out_dir / "calibration_report.html"
     path.write_text(page, encoding="utf-8")
@@ -3481,7 +4275,7 @@ def calibration_3d_figure(
     fig = make_subplots(
         rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
         subplot_titles=(
-            "True 1 − Hard lDDT-Cα (per residue)",
+            "Ground-truth 1 − Hard lDDT-Cα (per residue, M×K mean)",
             f"Predicted Local Epistemic — {label} (Å²)",
         ),
         horizontal_spacing=0.03,
@@ -3501,10 +4295,11 @@ def calibration_3d_figure(
     error_sizes = _scaled_marker_sizes(
         error_vals, 1.0, base=5.0, span=16.0)
     _add_chain(
-        fig, xyz, valid, 1, name="true error", color="#555555",
-        width=2.5, values=error_vals, value_sizes=error_sizes,
-        colorscale="RdYlBu_r", value_range=(0.0, 1.0),
-        cbar_title="1 − Hard lDDT-Cα (true error)", cbar_x=0.23,
+        fig, xyz, valid, 1, name="ground-truth lDDT error",
+        color="#555555", width=2.5, values=error_vals,
+        value_sizes=error_sizes, colorscale="RdYlBu_r",
+        value_range=(0.0, 1.0),
+        cbar_title="1 − Hard lDDT-Cα (ground-truth mean)", cbar_x=0.23,
         cbar_y=-0.08, cbar_len=0.36, show_legend=False)
     epi_vals = np.where(valid, local_epi, 0.0)
     epi_top = max(_finite_max(local_epi), 1e-3)
@@ -3559,11 +4354,11 @@ def calibration_track_figure(
     ), row=1, col=1, secondary_y=False)
     fig.add_trace(go.Scatter(
         x=indices, y=err_ca, mode="lines+markers",
-        name="True Cα Error (Å)",
+        name="Ground-truth Cα Error (Å, M×K mean)",
         line=dict(color="#e67e22", width=1.8, dash="dot"),
         marker=dict(size=4, color="#e67e22"),
         hovertemplate=(
-            "Residue %{x}<br>True Cα Error = %{y:.3f} Å"
+            "Residue %{x}<br>Ground-truth Cα error = %{y:.3f} Å"
             "<extra></extra>"
         ),
     ), row=1, col=1, secondary_y=True)
@@ -3591,7 +4386,8 @@ def calibration_track_figure(
         title_text="1 − Hard lDDT-Cα", range=[0.0, 1.0],
         row=1, col=1, secondary_y=False)
     fig.update_yaxes(
-        title_text="Cα Error (Å)", row=1, col=1, secondary_y=True)
+        title_text="Ground-truth Cα error (Å)", row=1, col=1,
+        secondary_y=True)
     fig.update_yaxes(
         title_text="Variance (Å²)", row=2, col=1)
     fig.update_xaxes(
@@ -3630,8 +4426,9 @@ def calibration_scatter_figure(
         hovertemplate=(
             "Residue Position %{customdata[0]}<br>"
             f"Local Epistemic — {label} (Å²) = %{{x:.4f}}<br>"
-            "1 − Hard lDDT-Cα = %{y:.4f}<br>"
-            "Cα Error (Å) = %{customdata[1]:.3f}<extra></extra>"
+            "1 − Hard lDDT-Cα (M×K mean) = %{y:.4f}<br>"
+            "Ground-truth Cα error (Å) = %{customdata[1]:.3f}"
+            "<extra></extra>"
         ),
     ))
     annotation = ""
@@ -3665,9 +4462,10 @@ _CALIBRATION_TABLE_ORDER = (
     ("TM Mean (SO(3))", "tm_mean", 4),
     ("TM Ens-Medoid (SO(3))", "tm_ens_medoid", 4),
     ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 4),
-    ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
-    ("Smooth lDDT-Cα (medoid)", "lddt_ca_smooth_medoid", 4),
-    ("RMSD (Å)", "rmsd_angstrom", 3),
+    ("Hard lDDT-Cα (mean over M×K draws)", "lddt_ca_hard_mean", 4),
+    ("Smooth lDDT-Cα (mean over member medoids)",
+     "lddt_ca_smooth_medoid", 4),
+    ("Mean RMSD over M×K draws (Å)", "rmsd_angstrom", 3),
     ("Mirror Flip Rate (%)", "prot_mirror_flip_rate_pct", 2),
     ("Global Aleatoric — Unbiased (Å²)",
      "global_aleatoric_unbiased", 4),
@@ -3683,15 +4481,15 @@ _CALIBRATION_TABLE_ORDER = (
     ("Local Epistemic — Plug-in (Å²)", "local_epistemic_plugin", 4),
     ("Local Total — Unbiased (Å²)", "local_total_unbiased", 4),
     ("Local Total — Plug-in (Å²)", "local_total_plugin", 4),
-    ("Epistemic Share — Unbiased (%)",
+    ("Global Epistemic Share — Unbiased (%)",
      "epistemic_fraction_global_unbiased_pct", 2),
-    ("Within-protein Spearman ρ (Epistemic vs Hard lDDT)",
+    ("Within-chain Spearman ρ (local epistemic vs 1 − Hard lDDT-Cα)",
      "within_spearman_epistemic_lddt", 4),
-    ("Within-protein Pearson r (Epistemic vs Hard lDDT)",
+    ("Within-chain Pearson r (local epistemic vs 1 − Hard lDDT-Cα)",
      "within_pearson_epistemic_lddt", 4),
-    ("Within-protein Spearman ρ (Epistemic vs Cα Error)",
+    ("Within-chain Spearman ρ (local epistemic vs Cα error)",
      "within_spearman_epistemic_ca", 4),
-    ("Within-protein Pearson r (Epistemic vs Cα Error)",
+    ("Within-chain Pearson r (local epistemic vs Cα error)",
      "within_pearson_epistemic_ca", 4),
 )
 
@@ -3754,25 +4552,28 @@ def write_calibration_protein_html(
          f"{_fmt(protein.get('tm_mean'), 3)} / "
          f"{_fmt(protein.get('tm_ens_medoid'), 3)} / "
          f"{_fmt(protein.get('tm_mirror_inv_mean'), 3)}"],
-        ["Hard lDDT-Cα (mean)",
+        ["Hard lDDT-Cα (mean over M×K draws)",
          _fmt(protein.get("lddt_ca_hard_mean"), 4)],
         ["Global Epistemic — Unbiased (Å²)",
          _fmt(protein.get("global_epistemic_unbiased"), 4)],
         ["Global Aleatoric — Unbiased (Å²)",
          _fmt(protein.get("global_aleatoric_unbiased"), 4)],
-        ["Epistemic Share (%)",
+        ["Global Epistemic Share — Unbiased (%)",
          _fmt(protein.get("epistemic_fraction_global_unbiased_pct"), 2)],
         ["Mirror Flip Rate (%)",
          _fmt(protein.get("prot_mirror_flip_rate_pct"), 2)],
-        ["Within-Protein ρ (Hard lDDT / Cα)",
-         f"{_fmt(protein.get('within_spearman_epistemic_lddt'), 3)} / "
-         f"{_fmt(protein.get('within_spearman_epistemic_ca'), 3)}"],
+        ["Within-chain ρ (local epistemic vs 1 − Hard lDDT-Cα)",
+         _fmt(protein.get("within_spearman_epistemic_lddt"), 3)],
+        ["Within-chain ρ (local epistemic vs Cα error)",
+         _fmt(protein.get("within_spearman_epistemic_ca"), 3)],
     ]
     headline = render_summary_table(
         "Headline Diagnostic Summary", ["Metric", "Value"],
         headline_rows, raw_html=True,
         note=("Unbiased variances are finite-K bias-corrected; within-"
-              "protein correlations are Spearman ρ per chain."))
+              "chain correlations are Spearman ρ across the residues of "
+              "this chain. Pooled and across-protein values are labelled "
+              "explicitly."))
 
     fig_3d = calibration_3d_figure(per_residue, label=label)
     fig_track = calibration_track_figure(per_residue, label=label)
@@ -3783,11 +4584,14 @@ def write_calibration_protein_html(
     cards = [
         render_figure_card(
             fig_3d, title="3D Error vs. Uncertainty Comparison",
-            note=("Same ensemble medoid geometry in both panels: left "
-                  "colored by true 1 − Hard lDDT-Cα, right by predicted "
-                  f"local epistemic variance ({label} estimator, Å²). "
-                  "Ground truth is the solid light-gray ghost aligned "
-                  "onto the ensemble medoid.")),
+            note=("Same consensus ensemble-medoid geometry in both "
+                  "panels: left colored by ground-truth "
+                  "1 − Hard lDDT-Cα averaged over all M×K draws per "
+                  "residue; right by predicted local epistemic variance "
+                  "(between-model, unbiased, Å²). Ground truth is the "
+                  "solid light-gray ghost aligned onto the ensemble "
+                  "medoid. Colors are ensemble-mean residuals, not the "
+                  "medoid's own lDDT.")),
     ]
     if per_residue.get("member_medoids") is not None:
         fig_structure = ensemble_structure_figure(
@@ -3810,27 +4614,30 @@ def write_calibration_protein_html(
     cards.extend([
         render_figure_card(
             fig_track, title="Synchronized 2-Row 1D Residue Track",
-            note=("Top: true 1 − Hard lDDT-Cα (left axis) and true Cα "
-                  "error in Å (right axis) along residue positions. "
-                  "Bottom: predicted local epistemic and aleatoric "
-                  f"variance in Å² ({label} estimator).")),
+            note=("Top: ground-truth 1 − Hard lDDT-Cα (left axis) and "
+                  "ground-truth Cα error in Å (right axis), both "
+                  "averaged over all M×K draws per residue. Bottom: "
+                  "predicted local epistemic and aleatoric variance in "
+                  f"Å² ({label} estimator).")),
         render_figure_card(
             fig_scatter, title="Per-Residue Calibration Scatter",
             note=("Per-residue local epistemic variance (Å², "
-                  f"{label} estimator) vs true 1 − Hard lDDT-Cα; "
-                  "annotation reports residue-level Spearman ρ and "
+                  f"{label} estimator) vs ground-truth "
+                  "1 − Hard lDDT-Cα (mean over M×K draws); annotation "
+                  "reports within-chain residue-level Spearman ρ and "
                   "Pearson r.")),
     ])
     full_rows = _calibration_rows(protein)
     full_table = render_summary_table(
         "Full Metric Dump (Plug-in + Unbiased)",
         ["Metric", "Value"], full_rows, raw_html=True,
-        note=("Smooth lDDT-Cα, neighbor-count diagnostics, and both "
-              "estimators are included in this auxiliary table."))
+        note=("Smooth lDDT-Cα, both estimators, and within-chain "
+              "correlations are included in this auxiliary table."))
     details = render_details(
         f"Auxiliary Diagnostics — Full Metric Dump ({len(full_rows)} "
         "metrics)",
         full_table, details_id="auxiliary")
+    glossary = render_glossary()
 
     context = subtitle
     if not context or context == display_title:
@@ -3838,9 +4645,10 @@ def write_calibration_protein_html(
     js_root = Path(js_dir) if js_dir is not None else path.parent
     js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
     page = render_html_page(
-        display_title, context, [], [headline, *cards, details],
+        display_title, context, [], [headline, *cards, details, glossary],
         plotly_js_src=js_src, back_link=back_link,
-        nav=[("auxiliary", "Auxiliary Diagnostics")],
+        nav=[("auxiliary", "Auxiliary Diagnostics"),
+             ("glossary", "Glossary")],
     )
     path.write_text(page, encoding="utf-8")
     return path

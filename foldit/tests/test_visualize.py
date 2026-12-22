@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from foldit.visualize import (
@@ -67,17 +69,19 @@ def test_protein_figure_and_html(tmp_path):
                               title="test")
     assert path.exists() and path.stat().st_size > 1000
     text = path.read_text(errors="ignore")
+    plain = re.sub(r"<[^>]+>", "", text)
     assert "plotly" in text.lower()
     assert "<table" in text
-    assert "TM Mean (SO(3))" in text
+    assert "TM Mean (SO(3))" in plain
     assert "plotly.min.js" in text
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
-    assert "Headline Summary" in text
-    assert "Full Metric Table" in text
-    assert "Per-Residue Profile" in text
-    assert "Residue Index" in text
-    assert "ground-truth Cα trace" in text
+    assert "Headline Summary" in plain
+    assert "Full Metric Table" in plain
+    assert "Per-Residue Profile" in plain
+    assert "Residue Index" in plain
+    assert "ground-truth Cα trace" in plain
+    assert 'class="tip"' in text and "glossary-group" in text
     assert "<h1>test</h1>" in text
     assert '<p class="sub">Per-protein diagnostic view</p>' in text
 
@@ -115,10 +119,11 @@ def test_protein_figure_truth_free_mode(tmp_path):
         tmp_path / "p.html", coords, None, mask, rmsf=rmsf, medoid=1,
         title="truth-free", plotly_js="directory")
     text = path.read_text(errors="ignore")
+    plain = re.sub(r"<[^>]+>", "", text)
     assert "<table" in text
-    assert "Headline Summary" in text
+    assert "Headline Summary" in plain
     assert "truth-free" in text
-    assert "Per-Residue Profile — Ensemble RMSF" in text
+    assert "Per-Residue Profile — Ensemble RMSF" in plain
     assert '<details class="aux"' in text
 
 
@@ -149,4 +154,15 @@ def test_render_summary_table_and_page_escape_html():
     assert 'class="page"' in page
     assert "max-width: 1240px" in page
     assert "kpi-grid" in page
-    assert "<script" not in page
+    assert "Plotly.newPlot" not in page
+    assert "tip-popup" in page
+
+
+def test_tooltip_and_glossary_rendering():
+    table = render_summary_table(
+        "T", ["Metric", "Value"],
+        [["TM Mean (SO(3))", "0.5"]], note="Hard lDDT-Cα")
+    assert 'class="tip"' in table
+    assert 'data-tip=' in table
+    assert "Hard lDDT-Cα" in table
+    assert "TM Mean (SO(3))" in table.replace("</span>", "")

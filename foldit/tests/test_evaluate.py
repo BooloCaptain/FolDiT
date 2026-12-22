@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import numpy as np
 import torch
@@ -118,16 +119,19 @@ def test_run_report_from_dir_offline(tmp_path, monkeypatch):
     pages = list((out / "proteins").glob("*.html"))
     assert len(pages) == 1
     text = pages[0].read_text(errors="ignore")
+    plain = re.sub(r"<[^>]+>", "", text)
     assert "<table" in text
-    assert "Hard lDDT-Cα" in text
+    assert "Hard lDDT-Cα" in plain
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
-    assert "Headline Summary" in text
-    assert "Full Metric Table" in text
+    assert "Headline Summary" in plain
+    assert "Full Metric Table" in plain
     assert '<p class="sub">Evaluation · split=valid' in text
     assert "<h1>protX-1 · Chain A (L = 24)</h1>" in text
+    assert 'class="tip"' in text and "glossary-group" in text
     report_text = report.read_text(errors="ignore")
-    assert "Hard lDDT-Cα (mean)" in report_text
+    report_plain = re.sub(r"<[^>]+>", "", report_text)
+    assert "Hard lDDT-Cα (mean over K draws)" in report_plain
     assert "lddt_ca_smooth_medoid" not in report_text
     assert "max-width: 1240px" in report_text
     assert '<details class="aux"' in report_text

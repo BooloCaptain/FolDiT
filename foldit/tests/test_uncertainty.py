@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from types import SimpleNamespace
 
@@ -224,14 +225,16 @@ def test_write_uncertainty_html_split_cards(tmp_path) -> None:
         member_medoids=x[:, 0], all_draws=x.reshape(-1, 4, 3),
         ens_medoid_index=0, plotly_js="directory")
     text = path.read_text(errors="ignore")
+    plain = re.sub(r"<[^>]+>", "", text)
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
-    assert "Ensemble Structure Spread" in text
-    assert "Residue Index" in text
-    assert "3D Local Variance Backbones" in text
-    assert "Pairwise Distance Variance Matrices" in text
-    assert "Per-Residue Uncertainty Profile" in text
-    assert "Headline Summary" in text
+    assert "Ensemble Structure Spread" in plain
+    assert "Residue Index" in plain
+    assert "3D Local Variance Backbones" in plain
+    assert "Pairwise Distance Variance Matrices" in plain
+    assert "Per-Residue Uncertainty Profile" in plain
+    assert "Headline Summary" in plain
+    assert 'class="tip"' in text and "glossary-group" in text
     assert text.count("Plotly.newPlot") == 4
     assert '<h1>3i35-1 · Chain A (L = 4)</h1>' in text
     assert '<p class="sub">Ensemble UQ' in text
