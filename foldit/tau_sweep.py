@@ -103,6 +103,24 @@ def _infer_sampler_tau(run_dir: Path) -> tuple[str, float]:
     return sampler, tau
 
 
+def _ensemble_summary_path(run_dir: Path) -> Path | None:
+    for candidate in (
+        run_dir / "ensemble_summary.json",
+        run_dir / "ensemble_report" / "ensemble_summary.json",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _is_condition_dir(path: Path) -> bool:
+    if not path.is_dir() or _ensemble_summary_path(path) is None:
+        return False
+    return (
+        path / "calibration_report" / "calibration_summary.json"
+    ).is_file()
+
+
 def discover_conditions(runs: Sequence[Path | str]) -> list[Path]:
     """Discover completed condition directories from a root or list."""
     dirs: list[Path] = []
@@ -111,13 +129,12 @@ def discover_conditions(runs: Sequence[Path | str]) -> list[Path]:
         run_path = Path(run)
         if not run_path.is_dir():
             raise ValueError(f"Missing run directory: {run_path}")
-        if (run_path / "ensemble_summary.json").is_file():
+        if _is_condition_dir(run_path):
             candidates = [run_path]
         else:
             candidates = sorted(
                 p for p in run_path.iterdir()
-                if p.is_dir()
-                and (p / "ensemble_summary.json").is_file()
+                if _is_condition_dir(p)
             )
         for cand in candidates:
             resolved = cand.resolve()
@@ -133,8 +150,8 @@ def discover_conditions(runs: Sequence[Path | str]) -> list[Path]:
 def load_condition(run_dir: Path) -> dict[str, Any]:
     """Load condition metadata and validate required analysis artifacts."""
     run_dir = Path(run_dir)
-    ens_path = run_dir / "ensemble_summary.json"
-    if not ens_path.is_file():
+    ens_path = _ensemble_summary_path(run_dir)
+    if ens_path is None:
         raise ValueError(f"Missing ensemble_summary.json in {run_dir}")
     ens = _read_json(ens_path)
     cal_dir = run_dir / "calibration_report"
