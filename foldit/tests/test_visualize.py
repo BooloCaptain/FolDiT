@@ -29,23 +29,30 @@ def test_protein_figure_and_html(tmp_path):
     coords = np.stack([true + 0.2 * rng.randn(40, 3) for _ in range(4)])
     lddt = np.clip(rng.rand(4, 40), 0.0, 1.0)
     rmsf = rng.rand(40).astype(np.float32) * 2.0
-    fig = protein_figure(coords, true, mask, lddt=lddt, rmsf=rmsf,
-                         medoid=1, title="test")
+    fig = protein_figure(coords, true, mask, lddt=lddt, lddt_hard=lddt,
+                         rmsf=rmsf, medoid=1, title="test")
     assert len(fig.data) > 0
     assert fig.layout.title.text == "test"
     menus = fig.layout.updatemenus
     assert menus and len(menus) == 1
     labels = [b.label for b in menus[0].buttons]
-    assert any("lDDT" in l for l in labels)
-    assert any("error" in l for l in labels)
-    assert any("RMSF" in l for l in labels)
+    assert labels == [
+        "Plain", "Hard lDDT-Cα", "Cα Error (Å)", "RMSF (Å)"]
     assert len([b.args[0]["visible"] for b in menus[0].buttons]) == 4
-    assert "TM mean" in fig.layout.annotations[0].text
+    texts = [annotation.text for annotation in fig.layout.annotations]
+    assert texts == [
+        "Ground Truth vs. Medoid",
+        "All K Samples (K=4)",
+    ]
+    assert not any("TM mean" in text for text in texts)
+    assert fig.layout.height == 560
     assert fig.layout.title.xref == "paper"
     assert fig.layout.title.xanchor == "left"
     lddt_tr = next(t for t in fig.data if t.name == "lddt")
     assert lddt_tr.marker.colorbar.orientation == "h"
     assert lddt_tr.marker.colorbar.title.side == "top"
+    assert lddt_tr.marker.colorbar.y == -0.06
+    assert lddt_tr.marker.colorbar.len == 0.38
     assert np.corrcoef(lddt_tr.marker.size, lddt[1])[0, 1] < -0.99
     for name in ("error", "rmsf"):
         tr = next(t for t in fig.data if t.name == name)
@@ -61,6 +68,12 @@ def test_protein_figure_and_html(tmp_path):
     assert "<table" in text
     assert "TM Mean (SO(3))" in text
     assert "plotly.min.js" in text
+    assert "max-width: 1240px" in text
+    assert '<details class="aux"' in text
+    assert "Headline Summary" in text
+    assert "Full Metric Table" in text
+    assert "<h1>test</h1>" in text
+    assert '<p class="sub">Per-protein diagnostic view</p>' in text
 
 
 def test_plotlyjs_directory_mode_is_compact(tmp_path):
@@ -89,15 +102,16 @@ def test_protein_figure_truth_free_mode(tmp_path):
     rmsf = rng.rand(30).astype(np.float32)
     fig = protein_figure(coords, None, mask, rmsf=rmsf, medoid=1)
     labels = [b.label for b in fig.layout.updatemenus[0].buttons]
-    assert labels == ["Plain", "Ensemble RMSF (Å)"]
+    assert labels == ["Plain", "RMSF (Å)"]
     assert all("lDDT" not in label for label in labels)
     path = write_protein_html(
         tmp_path / "p.html", coords, None, mask, rmsf=rmsf, medoid=1,
         title="truth-free", plotly_js="directory")
     text = path.read_text(errors="ignore")
     assert "<table" in text
-    assert "Protein summary" in text
+    assert "Headline Summary" in text
     assert "truth-free" in text
+    assert '<details class="aux"' in text
 
 
 def test_protein_figure_prefers_hard_lddt():
@@ -110,7 +124,8 @@ def test_protein_figure_prefers_hard_lddt():
     assert np.allclose(trace.marker.color, 0.5)
     labels = [b.label for b in fig.layout.updatemenus[0].buttons]
     assert any("Hard lDDT" in label for label in labels)
-    assert any("Smooth lDDT" in label for label in labels)
+    assert not any("Smooth lDDT" in label for label in labels)
+    assert not any(t.name == "lddt_smooth" for t in fig.data)
 
 
 def test_render_summary_table_and_page_escape_html():
@@ -118,8 +133,11 @@ def test_render_summary_table_and_page_escape_html():
         "T", ["Metric", "Value"], [["<b>x</b>", "1.5"]], note="n")
     assert "&lt;b&gt;x&lt;/b&gt;" in table
     assert 'class="num"' in table
+    assert 'class="table-wrap"' in table
     page = render_html_page(
         "Title", "sub", [("A", "1", "hint")], [table])
     assert page.startswith("<!DOCTYPE html>")
+    assert 'class="page"' in page
+    assert "max-width: 1240px" in page
     assert "kpi-grid" in page
     assert "<script" not in page

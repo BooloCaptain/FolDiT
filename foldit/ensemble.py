@@ -359,33 +359,41 @@ def _select_plot_indices(
     if plots >= n:
         return list(range(n))
 
-    def arg_best(key: str, largest: bool) -> int | None:
+    from .visualize import select_indices
+
+    chosen: list[int] = []
+    per_group = max(1, int(plots) // 3)
+
+    def add_by_key(key: str, largest: bool, count: int) -> None:
         values = np.array([
             float(record.get(key, np.nan)) for record in records
         ], dtype=np.float64)
         finite = np.isfinite(values)
         if not finite.any():
-            return None
+            return
         masked = np.where(
             finite, values, -np.inf if largest else np.inf)
-        return int(np.argmax(masked) if largest else np.argmin(masked))
+        order = (
+            np.argsort(-masked) if largest else np.argsort(masked)
+        )
+        added = 0
+        for idx in order:
+            idx_int = int(idx)
+            if idx_int in chosen:
+                continue
+            chosen.append(idx_int)
+            added += 1
+            if added >= count:
+                break
 
-    chosen: list[int] = []
-    for key, largest in (
-        ("epistemic_global_unbiased", True),
-        ("aleatoric_global_unbiased", True),
-        ("total_global_unbiased", False),
-    ):
-        idx = arg_best(key, largest)
-        if idx is not None and idx not in chosen:
-            chosen.append(idx)
-    from .visualize import select_indices
-
+    add_by_key("epistemic_global_unbiased", True, per_group)
+    add_by_key("aleatoric_global_unbiased", True, per_group)
+    add_by_key("total_global_unbiased", False, per_group)
     for idx in select_indices(n, plots):
         if len(chosen) >= plots:
             break
         if idx not in chosen:
-            chosen.append(idx)
+            chosen.append(int(idx))
     for idx in range(n):
         if len(chosen) >= plots:
             break
@@ -440,6 +448,7 @@ def analyze(
     n_models = len(path_list)
     K = int(archives[0]["coords"].shape[1])
     keys = list(models[0].keys())
+    source_root = path_list[0].parent.parent
     per_protein: list[dict[str, Any]] = []
     consensus_rows: list[dict[str, float]] = []
     payloads: dict[int, dict[str, Any]] = {}
@@ -462,11 +471,31 @@ def analyze(
                 raise ValueError(
                     f"Different masks or reference crops for {key} in {path}"
                 )
-        scores = decompose_uncertainty(np.stack(draws), cutoff)
-        npz_path = out / f"protein_{i:04d}.npz"
-        if not report_only or not npz_path.exists():
+        source_npz = source_root / f"protein_{i:04d}.npz"
+        out_npz = out / f"protein_{i:04d}.npz"
+        scores = None
+        if report_only:
+            reuse = (
+                source_npz if source_npz.is_file()
+                else (out_npz if out_npz.is_file() else None)
+            )
+            if reuse is not None:
+                with np.load(reuse) as data:
+                    skip = {
+                        "file_id", "chain", "residue_index", "cutoff",
+                        "example",
+                    }
+                    loaded_scores = {
+                        name: np.asarray(data[name])
+                        for name in data.files if name not in skip
+                    }
+                if "within_unbiased" in loaded_scores:
+                    scores = loaded_scores
+        if scores is None:
+            scores = decompose_uncertainty(np.stack(draws), cutoff)
+        if not report_only:
             np.savez_compressed(
-                npz_path,
+                out_npz,
                 file_id=key[0],
                 chain=key[1],
                 residue_index=indices,
@@ -504,13 +533,20 @@ def analyze(
             payload = payloads[i]
             record = payload["record"]
             name = f"protein_{i:04d}_uncertainty.html"
+            identity = (
+                f"{Path(str(record['id'])).stem} · Chain "
+                f"{record['chain']} (L = {int(record['length'])})"
+            )
             write_uncertainty_html(
                 proteins_dir / name,
                 payload["xyz"],
                 payload["indices"],
                 payload["scores"],
-                title=(f"{record['id']} chain {record['chain']} "
-                       f"— M={n_models} K={K}"),
+                title=identity,
+                subtitle=(
+                    f"Ensemble UQ · M={n_models}, K={K} · "
+                    "Unbiased estimator"
+                ),
                 estimator="auto",
                 metrics=record,
                 cutoff=cutoff,
@@ -560,6 +596,20 @@ def analyze(
         _member_record(path, j, manifest_meta)
         for j, path in enumerate(path_list)
     ]
+    for j, archive in enumerate(archives):
+        hard = archive.get("lddt_hard")
+        if hard is None:
+            continue
+        values = []
+        for row in range(len(archive["ids"])):
+            valid = np.asarray(archive["valid"][row]) > 0
+            if not valid.any():
+                continue
+            arr = np.asarray(hard[row], dtype=np.float64)
+            values.append(float(np.nanmean(arr[:, valid])))
+        if values and member_records[j].get("lddt_ca_hard_mean") is None:
+            member_records[j]["lddt_ca_hard_mean"] = float(
+                np.mean(values))
     summary = {
         "format": "foldit-ensemble-report-v1",
         "created_at": datetime.now(timezone.utc).isoformat(

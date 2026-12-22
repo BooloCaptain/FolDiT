@@ -1,0 +1,3161 @@
+"""Refined HTML report pages: shared layout, figures, and report builders."""
+
+from __future__ import annotations
+
+import html
+import math
+from pathlib import Path
+from typing import Any, List, Mapping, Sequence
+
+import numpy as np
+
+from .metrics import calculate_tm_score, kabsch_align, rmsd_after_alignment
+from .schema import normalize_metrics
+
+
+_PAGE_CSS = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 32px 64px; background: #f6f7f9;
+  color: #1c2430; font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+.page { max-width: 1240px; margin: 0 auto; }
+h1 { font-size: 26px; margin: 0 0 4px; }
+h2 { font-size: 19px; margin: 30px 0 12px; padding-top: 6px;
+  border-top: 1px solid #e2e6ec; }
+h3 { margin: 0 0 10px; font-size: 15px; }
+.sub { color: #5b6675; margin: 0 0 16px; }
+.jump-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 16px; }
+.jump-nav a { display: inline-block; padding: 4px 10px; border-radius: 999px;
+  background: #eef2f7; color: #1b5fbe; text-decoration: none; font-size: 12px; }
+.kpi-grid { display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px; margin: 12px 0 6px; }
+.kpi { background: #fff; border: 1px solid #e2e6ec; border-radius: 10px;
+  padding: 10px 14px; min-width: 0; }
+.kpi .label { font-size: 11px; letter-spacing: .03em;
+  color: #6b7684; }
+.kpi .value { font-size: 20px; font-weight: 600; }
+.kpi .hint { font-size: 11px; color: #8b95a3; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px; align-items: start; }
+.grid-2 > * { min-width: 0; }
+.grid-2 > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.card { background: #fff; border: 1px solid #e2e6ec; border-radius: 10px;
+  padding: 16px 18px; margin: 14px 0; overflow-x: auto; }
+.grid-2 > .card { margin: 0; }
+.card h3 { margin: 0 0 10px; font-size: 15px; }
+.fig { margin: 8px 0; }
+.grid-2 > .fig { margin: 0; }
+.table-wrap { overflow-x: auto; max-height: 520px; overflow-y: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { padding: 5px 10px; border-bottom: 1px solid #eceff3; }
+th { text-align: left; background: #f2f4f7; font-weight: 600;
+  white-space: nowrap; position: sticky; top: 0; z-index: 1; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr:nth-child(even) td { background: #fafbfc; }
+.note { color: #6b7684; font-size: 12px; margin-top: 8px; }
+a { color: #1b5fbe; }
+.back { margin-bottom: 12px; display: inline-block; }
+details.aux { background: #fff; border: 1px solid #e2e6ec; border-radius: 10px;
+  margin: 18px 0; }
+details.aux > summary { cursor: pointer; list-style: none; padding: 12px 16px;
+  font-weight: 600; color: #1c2430; display: flex; align-items: center;
+  gap: 8px; }
+details.aux > summary::-webkit-details-marker { display: none; }
+details.aux > summary::before { content: "▸"; color: #6b7684;
+  transition: transform .15s ease; }
+details.aux[open] > summary::before { transform: rotate(90deg); }
+details.aux > .aux-body { padding: 0 16px 16px; }
+@media (max-width: 900px) {
+  body { padding: 16px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .grid-2 > :last-child:nth-child(odd) { grid-column: auto; }
+}
+"""
+
+
+def resolve_plotlyjs(
+    output_dir: Path, mode: str = "directory", *, depth: int = 0
+) -> str | bool:
+    """Prepare offline Plotly JS for a report directory."""
+    if mode == "inline":
+        return True
+    if mode == "cdn":
+        return "cdn"
+    if mode != "directory":
+        raise ValueError(f"Unknown plotly_js mode: {mode!r}")
+    from plotly.offline import get_plotlyjs
+
+    target = Path(output_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    js_path = target / "plotly.min.js"
+    if not js_path.exists():
+        js_path.write_text(get_plotlyjs(), encoding="utf-8")
+    return "/".join([".."] * int(depth) + ["plotly.min.js"])
+
+
+def _is_numeric_cell(value: str) -> bool:
+    text = (
+        value.strip().replace(",", "").replace("±", "").replace("%", "")
+        .replace("/", " ")
+    )
+    parts = text.split()
+    if not parts:
+        return False
+    for part in parts:
+        try:
+            float(part)
+        except ValueError:
+            return False
+    return True
+
+
+def _fmt(value: Any, digits: int = 4) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if not np.isfinite(number):
+        return "—"
+    return f"{number:.{digits}f}"
+
+
+def _mean_text(values: Any, digits: int = 4) -> str:
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if not finite.size:
+        return "—"
+    return f"{finite.mean():.{digits}f}"
+
+
+def _metric_value(record: Mapping[str, Any], *keys: str) -> float:
+    for key in keys:
+        if key in record and record[key] is not None:
+            try:
+                value = float(record[key])
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(value):
+                return value
+    return float("nan")
+
+
+def _normalized(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not record:
+        return {}
+    return normalize_metrics(dict(record))
+
+
+def _protein_identity(protein_id: Any, chain: Any, length: Any) -> str:
+    raw = str(protein_id or "protein")
+    stem = Path(raw).stem
+    return f"{stem} · Chain {chain} (L = {int(length)})"
+
+
+def render_summary_table(
+    title: str,
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    note: str = "",
+    raw_html: bool = False,
+) -> str:
+    """Render a titled card with a scrollable, sticky-header table."""
+    head = "".join(f"<th>{html.escape(str(h))}</th>" for h in headers)
+    body: List[str] = []
+    for row in rows:
+        cells = []
+        for cell in row:
+            text = str(cell)
+            if raw_html:
+                cells.append(f'<td class="num">{text}</td>'
+                             if _is_numeric_cell(text) else f"<td>{text}</td>")
+            else:
+                escaped = html.escape(text)
+                cells.append(
+                    f'<td class="num">{escaped}</td>'
+                    if _is_numeric_cell(text) else f"<td>{escaped}</td>")
+        body.append("<tr>" + "".join(cells) + "</tr>")
+    note_html = f'<div class="note">{note}</div>' if note else ""
+    title_html = f"<h3>{html.escape(title)}</h3>" if title else ""
+    return (
+        f'<div class="card">{title_html}<div class="table-wrap">'
+        f"<table><thead><tr>{head}</tr></thead>"
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+        f"{note_html}</div>"
+    )
+
+
+def render_html_page(
+    title: str,
+    subtitle: str,
+    kpis: Sequence[tuple[str, str, str]],
+    sections: Sequence[str],
+    *,
+    plotly_js_src: str | bool | None = None,
+    back_link: tuple[str, str] | None = None,
+    nav: Sequence[tuple[str, str]] | None = None,
+) -> str:
+    """Assemble a standalone report page inside a constrained container."""
+    kpi_html = "".join(
+        "<div class=\"kpi\">"
+        f'<div class="label">{html.escape(str(label))}</div>'
+        f'<div class="value">{html.escape(str(value))}</div>'
+        + (
+            f'<div class="hint">{html.escape(str(hint))}</div>'
+            if hint else ""
+        )
+        + "</div>"
+        for label, value, hint in kpis
+    )
+    if plotly_js_src is True:
+        from plotly.offline import get_plotlyjs
+
+        js_tag = f"<script>{get_plotlyjs()}</script>"
+    elif isinstance(plotly_js_src, str):
+        js_tag = f'<script src="{html.escape(plotly_js_src)}"></script>'
+    else:
+        js_tag = ""
+    back_html = ""
+    if back_link:
+        href, label = back_link
+        text = label or "Back"
+        back_html = (
+            f'<a class="back" href="{html.escape(str(href))}">'
+            f"&larr; {html.escape(str(text))}</a>"
+        )
+    nav_html = ""
+    if nav:
+        links = "".join(
+            f'<a href="#{html.escape(str(anchor))}">'
+            f"{html.escape(str(label))}</a>"
+            for anchor, label in nav
+        )
+        nav_html = f'<nav class="jump-nav">{links}</nav>'
+    body = "\n".join(sections)
+    kpi_block = (
+        f'<div class="kpi-grid">{kpi_html}</div>' if kpi_html else ""
+    )
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, '
+        'initial-scale=1">'
+        f"<title>{html.escape(title)}</title>"
+        f"<style>{_PAGE_CSS}</style>{js_tag}</head><body>"
+        '<div class="page">'
+        f"{back_html}<h1>{html.escape(title)}</h1>"
+        f'<p class="sub">{subtitle}</p>'
+        f"{nav_html}{kpi_block}{body}</div></body></html>"
+    )
+
+
+def render_section(section_id: str, title: str, content: str) -> str:
+    """Render a top-level h2 section with an anchor id."""
+    return (
+        f'<section id="{html.escape(section_id)}">'
+        f"<h2>{html.escape(title)}</h2>{content}</section>"
+    )
+
+
+def render_details(
+    summary: str, body: str, *, details_id: str | None = None
+) -> str:
+    """Render a collapsed auxiliary disclosures block."""
+    id_attr = (
+        f' id="{html.escape(details_id)}"' if details_id else ""
+    )
+    return (
+        f'<details class="aux"{id_attr}>'
+        f"<summary>{summary}</summary>"
+        f'<div class="aux-body">{body}</div></details>'
+    )
+
+
+def _figure_html(fig) -> str:
+    return fig.to_html(
+        include_plotlyjs=False,
+        full_html=False,
+        config={"displaylogo": False},
+    )
+
+
+def render_figure_card(
+    fig, *, title: str = "", note: str = ""
+) -> str:
+    """Render a Plotly figure inside a titled card."""
+    if title:
+        fig.update_layout(title_text="")
+    heading = f"<h3>{html.escape(title)}</h3>" if title else ""
+    note_html = f'<div class="note">{html.escape(note)}</div>' if note else ""
+    return (
+        f'<div class="card fig">{heading}'
+        f"{_figure_html(fig)}{note_html}</div>"
+    )
+
+
+def _grid(items: Sequence[str], cls: str = "grid-2") -> str:
+    return f'<div class="{cls}">' + "".join(items) + "</div>"
+
+
+def _fig_grid(items: Sequence[tuple[Any, str]]) -> str:
+    return _grid([
+        render_figure_card(fig, title=title) for fig, title in items
+    ])
+
+
+def _add_chain(
+    fig,
+    xyz,
+    valid,
+    col,
+    *,
+    name="",
+    color="lightgray",
+    width=3,
+    marker_size=4,
+    values=None,
+    value_sizes=None,
+    colorscale="Viridis",
+    value_range=(0.0, 1.0),
+    cbar_title="",
+    cbar_x=0.24,
+    cbar_y=-0.06,
+    cbar_len=0.38,
+    opacity=1.0,
+    show_legend=True,
+    show_colorbar=True,
+    legendgroup=None,
+    mode="lines+markers",
+) -> List[int]:
+    import plotly.graph_objects as go
+
+    added: List[int] = []
+    for n, run in enumerate(_segments(valid)):
+        pts = xyz[run]
+        if values is not None:
+            sizes = (
+                np.full(len(xyz), float(marker_size))
+                if value_sizes is None else value_sizes
+            )
+            marker = dict(
+                size=sizes[run], color=values[run],
+                colorscale=colorscale, cmin=value_range[0],
+                cmax=value_range[1],
+                showscale=(n == 0 and show_colorbar),
+                colorbar=dict(
+                    title=dict(text=cbar_title, side="top"),
+                    orientation="h", x=cbar_x, xanchor="center",
+                    y=cbar_y, yanchor="top", len=cbar_len, thickness=12,
+                    thicknessmode="pixels"))
+        else:
+            marker = dict(size=marker_size, color=color)
+        fig.add_trace(go.Scatter3d(
+            x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
+            mode=mode,
+            line=dict(color=color, width=width),
+            marker=marker,
+            name=name,
+            legendgroup=legendgroup or name,
+            showlegend=(
+                n == 0 and bool(name) and show_legend and mode != "markers"
+            ),
+            opacity=opacity,
+        ), row=1, col=col)
+        added.append(len(fig.data) - 1)
+    return added
+
+
+def _segments(mask: np.ndarray):
+    idx = np.flatnonzero(mask)
+    if not len(idx):
+        return []
+    splits = np.flatnonzero(np.diff(idx) > 1) + 1
+    return np.split(idx, splits)
+
+
+def _finite_max(values: Any) -> float:
+    if values is None:
+        return 1e-10
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    return float(finite.max()) if finite.size else 1e-10
+
+
+def _resolve_estimator(
+    scores: Mapping[str, np.ndarray], estimator: str = "auto"
+) -> str:
+    has_unbiased = False
+    for key in (
+        "local_within_unbiased", "local_between_unbiased",
+        "within_unbiased", "between_unbiased", "local_total_unbiased",
+        "total_unbiased",
+    ):
+        if key in scores:
+            arr = np.asarray(scores[key], dtype=np.float64)
+            if np.isfinite(arr).any():
+                has_unbiased = True
+                break
+    if estimator == "auto":
+        return "unbiased" if has_unbiased else "plugin"
+    if estimator not in ("unbiased", "plugin"):
+        raise ValueError(f"Unknown estimator: {estimator!r}")
+    if estimator == "unbiased" and not has_unbiased:
+        return "plugin"
+    return estimator
+
+
+def _score_fields(
+    scores: Mapping[str, np.ndarray], resolved: str
+) -> dict[str, Any]:
+    suffix = "_unbiased" if resolved == "unbiased" else ""
+    fields: dict[str, Any] = {}
+    for base in (
+        "within", "between", "total", "local_within", "local_between",
+        "local_total",
+    ):
+        key = f"{base}{suffix}"
+        fields[base] = (
+            np.asarray(scores[key], dtype=np.float64)
+            if key in scores else None
+        )
+    if (
+        fields["local_total"] is None
+        and fields["local_within"] is not None
+        and fields["local_between"] is not None
+    ):
+        fields["local_total"] = (
+            fields["local_within"] + fields["local_between"])
+    if (
+        fields["total"] is None
+        and fields["within"] is not None
+        and fields["between"] is not None
+    ):
+        fields["total"] = fields["within"] + fields["between"]
+    return fields
+
+
+_ESTIMATOR_LABEL = {"unbiased": "Unbiased", "plugin": "Plug-in"}
+
+
+def _offdiag_mean(matrix: Any) -> float:
+    if matrix is None:
+        return float("nan")
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2:
+        return float("nan")
+    rows, cols = np.triu_indices(arr.shape[0], k=1)
+    vals = arr[rows, cols]
+    vals = vals[np.isfinite(vals)]
+    return float(vals.mean()) if vals.size else float("nan")
+
+
+def _nanmean_or_nan(values: Any) -> float:
+    if values is None:
+        return float("nan")
+    arr = np.asarray(values, dtype=np.float64)
+    vals = arr[np.isfinite(arr)]
+    return float(vals.mean()) if vals.size else float("nan")
+
+
+def _histogram_figure(
+    values, *, title: str = "", xaxis_title: str, nbins: int = 30,
+    height: int = 340, color: str = "#2b6cb0",
+):
+    import plotly.graph_objects as go
+
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    fig = go.Figure(go.Histogram(
+        x=arr, nbinsx=nbins, marker_color=color))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=58, r=18, t=48, b=48),
+        paper_bgcolor="white", showlegend=False,
+        xaxis_title=xaxis_title,
+    )
+    return fig
+
+
+def _scatter_figure(
+    x, y, *, title: str = "", xaxis_title: str, yaxis_title: str,
+    priority_mask=None, priority_label: str = "flagged",
+    marker_label: str = "proteins", height: int = 340,
+    log_x: bool = False, log_y: bool = False, diagonal: bool = False,
+    color: str = "#4a7fb5",
+):
+    import plotly.graph_objects as go
+
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    keep = np.isfinite(x) & np.isfinite(y)
+    if log_x:
+        keep &= x > 0
+    if log_y:
+        keep &= y > 0
+    fig = go.Figure()
+    if priority_mask is not None:
+        pm = np.asarray(priority_mask, dtype=bool) & keep
+        fig.add_trace(go.Scatter(
+            x=x[keep & ~pm], y=y[keep & ~pm], mode="markers",
+            name="proper-fold",
+            marker=dict(size=6, color=color, opacity=0.75)))
+        fig.add_trace(go.Scatter(
+            x=x[pm], y=y[pm], mode="markers", name=priority_label,
+            marker=dict(size=8, color="#c0392b", symbol="diamond")))
+    else:
+        fig.add_trace(go.Scatter(
+            x=x[keep], y=y[keep], mode="markers", name=marker_label,
+            marker=dict(size=6, color=color, opacity=0.75)))
+    if diagonal and keep.any():
+        xs = np.concatenate([x[keep], y[keep]])
+        lo = float(xs.min())
+        hi = float(xs.max())
+        if log_x or log_y:
+            positive = xs[xs > 0]
+            if positive.size:
+                lo, hi = float(positive.min()), float(positive.max())
+        if lo == hi:
+            lo, hi = lo * 0.9, hi * 1.1
+        fig.add_trace(go.Scatter(
+            x=[lo, hi], y=[lo, hi], mode="lines", name="y = x",
+            line=dict(color="#8b95a3", width=1.5, dash="dash")))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=60, r=18, t=48, b=52),
+        paper_bgcolor="white",
+        xaxis_title=xaxis_title, yaxis_title=yaxis_title,
+        legend=dict(orientation="h", yanchor="bottom", y=1.0,
+                    xanchor="right", x=1.0),
+    )
+    if log_x:
+        fig.update_xaxes(type="log", dtick=1)
+    if log_y:
+        fig.update_yaxes(type="log", dtick=1)
+    return fig
+
+
+_PROTEIN_TABLE_ORDER = (
+    ("Protein ID", "id", None),
+    ("Chain", "chain", None),
+    ("Valid Length", "length", None),
+    ("K", "K", None),
+    ("Medoid Index", "medoid", None),
+    ("TM Mean (SO(3))", "tm_mean", 3),
+    ("TM Medoid (SO(3))", "tm_medoid", 3),
+    ("TM Oracle (SO(3))", "tm_oracle", 3),
+    ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 3),
+    ("Hard lDDT-Cα (medoid)", "lddt_ca_hard_medoid", 4),
+    ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
+    ("Smooth lDDT-Cα (medoid, sigmoid)", "lddt_ca_smooth_medoid", 4),
+    ("RMSD Medoid (Å)", "rmsd_medoid_angstrom", 3),
+    ("GDT-TS", "gdt_ts", 3),
+    ("Bond Length Error (Å)", "bond_len_err_angstrom", 4),
+    ("Steric Clash Excess (Å/res)", "clash_excess_per_res_angstrom", 4),
+    ("Chirality Right (%)", "chirality_right_pct", 2),
+    ("Mirror Flip (%)", "mirror_flip_pct", 2),
+    ("Mean Cα RMSF (Å)", "rmsf_mean_angstrom", 4),
+    ("Mean Pairwise Dist σ (Å)", "pairwise_dist_std_mean_angstrom", 4),
+    ("Checkpoint", "checkpoint", None),
+)
+
+
+def _protein_metric_rows(
+    source: Mapping[str, Any],
+) -> List[tuple[str, str]]:
+    rows: List[tuple[str, str]] = []
+    for label, key, digits in _PROTEIN_TABLE_ORDER:
+        if key not in source or source[key] is None:
+            continue
+        value = source[key]
+        text = str(value) if digits is None else _fmt(value, digits)
+        rows.append((label, text))
+    return rows
+
+
+def protein_figure(
+    coords, true=None, valid=None, *, lddt=None, lddt_hard=None,
+    rmsf=None, medoid=0, title="",
+):
+    """Build a 1x2 3D structure figure with clean subplot titles."""
+    from plotly.colors import qualitative
+    from plotly.subplots import make_subplots
+
+    coords = np.asarray(coords, dtype=np.float32)
+    valid = (
+        np.asarray(valid) > 0 if valid is not None
+        else np.ones(coords.shape[1], dtype=bool)
+    )
+    K = int(coords.shape[0])
+    medoid = int(np.clip(medoid, 0, K - 1))
+    true_arr = None
+    if true is not None:
+        candidate = np.asarray(true, dtype=np.float32)
+        if candidate.shape == (coords.shape[1], 3):
+            t_values = candidate[valid]
+            if t_values.size and np.isfinite(t_values).all():
+                true_arr = candidate
+    has_gt = true_arr is not None
+
+    aligned = np.zeros_like(coords)
+    tms = None
+    if has_gt:
+        t_valid = true_arr[valid]
+        tms = np.zeros(K, dtype=np.float32)
+        for k in range(K):
+            aligned[k, valid] = kabsch_align(t_valid, coords[k, valid])
+            tms[k] = calculate_tm_score(aligned[k, valid], t_valid)
+        true_m = np.where(
+            valid[:, None], true_arr, 0.0).astype(np.float32)
+    else:
+        reference = coords[medoid][valid]
+        for k in range(K):
+            aligned[k, valid] = kabsch_align(reference, coords[k, valid])
+        true_m = None
+
+    panels = [
+        "Ground Truth vs. Medoid" if has_gt else "Prediction (Medoid)"
+    ]
+    if K > 1:
+        panels.append(f"All K Samples (K={K})")
+    fig = make_subplots(
+        rows=1, cols=len(panels),
+        specs=[[{"type": "scene"}] * len(panels)],
+        subplot_titles=panels, horizontal_spacing=0.03,
+    )
+    cbar_x = 0.24 if K > 1 else 0.5
+
+    if has_gt:
+        _add_chain(
+            fig, true_m, valid, 1, name="Ground Truth", color="lightgray",
+            width=3, marker_size=3, show_legend=True,
+            legendgroup="Ground Truth")
+
+    pred = aligned[medoid]
+    groups: dict[str, List[int]] = {}
+    groups["plain"] = _add_chain(
+        fig, pred, valid, 1, name="prediction", color="#1f77b4",
+        width=3, marker_size=4, show_legend=False, legendgroup="prediction")
+
+    def bad_size(badness):
+        return 4.0 + 18.0 * np.clip(badness, 0.0, 1.0)
+
+    lddt_used = None
+    lddt_label = None
+    if has_gt and lddt_hard is not None:
+        lddt_used = np.asarray(lddt_hard, dtype=np.float32)
+        lddt_label = "Hard lDDT-Cα"
+    elif has_gt and lddt is not None:
+        lddt_used = np.asarray(lddt, dtype=np.float32)
+        lddt_label = "Smooth lDDT-Cα"
+    if lddt_used is not None:
+        vals = np.where(valid, lddt_used[medoid], 0.0)
+        badness = 1.0 - np.clip(vals, 0.0, 1.0)
+        groups["lddt"] = _add_chain(
+            fig, pred, valid, 1, name="lddt", color="#555555", width=2.5,
+            values=vals, value_sizes=bad_size(badness),
+            colorscale="RdYlBu", value_range=(0.0, 1.0),
+            cbar_title=f"per-residue {lddt_label} vs truth (blue=good)",
+            cbar_x=cbar_x, show_legend=False)
+
+    if has_gt:
+        err = np.linalg.norm(pred - true_m, axis=-1)
+        err = np.where(valid, err, 0.0).astype(np.float32)
+        emax = max(float(err[valid].max()), 1e-3) if valid.any() else 1.0
+        groups["error"] = _add_chain(
+            fig, pred, valid, 1, name="error", color="#555555", width=2.5,
+            values=err, value_sizes=bad_size(err / emax),
+            colorscale="RdYlBu_r", value_range=(0.0, emax),
+            cbar_title="per-residue Cα error (Å, vs truth; blue=good)",
+            cbar_x=cbar_x, show_legend=False)
+
+    if rmsf is not None:
+        vals = np.where(valid, np.asarray(rmsf, dtype=np.float32), 0.0)
+        rmax = max(float(vals[valid].max()), 1e-3) if valid.any() else 1.0
+        groups["rmsf"] = _add_chain(
+            fig, pred, valid, 1, name="rmsf", color="#555555", width=2.5,
+            values=vals, value_sizes=bad_size(vals / rmax),
+            colorscale="RdYlBu_r", value_range=(0.0, rmax),
+            cbar_title="ensemble RMSF (Å, confidence; blue=good)",
+            cbar_x=cbar_x, show_legend=False)
+
+    if K > 1:
+        if has_gt:
+            _add_chain(
+                fig, true_m, valid, 2, name="Ground Truth",
+                color="lightgray", width=2, marker_size=2,
+                show_legend=False, legendgroup="Ground Truth")
+        palette = qualitative.Plotly
+        first_other = next((k for k in range(K) if k != medoid), None)
+        for k in range(K):
+            is_medoid = k == medoid
+            _add_chain(
+                fig, aligned[k], valid, 2,
+                name="Medoid" if is_medoid else "Other Samples",
+                color=palette[k % len(palette)],
+                width=4 if is_medoid else 2,
+                marker_size=5 if is_medoid else 3,
+                opacity=1.0 if is_medoid else 0.55,
+                show_legend=(is_medoid or k == first_other),
+                legendgroup="Medoid" if is_medoid else "Other Samples")
+
+    labels = {"plain": "Plain", "error": "Cα Error (Å)", "rmsf": "RMSF (Å)"}
+    if "lddt" in groups:
+        labels["lddt"] = lddt_label or "lDDT"
+    default = "lddt" if "lddt" in groups else "plain"
+    for key, idxs in groups.items():
+        for idx in idxs:
+            fig.data[idx].visible = (key == default)
+
+    def visible_for(mode):
+        vis = [True] * len(fig.data)
+        for key, idxs in groups.items():
+            if key != mode:
+                for idx in idxs:
+                    vis[idx] = False
+        return vis
+
+    buttons = [
+        dict(label=labels[key], method="update",
+             args=[{"visible": visible_for(key)}])
+        for key in groups
+    ]
+    fig.update_scenes(
+        xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
+        aspectmode="data")
+    fig.update_layout(
+        title=dict(text=title, xref="paper", yref="paper",
+                   x=0.012, xanchor="left", y=0.995, yanchor="top"),
+        height=560, margin=dict(l=10, r=10, t=95, b=125),
+        paper_bgcolor="white", showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=-0.32,
+                    x=0.5, xanchor="center"),
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True,
+            active=list(groups).index(default),
+            x=0.01, xanchor="left", y=1.14, yanchor="bottom",
+            bgcolor="white", bordercolor="#bbb", font=dict(size=12),
+            buttons=buttons)],
+    )
+    return fig
+
+
+def write_protein_html(
+    path,
+    coords,
+    true=None,
+    valid=None,
+    *,
+    lddt=None,
+    lddt_hard=None,
+    rmsf=None,
+    medoid=0,
+    title="",
+    subtitle=None,
+    metrics=None,
+    plotly_js="directory",
+    js_dir=None,
+    js_depth=0,
+    back_link=None,
+) -> Path:
+    """Write a clean per-protein page with headline + auxiliary sections."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    coords_arr = np.asarray(coords, dtype=np.float32)
+    valid_arr = (
+        np.asarray(valid) > 0 if valid is not None
+        else np.ones(coords_arr.shape[1], dtype=bool)
+    )
+    K = int(coords_arr.shape[0])
+    medoid = int(np.clip(int(medoid), 0, K - 1))
+    true_arr = None
+    if true is not None:
+        candidate = np.asarray(true, dtype=np.float32)
+        if (
+            candidate.shape == (coords_arr.shape[1], 3)
+            and valid_arr.any()
+            and np.isfinite(candidate[valid_arr]).all()
+        ):
+            true_arr = candidate
+    computed: dict[str, Any] = {"K": K, "medoid": medoid}
+    if true_arr is not None:
+        t_valid = true_arr[valid_arr]
+        tms = np.array([
+            calculate_tm_score(
+                kabsch_align(t_valid, coords_arr[k, valid_arr]), t_valid)
+            for k in range(K)
+        ])
+        aligned_med = kabsch_align(
+            t_valid, coords_arr[medoid, valid_arr])
+        computed.update({
+            "tm_mean": float(tms.mean()),
+            "tm_medoid": float(tms[medoid]),
+            "tm_oracle": float(tms.max()),
+            "rmsd_medoid_angstrom": rmsd_after_alignment(
+                aligned_med, t_valid),
+        })
+    if lddt_hard is not None and valid_arr.any():
+        hard = np.asarray(lddt_hard, dtype=np.float64)
+        if hard.ndim == 2:
+            computed.setdefault(
+                "lddt_ca_hard_mean",
+                float(np.nanmean(hard[:, valid_arr])))
+            computed.setdefault(
+                "lddt_ca_hard_medoid",
+                float(np.nanmean(hard[medoid][valid_arr])))
+    if lddt is not None and valid_arr.any():
+        smooth = np.asarray(lddt, dtype=np.float64)
+        if smooth.ndim == 2:
+            computed.setdefault(
+                "lddt_ca_smooth_medoid",
+                float(np.nanmean(smooth[medoid][valid_arr])))
+    source: dict[str, Any] = dict(computed)
+    source.update({
+        key: value for key, value in _normalized(metrics).items()
+        if value is not None
+    })
+
+    def triple(*keys: str, digits: int = 3) -> str:
+        parts = []
+        for key in keys:
+            value = _metric_value(source, key)
+            parts.append(
+                "—" if not np.isfinite(value)
+                else f"{value:.{digits}f}")
+        return " / ".join(parts)
+
+    headline_rows = [
+        ["TM Mean / Medoid / Oracle",
+         triple("tm_mean", "tm_medoid", "tm_oracle", digits=3)],
+        ["TM Mirror-Inv (O(3))",
+         _fmt(source.get("tm_mirror_inv_mean"), 4)],
+        ["Hard lDDT-Cα (Mean / Medoid)",
+         triple("lddt_ca_hard_mean", "lddt_ca_hard_medoid", digits=4)],
+        ["RMSD Medoid (Å)", _fmt(source.get("rmsd_medoid_angstrom"), 3)],
+        ["Bond Length Error (Å)",
+         _fmt(source.get("bond_len_err_angstrom"), 4)],
+        ["Steric Clash Excess (Å/res)",
+         _fmt(source.get("clash_excess_per_res_angstrom"), 4)],
+        ["Chirality Right (%)",
+         _fmt(source.get("chirality_right_pct"), 2)],
+        ["Mirror Flip (%)", _fmt(source.get("mirror_flip_pct"), 2)],
+    ]
+    headline = render_summary_table(
+        "Headline Summary", ["Metric", "Value"], headline_rows,
+        note=("TM scores use proper-rotation Kabsch (SO(3)); TM Mirror-Inv "
+              "is the O(3) mirror-invariant fold score."))
+    full_rows = _protein_metric_rows(source)
+    full_table = render_summary_table(
+        "Full Metric Table", ["Metric", "Value"], full_rows,
+        note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
+              "Smooth lDDT-Cα is the sigmoid surrogate used in training."))
+    fig = protein_figure(
+        coords_arr, true_arr, valid_arr, lddt=lddt, lddt_hard=lddt_hard,
+        rmsf=rmsf, medoid=medoid, title="")
+    figure_title = (
+        "3D Structure — Ground Truth vs. Medoid & Samples"
+        if true_arr is not None
+        else "3D Structure — Prediction & Sample Ensemble"
+    )
+    figure_card = render_figure_card(fig, title=figure_title)
+    details = render_details(
+        f"Auxiliary Diagnostics — Full Metric Table ({len(full_rows)} metrics)",
+        full_table, details_id="auxiliary")
+
+    display_title = title or "Protein"
+    context = subtitle
+    if not context or context == display_title:
+        context = "Per-protein diagnostic view"
+    js_root = Path(js_dir) if js_dir is not None else path.parent
+    js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
+    page = render_html_page(
+        display_title, context, [], [headline, figure_card, details],
+        plotly_js_src=js_src, back_link=back_link,
+        nav=[("auxiliary", "Auxiliary Diagnostics")],
+    )
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+def uncertainty_backbone_figure(
+    xyz, indices, scores: Mapping[str, np.ndarray], *, title: str = "",
+    estimator: str = "auto",
+):
+    """Build a shared-colorbar 1x2 3D local-variance backbone figure."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    xyz = np.asarray(xyz, dtype=np.float64)
+    indices = np.asarray(indices)
+    if len(xyz) != len(indices):
+        raise ValueError(
+            f"xyz length {len(xyz)} does not match indices length "
+            f"{len(indices)}"
+        )
+    resolved = _resolve_estimator(scores, estimator)
+    label = _ESTIMATOR_LABEL[resolved]
+    fields = _score_fields(scores, resolved)
+    local_ale = fields["local_within"]
+    local_epi = fields["local_between"]
+    if local_ale is None:
+        local_ale = np.full(len(indices), np.nan)
+    if local_epi is None:
+        local_epi = np.full(len(indices), np.nan)
+    shared_max = max(
+        _finite_max(local_ale), _finite_max(local_epi), 1e-10)
+    fig = make_subplots(
+        rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
+        subplot_titles=(
+            f"Local Aleatoric — {label} (Å²)",
+            f"Local Epistemic — {label} (Å²)",
+        ),
+        horizontal_spacing=0.03,
+    )
+    valid = np.isfinite(xyz).all(axis=-1)
+    for col in (1, 2):
+        _add_chain(
+            fig, xyz, valid, col, name="", color="lightgray", width=3,
+            mode="lines", show_legend=False, show_colorbar=False)
+    cbar_col = 2 if np.isfinite(local_epi).any() else 1
+    cbar = dict(
+        title=dict(text=f"Local variance (Å²) — {label}", side="top"),
+        orientation="h", x=0.5, xanchor="center", y=-0.08, yanchor="top",
+        len=0.55, thickness=12, thicknessmode="pixels")
+    for col, values, trace_name in (
+        (1, local_ale, "local aleatoric"),
+        (2, local_epi, "local epistemic"),
+    ):
+        finite = np.isfinite(values)
+        sizes = np.full(len(xyz), 5.0)
+        if finite.any():
+            _add_chain(
+                fig, xyz, finite, col, name=trace_name, color="#555555",
+                mode="markers", values=values, value_sizes=sizes,
+                colorscale="Magma", value_range=(0.0, shared_max),
+                cbar_title=f"Local variance (Å²) — {label}",
+                cbar_x=0.5, cbar_y=-0.08, cbar_len=0.55,
+                show_colorbar=(col == cbar_col), show_legend=False)
+        else:
+            marker = dict(
+                size=5, color=[], colorscale="Magma", cmin=0.0,
+                cmax=shared_max, showscale=(col == cbar_col),
+                colorbar=cbar)
+            fig.add_trace(go.Scatter3d(
+                x=[], y=[], z=[], mode="markers", marker=marker,
+                showlegend=False), row=1, col=col)
+    fig.update_scenes(
+        xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
+        aspectmode="data")
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=460, margin=dict(l=10, r=10, t=70, b=85),
+        paper_bgcolor="white",
+    )
+    return fig
+
+
+def uncertainty_matrix_figure(
+    scores: Mapping[str, np.ndarray], indices, *, title: str = "",
+    estimator: str = "auto",
+):
+    """Build a shared-colorbar 1x2 pairwise-distance variance heatmap."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    indices = np.asarray(indices)
+    resolved = _resolve_estimator(scores, estimator)
+    label = _ESTIMATOR_LABEL[resolved]
+    fields = _score_fields(scores, resolved)
+    within = fields["within"]
+    between = fields["between"]
+    shared_max = max(
+        _finite_max(within), _finite_max(between), 1e-10)
+    fig = make_subplots(
+        rows=1, cols=2,
+        subplot_titles=(
+            f"Pairwise Aleatoric — {label} (Å²)",
+            f"Pairwise Epistemic — {label} (Å²)",
+        ),
+        horizontal_spacing=0.08,
+    )
+    for col, matrix, trace_name, showscale in (
+        (1, within, "aleatoric", False),
+        (2, between, "epistemic", True),
+    ):
+        if matrix is None:
+            continue
+        colorbar = None
+        if showscale:
+            colorbar = dict(
+                title=dict(
+                    text=f"Pair variance (Å²) — {label}", side="top"),
+                x=1.02, xanchor="left", y=0.5, yanchor="middle",
+                len=0.82, thickness=12)
+        fig.add_trace(go.Heatmap(
+            z=matrix, x=indices, y=indices, colorscale="Magma",
+            zmin=0.0, zmax=shared_max, showscale=showscale,
+            colorbar=colorbar, showlegend=False,
+            hovertemplate=(
+                f"{trace_name} pair ({label})<br>i=%{{x}}, j=%{{y}}"
+                "<br>variance=%{z:.4f}<extra></extra>"
+            ),
+        ), row=1, col=col)
+        anchor = "x" if col == 1 else "x2"
+        fig.update_xaxes(
+            title_text="Residue Position (0-indexed)",
+            constrain="domain", row=1, col=col)
+        fig.update_yaxes(
+            title_text="Residue Position (0-indexed)",
+            scaleanchor=anchor, scaleratio=1, constrain="domain",
+            row=1, col=col)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=440, margin=dict(l=55, r=95, t=55, b=50),
+        paper_bgcolor="white",
+    )
+    return fig
+
+
+def uncertainty_profile_figure(
+    indices, scores: Mapping[str, np.ndarray], *, title: str = "",
+    estimator: str = "auto",
+):
+    """Build a clean 1D per-residue local uncertainty profile."""
+    import plotly.graph_objects as go
+
+    indices = np.asarray(indices)
+    resolved = _resolve_estimator(scores, estimator)
+    label = _ESTIMATOR_LABEL[resolved]
+    fields = _score_fields(scores, resolved)
+    fig = go.Figure()
+    neighbor_count = scores.get("neighbor_count")
+    neighbors = None
+    if neighbor_count is not None:
+        candidate = np.asarray(neighbor_count, dtype=np.float64)
+        if candidate.shape == indices.shape:
+            neighbors = candidate
+    for values, trace_name, color in (
+        (fields["local_within"], f"Local Aleatoric — {label}",
+         "#2b6cb0"),
+        (fields["local_between"], f"Local Epistemic — {label}",
+         "#c0392b"),
+        (fields["local_total"], f"Local Total — {label}", "#27ae60"),
+    ):
+        if values is None:
+            continue
+        if neighbors is not None:
+            hovertemplate = (
+                f"{trace_name}<br>Residue Position %{{x}}"
+                "<br>neighbours=%{customdata}"
+                "<br>variance=%{y:.4f} Å²<extra></extra>"
+            )
+        else:
+            hovertemplate = (
+                f"{trace_name}<br>Residue Position %{{x}}"
+                "<br>variance=%{y:.4f} Å²<extra></extra>"
+            )
+        trace = go.Scatter(
+            x=indices, y=values, mode="lines+markers", name=trace_name,
+            line=dict(color=color, width=1.5),
+            marker=dict(size=4, color=color),
+            hovertemplate=hovertemplate)
+        if neighbors is not None:
+            trace.customdata = neighbors
+        fig.add_trace(trace)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=310, margin=dict(l=58, r=18, t=50, b=48),
+        paper_bgcolor="white",
+        xaxis_title="Residue Position (0-indexed)",
+        yaxis_title="Variance (Å²)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def _uncertainty_summary_rows(
+    scores: Mapping[str, np.ndarray],
+    resolved: str,
+    *,
+    metrics: Mapping[str, Any] | None = None,
+    cutoff: float | None = None,
+) -> List[tuple[str, str]]:
+    rows: List[tuple[str, str]] = []
+    info = _normalized(metrics)
+    protein_id = info.get("id")
+    if protein_id is not None:
+        rows.append(("Protein ID", str(protein_id)))
+    if info.get("chain") is not None:
+        rows.append(("Chain", str(info["chain"])))
+    if info.get("length") is not None:
+        rows.append(("Valid Length", str(int(info["length"]))))
+    cut = cutoff if cutoff is not None else scores.get("cutoff")
+    if cut is not None:
+        rows.append(("Cutoff (Å)", _fmt(cut, 1)))
+    rows.append(("Active Estimator", _ESTIMATOR_LABEL[resolved]))
+    entries = (
+        ("Aleatoric Var (global, pairwise)", "within", _offdiag_mean),
+        ("Epistemic Var (global, pairwise)", "between", _offdiag_mean),
+        ("Total Var (global, pairwise)", "total", _offdiag_mean),
+        ("Aleatoric Var (local)", "local_within", _nanmean_or_nan),
+        ("Epistemic Var (local)", "local_between", _nanmean_or_nan),
+        ("Total Var (local)", "local_total", _nanmean_or_nan),
+    )
+    for label, base, reducer in entries:
+        plugin = reducer(scores.get(base))
+        unbiased = reducer(scores.get(f"{base}_unbiased"))
+        rows.append((f"{label} — Plug-in (Å²)", _fmt(plugin, 4)))
+        rows.append((f"{label} — Unbiased (Å²)", _fmt(unbiased, 4)))
+    fields = _score_fields(scores, resolved)
+    global_total = _offdiag_mean(fields["total"])
+    global_epistemic = _offdiag_mean(fields["between"])
+    local_total = _nanmean_or_nan(fields["local_total"])
+    active = _ESTIMATOR_LABEL[resolved]
+    rows.append((
+        f"Implied RMS Spread (global, {active}) (Å)",
+        _fmt(
+            np.sqrt(max(global_total, 0.0))
+            if np.isfinite(global_total) else float("nan"), 4),
+    ))
+    rows.append((
+        f"Implied RMS Spread (local, {active}) (Å)",
+        _fmt(
+            np.sqrt(max(local_total, 0.0))
+            if np.isfinite(local_total) else float("nan"), 4),
+    ))
+    fraction = (
+        100.0 * global_epistemic / global_total
+        if np.isfinite(global_total) and global_total > 0
+        else float("nan")
+    )
+    rows.append((
+        f"Epistemic Fraction (global, {active}) (%)", _fmt(fraction, 2)))
+    counts = scores.get("neighbor_count")
+    if counts is not None:
+        arr = np.asarray(counts, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        if arr.size:
+            rows.append((
+                "Neighbor Count (min / median / max)",
+                f"{int(arr.min())} / {int(np.median(arr))} / "
+                f"{int(arr.max())}",
+            ))
+    if info:
+        for label, key, digits in (
+            ("TM Mean (SO(3))", "tm_mean", 4),
+            ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 4),
+            ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
+            ("Smooth lDDT-Cα (medoid)", "lddt_ca_smooth_medoid", 4),
+            ("RMSD Medoid (Å)", "rmsd_medoid_angstrom", 3),
+            ("Mean Cα RMSF (Å)", "rmsf_mean_angstrom", 4),
+        ):
+            if info.get(key) is not None:
+                rows.append((label, _fmt(info[key], digits)))
+    return rows
+
+
+def _var_triple(ale: float, epi: float, total: float) -> str:
+    def cell(value: float) -> str:
+        if not np.isfinite(value):
+            return "—"
+        rms = math.sqrt(max(value, 0.0))
+        return f"{value:.3f} ({rms:.2f} Å)"
+
+    return (
+        f"Ale {cell(ale)} · Epi {cell(epi)} · Tot {cell(total)}"
+    )
+
+
+def write_uncertainty_html(
+    path,
+    xyz,
+    indices,
+    scores: Mapping[str, np.ndarray],
+    *,
+    title: str = "",
+    subtitle: str | None = None,
+    estimator: str = "auto",
+    metrics: Mapping[str, Any] | None = None,
+    cutoff: float | None = None,
+    plotly_js: str = "directory",
+    js_dir=None,
+    js_depth: int = 0,
+    back_link=None,
+) -> Path:
+    """Write a per-protein uncertainty page with split cards + auxiliary."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = _resolve_estimator(scores, estimator)
+    label = _ESTIMATOR_LABEL[resolved]
+    fields = _score_fields(scores, resolved)
+    global_ale = _offdiag_mean(fields["within"])
+    global_epi = _offdiag_mean(fields["between"])
+    global_tot = _offdiag_mean(fields["total"])
+    local_ale = _nanmean_or_nan(fields["local_within"])
+    local_epi = _nanmean_or_nan(fields["local_between"])
+    local_tot = _nanmean_or_nan(fields["local_total"])
+    info = _normalized(metrics)
+    rows: List[tuple[str, str]] = [
+        ("Active Estimator", label),
+        ("Global (Å², RMS Å)",
+         _var_triple(global_ale, global_epi, global_tot)),
+        ("Local 15 Å (Å², RMS Å)",
+         _var_triple(local_ale, local_epi, local_tot)),
+    ]
+    fraction = (
+        100.0 * global_epi / global_tot
+        if np.isfinite(global_epi) and np.isfinite(global_tot)
+        and global_tot > 0 else float("nan")
+    )
+    rows.append(("Epistemic Share (%)", _fmt(fraction, 2)))
+    counts = scores.get("neighbor_count")
+    if counts is not None:
+        arr = np.asarray(counts, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        if arr.size:
+            rows.append((
+                "Neighbor Count (min / median / max)",
+                f"{int(arr.min())} / {int(np.median(arr))} / "
+                f"{int(arr.max())}",
+            ))
+    if info.get("tm_mean") is not None:
+        rows.append(("TM Mean (SO(3))", _fmt(info.get("tm_mean"), 4)))
+    if info.get("lddt_ca_hard_mean") is not None:
+        rows.append((
+            "Hard lDDT-Cα (mean)",
+            _fmt(info.get("lddt_ca_hard_mean"), 4)))
+    headline = render_summary_table(
+        "Headline Summary", ["Metric", "Value"], rows,
+        note=("Active estimator values are highlighted; variances are in "
+              "Å². Global variances are strict-upper-triangle means "
+              "(self-pairs excluded)."))
+
+    fig_backbone = uncertainty_backbone_figure(
+        xyz, indices, scores, title="", estimator=resolved)
+    fig_matrix = uncertainty_matrix_figure(
+        scores, indices, title="", estimator=resolved)
+    fig_profile = uncertainty_profile_figure(
+        indices, scores, title="", estimator=resolved)
+    cards = [
+        render_figure_card(
+            fig_backbone,
+            title=(f"3D Local Variance Backbones — {label} estimator")),
+        render_figure_card(
+            fig_matrix,
+            title=(f"Pairwise Distance Variance Matrices — {label} "
+                   "estimator")),
+        render_figure_card(
+            fig_profile,
+            title=f"Per-Residue Uncertainty Profile — {label} estimator"),
+    ]
+    aux_rows = _uncertainty_summary_rows(
+        scores, resolved, metrics=metrics, cutoff=cutoff)
+    aux_table = render_summary_table(
+        "Full Metric Breakdown", ["Metric", "Value"], aux_rows,
+        note=("Plug-in and Unbiased (finite-K bias-corrected) estimators are "
+              "reported side by side; the active estimator is "
+              f"<b>{label}</b>. Variances are in Å²."))
+    details = render_details(
+        f"Auxiliary Diagnostics — Full Metric Breakdown ({len(aux_rows)} "
+        "rows)",
+        aux_table, details_id="auxiliary")
+
+    display_title = title or "Uncertainty"
+    context = subtitle
+    if not context or context == display_title:
+        context = f"Ensemble UQ · {label} estimator"
+    js_root = Path(js_dir) if js_dir is not None else path.parent
+    js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
+    page = render_html_page(
+        display_title, context, [],
+        [headline, *cards, details],
+        plotly_js_src=js_src, back_link=back_link,
+        nav=[("auxiliary", "Auxiliary Diagnostics")],
+    )
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+def _value_array(
+    records: Sequence[Mapping[str, Any]], *keys: str
+) -> np.ndarray:
+    return np.array(
+        [_metric_value(record, *keys) for record in records],
+        dtype=np.float64)
+
+
+def _link_map(links: Mapping[Any, str] | None) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for key, value in (links or {}).items():
+        try:
+            out[int(key)] = str(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _protein_cell(
+    protein_id: Any, index: int, link_by_idx: Mapping[int, str]
+) -> str:
+    text = html.escape(str(protein_id))
+    href = link_by_idx.get(index)
+    if not href:
+        return text
+    return f'<a href="{html.escape(href)}">{text}</a>'
+
+
+def _eval_curated_rows(
+    records: Sequence[Mapping[str, Any]],
+    link_by_idx: Mapping[int, str],
+) -> List[List[str]]:
+    n = len(records)
+    if not n:
+        return []
+    tm = np.array(
+        [_metric_value(record, "tm_mean") for record in records],
+        dtype=np.float64)
+    if link_by_idx:
+        chosen = [i for i in link_by_idx if 0 <= i < n]
+    else:
+        order = np.argsort(-np.nan_to_num(tm, nan=-np.inf))
+        chosen = order[:min(n, 9)].tolist()
+    chosen = sorted(chosen, key=lambda i: -tm[i]
+                    if np.isfinite(tm[i]) else np.inf)
+    count = len(chosen)
+    third = max(1, count // 3)
+    groups: List[tuple[str, List[int]]] = [
+        ("Best", chosen[:third]),
+        ("Median", chosen[third:2 * third]),
+        ("Worst", chosen[2 * third:]),
+    ]
+    rows: List[List[str]] = []
+    for group, indices in groups:
+        for idx in indices:
+            rec = records[idx]
+            rows.append([
+                group,
+                _protein_cell(rec.get("id", ""), idx, link_by_idx),
+                _fmt(rec.get("length"), 0),
+                _fmt(_metric_value(rec, "tm_mean"), 3),
+                _fmt(_metric_value(rec, "lddt_ca_hard_mean"), 4),
+                _fmt(_metric_value(rec, "rmsd_medoid_angstrom"), 3),
+                _fmt(_metric_value(rec, "mirror_flip_pct"), 2),
+            ])
+    return rows
+
+
+def write_evaluation_report(
+    out_dir: Path | str,
+    *,
+    summary: Mapping[str, Any],
+    per_protein: Sequence[Mapping[str, Any]],
+    links: Mapping[int, str] | None = None,
+    title: str = "Evaluation Report",
+    plotly_js: str = "directory",
+) -> Path:
+    """Write the refined single-model evaluation report."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    js_src = resolve_plotlyjs(out_dir, plotly_js, depth=0)
+    records = [normalize_metrics(dict(record)) for record in per_protein]
+    link_by_idx = _link_map(links)
+    n = len(records)
+    tm = _value_array(records, "tm_mean")
+    tm_medoid = _value_array(records, "tm_medoid")
+    tm_mirror = _value_array(records, "tm_mirror_inv_mean")
+    lddt_hard = _value_array(records, "lddt_ca_hard_mean")
+    lddt_hard_medoid = _value_array(records, "lddt_ca_hard_medoid")
+    lddt_smooth = _value_array(records, "lddt_ca_smooth_medoid")
+    rmsd = _value_array(records, "rmsd_medoid_angstrom")
+    bond = _value_array(records, "bond_len_err_angstrom")
+    clash = _value_array(records, "clash_excess_per_res_angstrom")
+    chirality = _value_array(records, "chirality_right_pct")
+    mirror = _value_array(records, "mirror_flip_pct")
+    rmsf = _value_array(records, "rmsf_mean_angstrom")
+    lengths = np.array([
+        _metric_value(record, "length") for record in records
+    ], dtype=np.float64)
+    kpi_rows = [
+        ("Proteins", str(n),
+         f"K={summary.get('K', '—')} · split={summary.get('split', '—')}"),
+        ("TM Mean (SO(3))", _mean_text(tm),
+         f"Medoid {_mean_text(tm_medoid)} · Mirror-Inv "
+         f"{_mean_text(tm_mirror)}"),
+        ("Hard lDDT-Cα (mean)", _mean_text(lddt_hard),
+         f"Medoid {_mean_text(lddt_hard_medoid)}"),
+        ("RMSD Medoid (Å)", _mean_text(rmsd, 3), "proper Kabsch"),
+        ("Local Geometry", f"Bond {_mean_text(bond, 3)} Å",
+         f"Clash {_mean_text(clash, 4)} Å/res"),
+        ("Chirality & Flips", f"{_mean_text(chirality, 1)}% right",
+         f"{_mean_text(mirror, 1)}% mirror flip"),
+    ]
+
+    headline_figs = [
+        (_histogram_figure(
+            tm, xaxis_title="TM Mean (SO(3))", height=340),
+         "TM Mean (SO(3)) distribution"),
+        (_histogram_figure(
+            lddt_hard, xaxis_title="Hard lDDT-Cα", height=340),
+         "Hard lDDT-Cα (mean) distribution"),
+        (_scatter_figure(
+            lengths, tm, xaxis_title="Valid length (residues)",
+            yaxis_title="TM Mean (SO(3))", height=340),
+         "TM Mean (SO(3)) vs. Chain Length"),
+        (_scatter_figure(
+            tm, tm_mirror, xaxis_title="TM Mean (SO(3))",
+            yaxis_title="TM Mirror-Inv (O(3))",
+            priority_mask=tm_mirror > tm + 1e-9,
+            priority_label="mirror-inv > SO(3)",
+            diagonal=True, height=340),
+         "TM Mean (SO(3)) vs. TM Mirror-Inv (O(3))"),
+    ]
+    charts_section = render_section(
+        "charts", "Headline Diagnostics", _fig_grid(headline_figs))
+
+    curated_rows = _eval_curated_rows(records, link_by_idx)
+    curated_table = render_summary_table(
+        "Curated Examples — Best 3 / Median 3 / Worst 3",
+        ["Group", "Protein", "L", "TM Mean", "Hard lDDT-Cα",
+         "RMSD (Å)", "Mirror Flip %"],
+        curated_rows, raw_html=True,
+        note=("Balanced examples ranked by TM Mean; rows link to the "
+              "per-protein pages below."))
+    examples_section = render_section(
+        "examples", "Curated Examples", curated_table)
+
+    secondary = _fig_grid([
+        (_histogram_figure(rmsd, xaxis_title="RMSD (Å)", height=320),
+         "RMSD Medoid (Å) distribution"),
+        (_histogram_figure(
+            bond, xaxis_title="Bond length error (Å)", height=320),
+         "Bond Length Error (Å) distribution"),
+        (_scatter_figure(
+            rmsf, tm, xaxis_title="Mean Cα RMSF (Å)",
+            yaxis_title="TM Mean (SO(3))", height=320),
+         "TM Mean (SO(3)) vs. Mean Cα RMSF (Å)"),
+    ])
+    full_headers = [
+        "#", "Protein", "Chain", "L", "TM Mean", "TM Medoid",
+        "TM Mirror-Inv", "Hard lDDT-Cα", "Smooth lDDT-Cα",
+        "RMSD (Å)", "Mirror Flip %",
+    ]
+    full_rows: List[List[str]] = []
+    for i, rec in enumerate(records):
+        full_rows.append([
+            str(i),
+            _protein_cell(rec.get("id", ""), i, link_by_idx),
+            html.escape(str(rec.get("chain", ""))),
+            _fmt(rec.get("length"), 0),
+            _fmt(_metric_value(rec, "tm_mean"), 3),
+            _fmt(_metric_value(rec, "tm_medoid"), 3),
+            _fmt(_metric_value(rec, "tm_mirror_inv_mean"), 3),
+            _fmt(_metric_value(rec, "lddt_ca_hard_mean"), 4),
+            _fmt(_metric_value(rec, "lddt_ca_smooth_medoid"), 4),
+            _fmt(_metric_value(rec, "rmsd_medoid_angstrom"), 3),
+            _fmt(_metric_value(rec, "mirror_flip_pct"), 2),
+        ])
+    full_table = render_summary_table(
+        f"Full Per-Protein Table ({n} proteins)", full_headers, full_rows,
+        raw_html=True,
+        note=("Hard lDDT-Cα uses hard thresholds 0.5/1/2/4 Å at 15 Å "
+              "cutoff; Smooth lDDT-Cα is the sigmoid surrogate used "
+              "during training."))
+    meta_keys = (
+        ("Checkpoint", "checkpoint"), ("Split", "split"),
+        ("Sampler", "sampler"), ("Tau", "tau"),
+        ("Sample steps", "steps"), ("K", "K"), ("Seed", "seed"),
+        ("Proteins", "n_proteins"),
+        ("Seconds / protein", "seconds_per_protein"),
+    )
+    meta_rows = [
+        [label, html.escape(str(summary[key]))]
+        for label, key in meta_keys if key in summary
+    ]
+    meta_table = render_summary_table(
+        "Run Metadata", ["Field", "Value"], meta_rows, raw_html=True,
+        note=("Hard lDDT-Cα = hard thresholds 0.5/1/2/4 Å at 15 Å cutoff; "
+              "Smooth lDDT-Cα = sigmoid surrogate."))
+    aux_body = (
+        '<h3>Secondary Diagnostics</h3>' + secondary
+        + '<h3 style="margin-top:18px">Full Per-Protein Table</h3>'
+        + full_table
+        + '<h3 style="margin-top:18px">Run Metadata</h3>' + meta_table
+    )
+    details = render_details(
+        f"Auxiliary Diagnostics — Secondary Charts, Full Per-Protein Table "
+        f"({n} proteins) & Run Metadata",
+        aux_body, details_id="auxiliary")
+
+    ckpt_raw = summary.get("checkpoint")
+    if ckpt_raw:
+        ckpt_path = Path(str(ckpt_raw))
+        short_ckpt = (
+            f"{ckpt_path.parent.name}/{ckpt_path.name}"
+            if ckpt_path.parent.name else ckpt_path.name
+        )
+    else:
+        short_ckpt = "—"
+    sub_parts = [
+        f"{key}={summary.get(key)}"
+        for key in ("split", "sampler", "tau", "K", "steps")
+        if summary.get(key) is not None
+    ]
+    sub_parts.append(f"checkpoint={short_ckpt}")
+    subtitle = " · ".join(sub_parts)
+    nav = [
+        ("charts", "Headline Diagnostics"),
+        ("examples", "Curated Examples"),
+        ("auxiliary", "Auxiliary Diagnostics"),
+    ]
+    page = render_html_page(
+        title, subtitle, kpi_rows,
+        [charts_section, examples_section, details],
+        plotly_js_src=js_src, nav=nav)
+    path = out_dir / "evaluation_report.html"
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+def _mean_std_text(mean: Any, std: Any, digits: int = 4) -> str:
+    mean_f = _metric_value({"m": mean}, "m")
+    if not np.isfinite(mean_f):
+        return "—"
+    std_f = _metric_value({"s": std}, "s")
+    if not np.isfinite(std_f):
+        return _fmt(mean_f, digits)
+    return f"{_fmt(mean_f, digits)} ± {_fmt(std_f, digits)}"
+
+
+def _member_range(
+    members: Sequence[Mapping[str, Any]], key: str
+) -> tuple[float, float, float]:
+    values = np.array(
+        [_metric_value(member, key) for member in members],
+        dtype=np.float64)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return float("nan"), float("nan"), float("nan")
+    return float(finite.mean()), float(finite.min()), float(finite.max())
+
+
+def _member_range_text(
+    mean: float, low: float, high: float, digits: int = 4
+) -> str:
+    if not np.isfinite(mean):
+        return "—"
+    if not np.isfinite(low) or not np.isfinite(high):
+        return _fmt(mean, digits)
+    return (
+        f"{_fmt(mean, digits)} ({_fmt(low, digits)}–{_fmt(high, digits)})"
+    )
+
+
+def write_ensemble_report(
+    out_dir: Path | str,
+    *,
+    summary: Mapping[str, Any],
+    per_protein: Sequence[Mapping[str, Any]],
+    links: Mapping[int, str] | None = None,
+    title: str = "Ensemble UQ Report",
+    plotly_js: str = "directory",
+) -> Path:
+    """Write the refined ensemble UQ report."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    js_src = resolve_plotlyjs(out_dir, plotly_js, depth=0)
+    records = list(per_protein)
+    link_by_idx = _link_map(links)
+    aggregates = summary.get("aggregates", {}) or {}
+    members = summary.get("members") or []
+    consensus = summary.get("consensus") or None
+    M = summary.get("M", "—")
+    K = summary.get("K", "—")
+    N = summary.get("N", len(records))
+    cutoff = summary.get("cutoff")
+
+    def agg_mean(key: str) -> float:
+        item = aggregates.get(key) or {}
+        return _metric_value(item, "mean")
+
+    def agg_std(key: str) -> float:
+        item = aggregates.get(key) or {}
+        return _metric_value(item, "std")
+
+    ale_mean = agg_mean("aleatoric_global_unbiased")
+    epi_mean = agg_mean("epistemic_global_unbiased")
+    total_mean = agg_mean("total_global_unbiased")
+    share_mean = agg_mean("epistemic_fraction_global_unbiased_pct")
+    ratio = (
+        100.0 * epi_mean / (epi_mean + ale_mean)
+        if np.isfinite(epi_mean) and np.isfinite(ale_mean)
+        and (epi_mean + ale_mean) > 0 else float("nan")
+    )
+    tm_ens = (
+        _metric_value(consensus, "ensemble_medoid_tm_mean")
+        if consensus else float("nan")
+    )
+    tm_member = (
+        _metric_value(consensus, "member_tm_mean")
+        if consensus else float("nan")
+    )
+    delta = (
+        tm_ens - tm_member
+        if np.isfinite(tm_ens) and np.isfinite(tm_member) else float("nan")
+    )
+    kpi_rows = [
+        ("Ensemble", f"M={M} · K={K}",
+         f"N={N} · split={summary.get('split', '—')}"),
+        ("Ens-Medoid TM (SO(3))", _fmt(tm_ens, 4),
+         f"{delta:+.4f} vs. single member {_fmt(tm_member, 4)}"
+         if np.isfinite(delta) else "No ground truth"),
+        ("Global Epistemic — Unbiased (Å²)", _fmt(epi_mean, 4),
+         f"RMS {_fmt(math.sqrt(max(epi_mean, 0.0)), 2)} Å"
+         if np.isfinite(epi_mean) else "—"),
+        ("Global Aleatoric — Unbiased (Å²)", _fmt(ale_mean, 4),
+         f"RMS {_fmt(math.sqrt(max(ale_mean, 0.0)), 2)} Å"
+         if np.isfinite(ale_mean) else "—"),
+        ("Epistemic Share — Unbiased (%)",
+         f"{_fmt(share_mean, 1)}%" if np.isfinite(share_mean) else "—",
+         f"Ratio of global means: {_fmt(ratio, 1)}%"
+         if np.isfinite(ratio) else "—"),
+    ]
+
+    def decomp_row(label: str, ukey: str, pkey: str) -> List[str]:
+        mean = agg_mean(ukey)
+        std = agg_std(ukey)
+        plugin = agg_mean(pkey)
+        rms = math.sqrt(max(mean, 0.0)) if np.isfinite(mean) else float("nan")
+        return [
+            label,
+            _mean_std_text(mean, std, 4),
+            _fmt(rms, 2),
+            _fmt(plugin, 4),
+        ]
+
+    decomp_rows = [
+        decomp_row("Global Aleatoric", "aleatoric_global_unbiased",
+                   "aleatoric_global_plugin"),
+        decomp_row("Global Epistemic", "epistemic_global_unbiased",
+                   "epistemic_global_plugin"),
+        decomp_row("Global Total", "total_global_unbiased",
+                   "total_global_plugin"),
+        decomp_row("Local 15 Å Aleatoric", "aleatoric_local_unbiased",
+                   "aleatoric_local_plugin"),
+        decomp_row("Local 15 Å Epistemic", "epistemic_local_unbiased",
+                   "epistemic_local_plugin"),
+        decomp_row("Local 15 Å Total", "total_local_unbiased",
+                   "total_local_plugin"),
+    ]
+    decomp_table = render_summary_table(
+        "Variance Decomposition (Unbiased vs. Plug-in)",
+        ["Component", "Unbiased Mean ± Std (Å²)", "RMS (Å)",
+         "Plug-in Mean (Å²)"],
+        decomp_rows, raw_html=True,
+        note=("Unbiased values are finite-K bias-corrected; RMS = "
+              "sqrt(mean unbiased variance)."))
+
+    member_tm = _member_range(members, "tm_mean")
+    member_mir = _member_range(members, "tm_mirror_inv_mean")
+    member_hard = _member_range(members, "lddt_ca_hard_mean")
+    member_bond = _member_range(members, "bond_len_err_angstrom")
+    if consensus:
+        cons_rows = [
+            ["TM (SO(3))",
+             _member_range_text(*member_tm, 4),
+             _fmt(_metric_value(consensus, "ensemble_medoid_tm_mean"), 4)],
+            ["TM Mirror-Inv (O(3))",
+             _member_range_text(*member_mir, 4),
+             _fmt(_metric_value(
+                 consensus, "ensemble_medoid_tm_mirror_inv_mean"), 4)],
+            ["Hard lDDT-Cα",
+             _member_range_text(*member_hard, 4),
+             _fmt(_metric_value(
+                 consensus, "ensemble_medoid_lddt_ca_hard_mean"), 4)],
+            ["Bond Err (Å)",
+             _member_range_text(*member_bond, 4), "—"],
+        ]
+    else:
+        cons_rows = [
+            ["TM (SO(3))", _member_range_text(*member_tm, 4), "—"],
+            ["TM Mirror-Inv (O(3))",
+             _member_range_text(*member_mir, 4), "—"],
+            ["Hard lDDT-Cα", _member_range_text(*member_hard, 4), "—"],
+            ["Bond Err (Å)", _member_range_text(*member_bond, 4), "—"],
+        ]
+    consensus_table = render_summary_table(
+        "Ensemble Consensus & Member Spread",
+        ["Metric", "Single member mean (min–max)",
+         "Ensemble medoid"],
+        cons_rows, raw_html=True,
+        note=("Member spread is min–max across the M member summaries; "
+              "ensemble values come from pairwise-TM medoid consensus."))
+    overview = _grid([decomp_table, consensus_table])
+
+    ale_glob = _value_array(records, "aleatoric_global_unbiased")
+    epi_glob = _value_array(records, "epistemic_global_unbiased")
+    total_glob = _value_array(records, "total_global_unbiased")
+    ale_loc = _value_array(records, "aleatoric_local_unbiased")
+    epi_loc = _value_array(records, "epistemic_local_unbiased")
+    share = _value_array(records, "epistemic_fraction_global_unbiased_pct")
+    fig_global = _scatter_figure(
+        ale_glob, epi_glob,
+        xaxis_title="Global Aleatoric Var — Unbiased (Å²)",
+        yaxis_title="Global Epistemic Var — Unbiased (Å²)",
+        log_x=True, log_y=True, diagonal=True, marker_label="proteins",
+        height=360)
+    fig_share = _histogram_figure(
+        share, xaxis_title="Epistemic Share — Unbiased (%)", height=360)
+    charts = _fig_grid([
+        (fig_global, "Global Aleatoric vs. Epistemic — Unbiased (Å²) "
+         "(log–log)"),
+        (fig_share, "Per-Protein Epistemic Share — Unbiased (%)"),
+    ])
+    charts_section = render_section(
+        "charts", "Uncertainty Charts", charts)
+
+    n_rec = len(records)
+    epi_order = np.argsort(-np.nan_to_num(epi_glob, nan=-np.inf))
+    top_epi = set(int(i) for i in epi_order[:3])
+    remaining = [int(i) for i in epi_order if int(i) not in top_epi]
+    ale_order = sorted(
+        remaining, key=lambda i: -float(np.nan_to_num(
+            ale_glob[i], nan=-np.inf)))
+    top_ale = set(ale_order[:3])
+    remaining2 = [i for i in ale_order if i not in top_ale]
+    low_order = sorted(
+        remaining2, key=lambda i: float(np.nan_to_num(
+            total_glob[i], nan=np.inf)))
+    low_unc = set(low_order[:3])
+
+    def group_label(index: int) -> str:
+        if index in top_epi:
+            return "High Epistemic"
+        if index in top_ale:
+            return "High Aleatoric"
+        if index in low_unc:
+            return "Low Uncertainty"
+        return "Highlighted"
+
+    linked = [i for i in sorted(link_by_idx) if 0 <= i < n_rec]
+    group_order = {
+        "High Epistemic": 0, "High Aleatoric": 1,
+        "Low Uncertainty": 2, "Highlighted": 3,
+    }
+    linked.sort(key=lambda i: (group_order[group_label(i)], i))
+    has_tm = any("tm_mean" in rec for rec in records)
+    highlight_rows: List[List[str]] = []
+    for idx in linked:
+        rec = records[idx]
+        row = [
+            group_label(idx),
+            _protein_cell(rec.get("id", ""), idx, link_by_idx),
+            _fmt(rec.get("length"), 0),
+            _fmt(_metric_value(rec, "aleatoric_global_unbiased"), 4),
+            _fmt(_metric_value(rec, "epistemic_global_unbiased"), 4),
+            _fmt(_metric_value(
+                rec, "epistemic_fraction_global_unbiased_pct"), 2),
+        ]
+        if has_tm:
+            row.append(_fmt(_metric_value(rec, "tm_mean"), 3))
+        else:
+            row.append(_fmt(_metric_value(
+                rec, "epistemic_local_unbiased"), 4))
+        highlight_rows.append(row)
+    hl_headers = [
+        "Group", "Protein", "L",
+        "Global Epistemic — Unbiased (Å²)",
+        "Global Aleatoric — Unbiased (Å²)",
+        "Epistemic Share — Unbiased (%)",
+        "TM Mean" if has_tm else "Local Epistemic — Unbiased (Å²)",
+    ]
+    highlight_table = render_summary_table(
+        "Curated Highlight Proteins (linked pages)", hl_headers,
+        highlight_rows, raw_html=True,
+        note=("Balanced selection: top epistemic, top aleatoric, and low "
+              "uncertainty proteins; links open the per-protein pages."))
+    highlights_section = render_section(
+        "highlights", "Highlight Proteins", highlight_table)
+
+    member_headers = [
+        "Member", "Seed", "Best Step", "TM Mean", "TM Medoid",
+        "Hard lDDT-Cα", "Bond Err (Å)", "Clash (Å/res)",
+        "Mirror Flip %",
+    ]
+    member_rows = []
+    for member in members:
+        member_rows.append([
+            html.escape(str(
+                member.get("member_dir", member.get("name", "")))),
+            str(member.get("seed", "—")),
+            str(member.get("step", "—")),
+            _fmt(member.get("tm_mean"), 4),
+            _fmt(member.get("tm_medoid"), 4),
+            _fmt(member.get("lddt_ca_hard_mean"), 4),
+            _fmt(member.get("bond_len_err_angstrom"), 4),
+            _fmt(member.get("clash_excess_per_res_angstrom"), 4),
+            _fmt(member.get("mirror_flip_pct"), 2),
+        ])
+    member_table = render_summary_table(
+        f"Member-by-Member Summary (M={M})", member_headers, member_rows,
+        raw_html=True,
+        note="Per-member metrics read from each member's summary.json.")
+    fig_local = _scatter_figure(
+        ale_loc, epi_loc,
+        xaxis_title="Local 15 Å Aleatoric — Unbiased (Å²)",
+        yaxis_title="Local 15 Å Epistemic — Unbiased (Å²)",
+        log_x=True, log_y=True, diagonal=True, marker_label="proteins",
+        height=340)
+    local_card = render_figure_card(
+        fig_local, title="Local (15 Å) Aleatoric vs. Epistemic — Unbiased")
+    uq_headers = [
+        "#", "Protein", "Chain", "L",
+        "Global Aleatoric — Unbiased (Å²)",
+        "Global Epistemic — Unbiased (Å²)",
+        "Global Total — Unbiased (Å²)",
+        "Epistemic Share — Unbiased (%)",
+        "Local Aleatoric — Unbiased (Å²)",
+        "Local Epistemic — Unbiased (Å²)",
+    ]
+    uq_rows: List[List[str]] = []
+    for i, rec in enumerate(records):
+        uq_rows.append([
+            str(i),
+            _protein_cell(rec.get("id", ""), i, link_by_idx),
+            html.escape(str(rec.get("chain", ""))),
+            _fmt(rec.get("length"), 0),
+            _fmt(_metric_value(rec, "aleatoric_global_unbiased"), 4),
+            _fmt(_metric_value(rec, "epistemic_global_unbiased"), 4),
+            _fmt(_metric_value(rec, "total_global_unbiased"), 4),
+            _fmt(_metric_value(
+                rec, "epistemic_fraction_global_unbiased_pct"), 2),
+            _fmt(_metric_value(rec, "aleatoric_local_unbiased"), 4),
+            _fmt(_metric_value(rec, "epistemic_local_unbiased"), 4),
+        ])
+    uq_table = render_summary_table(
+        f"Full Per-Protein UQ Table ({n_rec} proteins)", uq_headers, uq_rows,
+        raw_html=True,
+        note=("Global variances are strict-upper-triangle means "
+              "(self-pairs excluded) in Å²; local variances are "
+              "per-residue neighbourhood means in Å²."))
+    aux_body = (
+        '<h3>Member-by-Member Summary</h3>' + member_table
+        + '<h3 style="margin-top:18px">Local Uncertainty</h3>'
+        + local_card
+        + '<h3 style="margin-top:18px">Full Per-Protein UQ Table</h3>'
+        + uq_table
+    )
+    details = render_details(
+        f"Auxiliary Diagnostics — Member Summary (M={M}), Local "
+        f"Uncertainty & Full UQ Table ({n_rec} proteins)",
+        aux_body, details_id="auxiliary")
+
+    subtitle = (
+        f"M={M} · K={K} · N={N} · sampler={summary.get('sampler', '—')} · "
+        f"tau={summary.get('tau', '—')} · eta={summary.get('eta', '—')} · "
+        f"steps={summary.get('steps', '—')} · cutoff={cutoff} Å · "
+        "active estimator default = Unbiased"
+    )
+    nav = [
+        ("overview", "Overview Tables"),
+        ("charts", "Uncertainty Charts"),
+        ("highlights", "Highlight Proteins"),
+        ("auxiliary", "Auxiliary Diagnostics"),
+    ]
+    page = render_html_page(
+        title, subtitle, kpi_rows,
+        [render_section("overview", "Overview Tables", overview),
+         charts_section, highlights_section, details],
+        plotly_js_src=js_src, nav=nav)
+    path = out_dir / "ensemble_report.html"
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+_PREDICTOR_LABELS = {
+    "local_epistemic": "Local Epistemic",
+    "local_aleatoric": "Local Aleatoric",
+    "local_total": "Local Total",
+    "ens_rmsf_angstrom": "Ens RMSF",
+    "global_epistemic": "Global Epistemic",
+    "global_aleatoric": "Global Aleatoric",
+    "global_total": "Global Total",
+    "local_epistemic_mean": "Local Epistemic Mean",
+    "local_aleatoric_mean": "Local Aleatoric Mean",
+    "local_total_mean": "Local Total Mean",
+}
+
+_ERROR_LABELS = {
+    "res_err_lddt_hard": "1 − Hard lDDT-Cα",
+    "res_err_ca_angstrom": "Cα Error (Å)",
+    "prot_err_tm_mean": "1 − TM Mean",
+    "prot_err_tm_ens_medoid": "1 − Ens-Medoid TM",
+    "prot_err_tm_mirror_inv": "1 − TM Mirror-Inv",
+    "prot_err_lddt_hard_mean": "1 − Hard lDDT-Cα",
+    "prot_err_rmsd_angstrom": "RMSD (Å)",
+}
+
+_RISK_LABELS = {
+    "1 - tm_mean": "1 − TM Mean",
+    "1 - tm_mirror_inv_mean": "1 − TM Mirror-Inv",
+    "1 - lddt_ca_hard_mean": "1 − Hard lDDT-Cα",
+    "1 - lddt_ca_hard": "1 − Hard lDDT-Cα",
+}
+
+_FLAG_LABELS = {
+    "tm_mean < 0.50": "TM Mean < 0.50",
+    "tm_mean < 0.70": "TM Mean < 0.70",
+    "tm_mirror_inv_mean < 0.50": "TM Mirror-Inv < 0.50",
+    "lddt_ca_hard_mean < 0.60": "Hard lDDT-Cα < 0.60",
+    "lddt_ca_hard < 0.60": "Hard lDDT-Cα < 0.60",
+    "ca_err_angstrom > 4.0": "Cα Error > 4.0 Å",
+}
+
+_PAIR_LABELS = {
+    "global_epistemic vs 1 - tm_mean":
+        "Global Epistemic → 1 − TM Mean",
+    "global_epistemic vs 1 - tm_mirror_inv_mean":
+        "Global Epistemic → 1 − TM Mirror-Inv",
+    "local_epistemic vs 1 - lddt_ca_hard":
+        "Local Epistemic → 1 − Hard lDDT-Cα",
+}
+
+_ARCHETYPE_SHORT = {
+    "well_calibrated_confident": "well-cal",
+    "well_calibrated_uncertain": "cal-uncertain",
+    "overconfident_failure": "overconfident",
+    "underconfident_conservative": "underconfident",
+    "high_aleatoric_flexible": "high-aleatoric",
+    "mirror_flip_case": "mirror-flip",
+}
+
+_ARCHETYPE_DISPLAY = {
+    "well_calibrated_confident": "Well-Calibrated Confident",
+    "well_calibrated_uncertain": "Well-Calibrated Uncertain",
+    "overconfident_failure": "Overconfident Failure",
+    "underconfident_conservative": "Underconfident Conservative",
+    "high_aleatoric_flexible": "High-Aleatoric Flexible",
+    "mirror_flip_case": "Mirror-Flip Case",
+    "evenly_spaced": "Evenly Spaced",
+}
+
+
+def archetype_label(archetype: Any) -> str:
+    """Return a human-readable label for a diagnostic archetype."""
+    key = str(archetype)
+    return _ARCHETYPE_DISPLAY.get(key, key.replace("_", " ").title())
+
+_ARCHETYPE_NOTES = {
+    "well_calibrated_confident":
+        "Low error and low uncertainty; calibration is well-behaved.",
+    "well_calibrated_uncertain":
+        "High error is correctly signalled by high uncertainty.",
+    "overconfident_failure":
+        "Low uncertainty despite large global error — inspect closely.",
+    "underconfident_conservative":
+        "Low error despite high uncertainty; uncertainty is conservative.",
+    "high_aleatoric_flexible":
+        "Error is dominated by aleatoric spread across draws.",
+    "mirror_flip_case":
+        "Mirror-inverted draws dominate; chirality / fold sign issue.",
+}
+
+_RANKER_SHORT = {
+    "global_epistemic": "Global Epistemic",
+    "global_aleatoric": "Global Aleatoric",
+    "global_total": "Global Total",
+    "local_epistemic": "Local Epistemic",
+    "local_aleatoric": "Local Aleatoric",
+    "local_total": "Local Total",
+    "local_epistemic_mean": "Local Epistemic Mean",
+    "ens_rmsf_angstrom": "Ens RMSF",
+    "random": "Random",
+    "oracle": "Oracle",
+}
+
+
+def _get(mapping: Any, *keys: str, default: Any = None) -> Any:
+    cur = mapping
+    for key in keys:
+        try:
+            cur = cur[key]
+        except (KeyError, TypeError, IndexError):
+            return default
+        if cur is None:
+            return default
+    return cur
+
+
+def _label(mapping: Mapping[str, str], key: str) -> str:
+    return mapping.get(key, key.replace("_", " "))
+
+
+def _signed(value: Any, digits: int = 3) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if not np.isfinite(number):
+        return "—"
+    return f"{number:+.{digits}f}"
+
+
+def _ci_text(ci: Any, digits: int = 2) -> str:
+    if not isinstance(ci, (list, tuple)) or len(ci) < 2:
+        return "—"
+    return f"[{_fmt(ci[0], digits)}, {_fmt(ci[1], digits)}]"
+
+
+def _corr_ci_text(item: Mapping[str, Any] | None, field: str,
+                  digits: int = 4) -> str:
+    if not item:
+        return "—"
+    return (
+        f"{_fmt(item.get(field), digits)} "
+        f"{_ci_text(item.get(f'{field}_ci'), digits)}"
+    )
+
+
+def selective_curve_figure(
+    block: Mapping[str, Any],
+    series: Sequence[tuple[str, str]],
+    *,
+    title: str = "",
+    yaxis_title: str = "Selective risk",
+    height: int = 370,
+):
+    """Build a risk-coverage figure from stored selective curves."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    palette = [
+        "#2b6cb0", "#e67e22", "#27ae60", "#8e44ad", "#8b95a3", "#1c2430",
+    ]
+    for idx, (ranker, label) in enumerate(series):
+        item = block.get(ranker)
+        if not item:
+            continue
+        curve = item.get("curve") or {}
+        coverage = np.asarray(curve.get("coverage", []), dtype=np.float64)
+        risk = np.asarray(curve.get("risk", []), dtype=np.float64)
+        keep = np.isfinite(coverage) & np.isfinite(risk)
+        coverage, risk = coverage[keep] * 100.0, risk[keep]
+        if coverage.size == 0:
+            continue
+        color = palette[idx % len(palette)]
+        dash = "solid"
+        width = 2.5
+        if ranker == "random":
+            color, dash, width = "#8b95a3", "dot", 1.8
+        elif ranker == "oracle":
+            color, dash, width = "#1c2430", "dash", 1.8
+        name = f"{label} (AURC {_fmt(item.get('aurc'), 3)})"
+        fig.add_trace(go.Scatter(
+            x=coverage, y=risk, mode="lines", name=name,
+            line=dict(color=color, width=width, dash=dash),
+            hovertemplate=(
+                f"{label}<br>Coverage %{{x:.1f}}%"
+                "<br>Risk %{y:.4f}<extra></extra>"
+            ),
+        ))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=58, r=18, t=65, b=48),
+        paper_bgcolor="white",
+        xaxis_title="Coverage (%)", yaxis_title=yaxis_title,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def reliability_figure(
+    reliability: Mapping[str, Any], *, title: str = "", height: int = 370,
+):
+    """Build the two-series decile reliability plot with ± SE bars."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    series = (
+        ("global_epistemic vs 1 - tm_mean",
+         "Global Epistemic → 1 − TM Mean", "#2b6cb0"),
+        ("local_epistemic vs 1 - lddt_ca_hard",
+         "Local Epistemic → 1 − Hard lDDT-Cα", "#c0392b"),
+    )
+    for key, label, color in series:
+        bins = list(reliability.get(key) or [])
+        if not bins:
+            continue
+        x = np.array([item.get("bin", i + 1)
+                      for i, item in enumerate(bins)], dtype=np.float64)
+        y = np.array([item.get("mean_error", np.nan)
+                      for item in bins], dtype=np.float64)
+        counts = np.array([item.get("count", 0) for item in bins],
+                          dtype=np.float64)
+        std = np.array([item.get("std_error", np.nan)
+                        for item in bins], dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            se = np.where(counts > 0, std / np.sqrt(counts), np.nan)
+        unc = np.array([item.get("mean_uncertainty", np.nan)
+                        for item in bins], dtype=np.float64)
+        fig.add_trace(go.Scatter(
+            x=x, y=y, mode="lines+markers", name=label,
+            line=dict(color=color, width=2),
+            marker=dict(size=6, color=color),
+            error_y=dict(
+                type="data", array=se, visible=True, color=color,
+                thickness=1.2, width=3),
+            customdata=unc,
+            hovertemplate=(
+                f"{label}<br>Bin %{{x}}"
+                "<br>Mean uncertainty=%{customdata:.4f}"
+                "<br>Mean error=%{y:.4f}<extra></extra>"
+            ),
+        ))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=58, r=18, t=65, b=48),
+        paper_bgcolor="white",
+        xaxis_title="Uncertainty Decile (Bin 1 = lowest uncertainty)",
+        yaxis_title="Mean error",
+        xaxis=dict(tickmode="linear", dtick=1),
+        yaxis=dict(range=[0.0, 1.0]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def protein_error_uncertainty_figure(
+    per_protein: Sequence[Mapping[str, Any]],
+    examples: Sequence[Mapping[str, Any]],
+    *,
+    title: str = "",
+    height: int = 370,
+):
+    """Build the protein error-vs-uncertainty scatter with archetype stars."""
+    import plotly.graph_objects as go
+
+    x = _value_array(per_protein, "global_epistemic_unbiased")
+    tm = _value_array(per_protein, "tm_mean")
+    lddt = _value_array(per_protein, "lddt_ca_hard_mean")
+    y = 1.0 - tm
+    keep = (
+        np.isfinite(x) & (x > 0) & np.isfinite(y) & np.isfinite(lddt)
+    )
+    ids = [
+        str(rec.get("id", "")) for rec in per_protein
+    ]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=x[keep], y=y[keep], mode="markers", name="proteins",
+        text=[ids[i] for i in np.flatnonzero(keep)],
+        marker=dict(
+            size=7, color=lddt[keep], colorscale="RdYlBu",
+            cmin=0.0, cmax=1.0, opacity=0.85, showscale=True,
+            colorbar=dict(
+                title=dict(text="Hard lDDT-Cα", side="top"),
+                thickness=12, len=0.75)),
+        hovertemplate=(
+            "%{text}<br>Global Epistemic — Unbiased = %{x:.4f} Å²"
+            "<br>1 − TM Mean = %{y:.4f}"
+            "<br>Hard lDDT-Cα = %{marker.color:.4f}<extra></extra>"
+        ),
+    ))
+    by_index: dict[int, Mapping[str, Any]] = {}
+    for rec in per_protein:
+        raw = rec.get("index")
+        if raw is not None:
+            try:
+                by_index[int(raw)] = rec
+            except (TypeError, ValueError):
+                continue
+    star_x, star_y, star_text, star_hover = [], [], [], []
+    for example in examples:
+        raw = example.get("index")
+        if raw is None:
+            continue
+        try:
+            rec = by_index.get(int(raw))
+        except (TypeError, ValueError):
+            rec = None
+        if rec is None:
+            continue
+        gx = _metric_value(rec, "global_epistemic_unbiased")
+        gy = 1.0 - _metric_value(rec, "tm_mean")
+        if not (np.isfinite(gx) and gx > 0 and np.isfinite(gy)):
+            continue
+        short_id = Path(str(example.get("id", ""))).stem
+        archetype = str(example.get("archetype", ""))
+        star_x.append(gx)
+        star_y.append(gy)
+        star_text.append(short_id)
+        star_hover.append(
+            f"{short_id} · {archetype_label(archetype)}<br>TM Mean = "
+            f"{_fmt(_metric_value(rec, 'tm_mean'), 3)}"
+            f"<br>Global Epistemic = {_fmt(gx, 4)} Å²"
+        )
+    if star_x:
+        fig.add_trace(go.Scatter(
+            x=star_x, y=star_y, mode="markers+text", name="archetypes",
+            text=star_text, textposition="top center",
+            textfont=dict(size=9, color="#c0392b"),
+            marker=dict(
+                size=13, color="#c0392b", symbol="star",
+                line=dict(color="white", width=1)),
+            hovertext=star_hover, hoverinfo="text",
+        ))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=62, r=70, t=55, b=50),
+        paper_bgcolor="white",
+        xaxis_title="Global Epistemic — Unbiased (Å², log scale)",
+        yaxis_title="1 − TM Mean",
+        xaxis=dict(type="log", dtick=1),
+        yaxis=dict(range=[0.0, 1.05]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def _ablation_xy(
+    ablation: Sequence[Mapping[str, Any]], key: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x = np.array([row.get("M_s", np.nan) for row in ablation],
+                 dtype=np.float64)
+    mean = np.array([row.get(f"{key}_mean", np.nan)
+                     for row in ablation], dtype=np.float64)
+    std = np.array([row.get(f"{key}_std", np.nan)
+                    for row in ablation], dtype=np.float64)
+    return x, mean, std
+
+
+def corr_vs_m_figure(
+    ablation: Sequence[Mapping[str, Any]], *, title: str = "",
+    height: int = 350,
+):
+    """Build Spearman correlation vs ensemble size M with std bars."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    series = (
+        ("prot_spearman_epistemic_tm_err",
+         "Protein ρ (Ens-Medoid TM Err)", "#2b6cb0"),
+        ("prot_spearman_epistemic_lddt_err",
+         "Protein ρ (Hard lDDT Err)", "#e67e22"),
+        ("res_spearman_local_epistemic_vs_lddt_err",
+         "Residue ρ (Local Epi vs Hard lDDT)", "#27ae60"),
+    )
+    for key, label, color in series:
+        x, mean, std = _ablation_xy(ablation, key)
+        keep = np.isfinite(x) & np.isfinite(mean)
+        if not keep.any():
+            continue
+        fig.add_trace(go.Scatter(
+            x=x[keep], y=mean[keep], mode="lines+markers", name=label,
+            line=dict(color=color, width=2),
+            marker=dict(size=7, color=color),
+            error_y=dict(
+                type="data", array=std[keep], visible=True,
+                color=color, thickness=1.2, width=3),
+            hovertemplate=(
+                f"{label}<br>M=%{{x}}<br>ρ=%{{y:.4f}}"
+                "<br>std=%{error_y.array:.4f}<extra></extra>"
+            ),
+        ))
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=55, r=18, t=65, b=48),
+        paper_bgcolor="white",
+        xaxis_title="Ensemble size M", yaxis_title="Spearman ρ",
+        xaxis=dict(dtick=1),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def accuracy_stability_vs_m_figure(
+    ablation: Sequence[Mapping[str, Any]], *, title: str = "",
+    height: int = 350,
+):
+    """Build ensemble-medoid TM and cross-subset CV vs M on twin axes."""
+    from plotly.subplots import make_subplots
+    import plotly.graph_objects as go
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    x, tm, tm_std = _ablation_xy(ablation, "tm_ens_medoid")
+    keep = np.isfinite(x) & np.isfinite(tm)
+    if keep.any():
+        fig.add_trace(go.Scatter(
+            x=x[keep], y=tm[keep], mode="lines+markers",
+            name="Ensemble-Medoid TM (SO(3))",
+            line=dict(color="#2b6cb0", width=2),
+            marker=dict(size=7, color="#2b6cb0"),
+            error_y=dict(
+                type="data", array=tm_std[keep], visible=True,
+                color="#2b6cb0", thickness=1.2, width=3),
+            hovertemplate=(
+                "Ensemble-Medoid TM<br>M=%{x}<br>TM=%{y:.4f}"
+                "<br>std=%{error_y.array:.4f}<extra></extra>"
+            ),
+        ), secondary_y=False)
+    cv = np.array([row.get("epistemic_cross_subset_cv", np.nan)
+                   for row in ablation], dtype=np.float64)
+    keep_cv = np.isfinite(x) & np.isfinite(cv)
+    if keep_cv.any():
+        fig.add_trace(go.Scatter(
+            x=x[keep_cv], y=cv[keep_cv], mode="lines+markers",
+            name="Epistemic Cross-Subset CV",
+            line=dict(color="#c0392b", width=2, dash="dot"),
+            marker=dict(size=7, color="#c0392b"),
+            hovertemplate=(
+                "Cross-Subset CV<br>M=%{x}<br>CV=%{y:.4f}"
+                "<extra></extra>"
+            ),
+        ), secondary_y=True)
+    fig.update_xaxes(title_text="Ensemble size M", dtick=1)
+    fig.update_yaxes(
+        title_text="Ensemble-Medoid TM (SO(3))", secondary_y=False)
+    fig.update_yaxes(
+        title_text="Epistemic Cross-Subset CV", secondary_y=True)
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=58, r=58, t=65, b=48),
+        paper_bgcolor="white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def _corr_rows_full(
+    pairs: Mapping[str, Any], predictors: Sequence[str],
+    errors: Sequence[str], *, n_key: str,
+) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for predictor in predictors:
+        for error in errors:
+            item = _get(pairs, predictor, error)
+            if not item:
+                continue
+            rows.append([
+                _label(_PREDICTOR_LABELS, predictor),
+                _label(_ERROR_LABELS, error),
+                _corr_ci_text(item, "spearman"),
+                _corr_ci_text(item, "pearson"),
+                str(item.get(n_key, "—")),
+            ])
+    return rows
+
+
+def _within_rows_full(
+    within: Mapping[str, Any], predictors: Sequence[str],
+    errors: Sequence[str],
+) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for predictor in predictors:
+        for error in errors:
+            item = _get(within, predictor, error)
+            if not item:
+                continue
+            iqr = item.get("iqr") or [float("nan")] * 2
+            rows.append([
+                _label(_PREDICTOR_LABELS, predictor),
+                _label(_ERROR_LABELS, error),
+                _fmt(item.get("median"), 4),
+                _fmt(item.get("mean"), 4),
+                f"[{_fmt(iqr[0], 4)}, {_fmt(iqr[1], 4)}]",
+                _fmt(item.get("fraction_positive"), 3),
+                str(item.get("n_proteins", "—")),
+            ])
+    return rows
+
+
+def _selective_rows_full(
+    block: Mapping[str, Any],
+) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for risk_name, per_ranker in block.items():
+        for ranker, item in (per_ranker or {}).items():
+            at = item.get("value_at_coverage") or {}
+            rows.append([
+                _label(_RISK_LABELS, risk_name),
+                _label(_RANKER_SHORT, ranker),
+                _corr_ci_text(item, "aurc", 4),
+                _fmt(item.get("oracle_aurc"), 4),
+                _corr_ci_text(item, "e_aurc", 4),
+                _fmt(at.get("50%"), 4),
+                _fmt(at.get("70%"), 4),
+                _fmt(at.get("80%"), 4),
+                _fmt(at.get("90%"), 4),
+                _fmt(at.get("100%"), 4),
+            ])
+    return rows
+
+
+def _auroc_rows_full(block: Mapping[str, Any]) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for predictor, tasks in block.items():
+        for task, item in (tasks or {}).items():
+            rows.append([
+                _label(_PREDICTOR_LABELS, predictor),
+                _label(_FLAG_LABELS, task),
+                _fmt(item.get("auroc"), 4),
+                _ci_text(item.get("ci"), 4),
+                str(item.get("n_pos", "—")),
+                str(item.get("n_neg", "—")),
+            ])
+    return rows
+
+
+def write_calibration_report(
+    out_dir: Path | str,
+    *,
+    summary: Mapping[str, Any],
+    per_protein: Sequence[Mapping[str, Any]],
+    links: Mapping[int, str] | None = None,
+    title: str = "Calibration Report",
+    plotly_js: str = "directory",
+) -> Path:
+    """Write the visual calibration report with headline + auxiliary."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    js_src = resolve_plotlyjs(out_dir, plotly_js, depth=0)
+    link_by_idx = _link_map(links)
+    pooled = summary.get("pooled_residue", {}) or {}
+    within = summary.get("within_protein", {}) or {}
+    prot_corr = summary.get("protein_corr", {}) or {}
+    sel_prot = summary.get("selective_protein", {}) or {}
+    sel_res = summary.get("selective_residue", {}) or {}
+    auroc_prot = summary.get("auroc_protein", {}) or {}
+    auroc_res = summary.get("auroc_residue", {}) or {}
+    reliability = summary.get("reliability", {}) or {}
+    ablation = list(summary.get("ablation") or [])
+    predictors = list(summary.get("predictors") or [])
+    res_predictors = list(
+        summary.get("residue_predictors") or predictors)
+    res_errors = list(summary.get("residue_errors") or [])
+    prot_errors = list(summary.get("protein_errors") or [])
+
+    res_lddt = _get(pooled, "local_epistemic", "res_err_lddt_hard") or {}
+    res_ca = _get(pooled, "local_epistemic", "res_err_ca_angstrom") or {}
+    res_lddt_within = _get(
+        within, "local_epistemic", "res_err_lddt_hard") or {}
+    prot_tm = _get(prot_corr, "global_epistemic", "prot_err_tm_mean") or {}
+    prot_lddt_hint = _get(
+        prot_corr, "local_epistemic_mean", "prot_err_lddt_hard_mean") or {}
+    tm_sel = _get(sel_prot, "1 - tm_mean") or {}
+    tm_core = _get(tm_sel, "global_epistemic") or {}
+    tm_80 = _get(tm_core, "value_at_coverage", "80%")
+    tm_100 = _get(tm_core, "value_at_coverage", "100%")
+    tm_e_aurc = tm_core.get("e_aurc")
+    lddt_prot_e = _get(
+        sel_prot, "1 - lddt_ca_hard_mean", "global_epistemic", "e_aurc")
+    auroc_prot_tm = _get(
+        auroc_prot, "global_epistemic", "tm_mean < 0.50", "auroc")
+    auroc_prot_lddt = _get(
+        auroc_prot, "local_epistemic_mean",
+        "lddt_ca_hard_mean < 0.60", "auroc")
+    auroc_res_lddt = _get(
+        auroc_res, "local_epistemic", "lddt_ca_hard < 0.60", "auroc")
+    auroc_res_ca = _get(
+        auroc_res, "local_epistemic", "ca_err_angstrom > 4.0", "auroc")
+    auroc_res_rmsf = _get(
+        auroc_res, "ens_rmsf_angstrom",
+        "ca_err_angstrom > 4.0", "auroc")
+
+    kpi_rows = [
+        ("Residue ρ (Epistemic vs. Hard lDDT)",
+         _signed(res_lddt.get("spearman"), 3),
+         f"95% CI {_ci_text(res_lddt.get('spearman_ci'))} · "
+         f"within-chain median {_fmt(res_lddt_within.get('median'), 3)} · "
+         f"vs Cα Err {_signed(res_ca.get('spearman'), 3)}"),
+        ("Protein ρ (Epistemic vs. TM Err)",
+         _signed(prot_tm.get("spearman"), 3),
+         f"95% CI {_ci_text(prot_tm.get('spearman_ci'))} · "
+         f"vs Hard lDDT {_signed(prot_lddt_hint.get('spearman'), 3)} "
+         "(local epi)"),
+        ("Selective TM @ 80% Coverage", _fmt(tm_80, 3),
+         f"vs {_fmt(tm_100, 3)} @ 100% · TM E-AURC "
+         f"{_fmt(tm_e_aurc, 3)} · Hard lDDT E-AURC "
+         f"{_fmt(lddt_prot_e, 3)}"),
+        ("High-Error AUROC (Protein)", _fmt(auroc_prot_tm, 3),
+         f"TM < 0.50 · {_fmt(auroc_prot_lddt, 3)} Hard lDDT < 0.60 "
+         "(local epi)"),
+        ("High-Error AUROC (Residue)", _fmt(auroc_res_lddt, 3),
+         f"Hard lDDT < 0.60 · {_fmt(auroc_res_ca, 3)} Cα Err > 4 Å "
+         f"(RMSF {_fmt(auroc_res_rmsf, 3)})"),
+    ]
+
+    prot_block = tm_sel
+    res_block = _get(sel_res, "1 - lddt_ca_hard") or {}
+    fig_prot_sel = selective_curve_figure(
+        prot_block,
+        [("global_epistemic", "Global Epistemic"),
+         ("global_aleatoric", "Global Aleatoric"),
+         ("global_total", "Global Total"),
+         ("random", "Random"), ("oracle", "Oracle")],
+        yaxis_title="Selective risk (1 − TM Mean)", height=370)
+    fig_res_sel = selective_curve_figure(
+        res_block,
+        [("local_epistemic", "Local Epistemic"),
+         ("local_aleatoric", "Local Aleatoric"),
+         ("local_total", "Local Total"),
+         ("ens_rmsf_angstrom", "Ens RMSF"),
+         ("random", "Random"), ("oracle", "Oracle")],
+        yaxis_title="Selective risk (1 − Hard lDDT-Cα)", height=370)
+    fig_rel = reliability_figure(reliability, height=370)
+    examples = list(summary.get("examples") or [])
+    fig_unc = protein_error_uncertainty_figure(
+        per_protein, examples, height=370)
+    section1 = render_section(
+        "calibration", "Calibration & Selective Prediction",
+        _fig_grid([
+            (fig_prot_sel, "Protein Selective Prediction (Risk–Coverage)"),
+            (fig_res_sel, "Residue Selective Prediction (Risk–Coverage)"),
+            (fig_rel, "Decile Reliability (Mean Error ± SE)"),
+            (fig_unc, "Protein Error vs. Uncertainty — Diagnostic "
+                      "Archetypes"),
+        ]))
+
+    residue_corr_rows = []
+    for predictor in ("local_epistemic", "local_aleatoric",
+                      "local_total", "ens_rmsf_angstrom"):
+        for error in ("res_err_lddt_hard", "res_err_ca_angstrom"):
+            p_item = _get(pooled, predictor, error) or {}
+            w_item = _get(within, predictor, error) or {}
+            residue_corr_rows.append([
+                _label(_PREDICTOR_LABELS, predictor),
+                _label(_ERROR_LABELS, error),
+                _corr_ci_text(p_item, "spearman"),
+                _corr_ci_text(p_item, "pearson"),
+                _fmt(w_item.get("median"), 4),
+                _fmt(w_item.get("fraction_positive"), 3),
+            ])
+    residue_corr_table = render_summary_table(
+        "Residue Correlation Summary (Pooled & Within-Protein)",
+        ["Predictor", "Target Error", "Pooled ρ [95% CI]",
+         "Pearson r [95% CI]", "Within-Protein Median ρ",
+         "Fraction > 0"],
+        residue_corr_rows, raw_html=True,
+        note=("CIs are protein-clustered percentile bootstrap CIs; all "
+              "four predictors are shown against both residue error "
+              "targets."))
+
+    protein_corr_rows = []
+    for predictor in ("global_epistemic", "global_aleatoric",
+                      "global_total", "local_epistemic_mean"):
+        tm_item = _get(prot_corr, predictor, "prot_err_tm_mean") or {}
+        lddt_item = _get(
+            prot_corr, predictor, "prot_err_lddt_hard_mean") or {}
+        protein_corr_rows.append([
+            _label(_PREDICTOR_LABELS, predictor),
+            _corr_ci_text(tm_item, "spearman"),
+            _fmt(tm_item.get("pearson"), 4),
+            _corr_ci_text(lddt_item, "spearman"),
+            _fmt(lddt_item.get("pearson"), 4),
+        ])
+    protein_corr_table = render_summary_table(
+        "Protein Correlation Summary (Balanced Targets)",
+        ["Predictor", "1 − TM Mean: ρ [95% CI]",
+         "1 − TM Mean: Pearson r",
+         "1 − Hard lDDT-Cα: ρ [95% CI]",
+         "1 − Hard lDDT-Cα: Pearson r"],
+        protein_corr_rows, raw_html=True)
+
+    tm_sel_rows = []
+    for ranker, label in (
+        ("global_epistemic", "Global Epistemic"),
+        ("global_aleatoric", "Global Aleatoric"),
+        ("global_total", "Global Total"),
+        ("random", "Random"), ("oracle", "Oracle"),
+    ):
+        item = tm_sel.get(ranker) or {}
+        at = item.get("value_at_coverage") or {}
+        auroc_value = _get(
+            auroc_prot, ranker, "tm_mean < 0.50", "auroc")
+        tm_sel_rows.append([
+            label,
+            _fmt(item.get("aurc"), 4),
+            _fmt(item.get("e_aurc"), 4),
+            _fmt(at.get("50%"), 4),
+            _fmt(at.get("80%"), 4),
+            _fmt(at.get("100%"), 4),
+            _fmt(auroc_value, 4),
+        ])
+    tm_sel_table = render_summary_table(
+        "Selective Prediction & AUROC — TM (Protein)",
+        ["Ranked by", "AURC", "E-AURC", "Retained TM @ 50%",
+         "Retained TM @ 80%", "Retained TM @ 100%",
+         "AUROC (TM < 0.50)"],
+        tm_sel_rows, raw_html=True,
+        note=("Lower AURC/E-AURC is better; retained TM = 1 − risk at "
+              "the listed coverage."))
+
+    res_sel_rows = []
+    for ranker, label in (
+        ("local_epistemic", "Local Epistemic"),
+        ("local_aleatoric", "Local Aleatoric"),
+        ("local_total", "Local Total"),
+        ("ens_rmsf_angstrom", "Ens RMSF"),
+    ):
+        item = res_block.get(ranker) or {}
+        auroc_lddt = _get(
+            auroc_res, ranker, "lddt_ca_hard < 0.60", "auroc")
+        auroc_ca = _get(
+            auroc_res, ranker, "ca_err_angstrom > 4.0", "auroc")
+        res_sel_rows.append([
+            label,
+            _fmt(item.get("aurc"), 4),
+            _fmt(item.get("e_aurc"), 4),
+            _fmt(auroc_lddt, 4),
+            _fmt(auroc_ca, 4),
+        ])
+    res_sel_table = render_summary_table(
+        "Selective Prediction & AUROC — Residue Hard lDDT",
+        ["Ranked by", "AURC", "E-AURC", "AUROC (lDDT < 0.60)",
+         "AUROC (Cα > 4 Å)"],
+        res_sel_rows, raw_html=True,
+        note=("Residue-level CIs use a protein-clustered bootstrap."))
+
+    section2 = render_section(
+        "metrics", "Headline Calibration Metrics",
+        residue_corr_table + protein_corr_table
+        + tm_sel_table + res_sel_table)
+
+    fig_m_corr = corr_vs_m_figure(ablation, height=350)
+    fig_m_acc = accuracy_stability_vs_m_figure(ablation, height=350)
+    m_rows = []
+    for row in ablation:
+        epi_mean = row.get("mean_global_epistemic_unbiased")
+        cv = row.get("epistemic_cross_subset_cv")
+        m_rows.append([
+            str(row.get("M_s", "—")),
+            str(row.get("n_subsets", "—")),
+            _mean_std_text(row.get("tm_ens_medoid_mean"),
+                           row.get("tm_ens_medoid_std"), 4),
+            _mean_std_text(row.get("prot_spearman_epistemic_tm_err_mean"),
+                           row.get("prot_spearman_epistemic_tm_err_std"), 4),
+            _mean_std_text(
+                row.get("res_spearman_local_epistemic_vs_lddt_err_mean"),
+                row.get("res_spearman_local_epistemic_vs_lddt_err_std"), 4),
+            _mean_std_text(row.get("prot_e_aurc_tm_mean"),
+                           row.get("prot_e_aurc_tm_std"), 4),
+            f"{_fmt(epi_mean, 4)} (CV {_fmt(cv, 3)})",
+        ])
+    m_table = render_summary_table(
+        "Ensemble Size (M) Scaling Summary",
+        ["M", "Subsets", "Ens-Medoid TM",
+         "Protein ρ (Ens-Medoid TM Err)",
+         "Residue ρ (Hard lDDT Err)",
+         "Protein E-AURC (Ens-Medoid TM)",
+         "Global Epistemic Mean (Å²) & CV"],
+        m_rows, raw_html=True,
+        note=("Each row averages unique random member subsets of size M; "
+              "Ens-Medoid TM Err is explicitly the ensemble-medoid error "
+              "target, distinct from Section 2's single-member TM Mean."))
+    section3 = render_section(
+        "m-scaling", "Ensemble Size (M) Scaling",
+        _fig_grid([
+            (fig_m_corr, "Correlation vs. Ensemble Size M"),
+            (fig_m_acc, "Accuracy & Estimator Stability vs. M"),
+        ]) + m_table)
+
+    case_rows = []
+    for example in examples:
+        archetype = str(example.get("archetype", ""))
+        protein_id = str(example.get("id", ""))
+        href = example.get("href")
+        name_html = (
+            f'<a href="{html.escape(str(href))}">'
+            f"{html.escape(protein_id)}</a>"
+            if href else html.escape(protein_id)
+        )
+        case_rows.append([
+            html.escape(archetype_label(archetype)),
+            name_html,
+            _fmt(example.get("length"), 0),
+            _fmt(example.get("tm_mean"), 3),
+            _fmt(example.get("lddt_ca_hard_mean"), 4),
+            f"{_fmt(example.get('global_epistemic_unbiased'), 3)} / "
+            f"{_fmt(example.get('global_aleatoric_unbiased'), 3)}",
+            f"{_fmt(example.get('within_spearman_epistemic_lddt'), 3)} / "
+            f"{_fmt(example.get('within_spearman_epistemic_ca'), 3)}",
+            html.escape(_ARCHETYPE_NOTES.get(
+                archetype, "Representative diagnostic protein.")),
+        ])
+    case_table = render_summary_table(
+        "Diagnostic Case Studies",
+        ["Archetype", "Protein", "L", "TM Mean", "Hard lDDT-Cα",
+         "Global Epi / Ale (Å²)", "Within-Chain ρ (lDDT / Cα)",
+         "Takeaway"],
+        case_rows, raw_html=True,
+        note=("Examples link to individual diagnostic pages; the six "
+              "archetypes cover the balanced success/failure spectrum."))
+    section4 = render_section(
+        "cases", "Diagnostic Case Studies", case_table)
+
+    full_corr_tables = (
+        render_summary_table(
+            "Per-Protein Correlations (Full)",
+            ["Predictor", "Error", "Spearman ρ [95% CI]",
+             "Pearson r [95% CI]", "N"],
+            _corr_rows_full(
+                prot_corr, predictors, prot_errors, n_key="n_proteins"),
+            raw_html=True)
+        + render_summary_table(
+            "Pooled Residue Correlations (Full)",
+            ["Predictor", "Error", "Spearman ρ [95% CI]",
+             "Pearson r [95% CI]", "N"],
+            _corr_rows_full(
+                pooled, res_predictors, res_errors, n_key="n_residues"),
+            raw_html=True)
+        + render_summary_table(
+            "Within-Protein Localization (Full)",
+            ["Predictor", "Error", "Median ρ", "Mean ρ", "IQR",
+             "Fraction > 0", "N proteins"],
+            _within_rows_full(within, res_predictors, res_errors),
+            raw_html=True)
+    )
+    sel_headers_full = [
+        "Risk", "Ranked by", "AURC [95% CI]", "Oracle AURC",
+        "E-AURC [95% CI]", "Retained @ 50%", "Retained @ 70%",
+        "Retained @ 80%", "Retained @ 90%", "Retained @ 100%",
+    ]
+    full_sel_tables = (
+        render_summary_table(
+            "Protein Selective Prediction (All Risk Blocks)",
+            sel_headers_full, _selective_rows_full(sel_prot),
+            raw_html=True)
+        + render_summary_table(
+            "Residue Selective Prediction (All Risk Blocks)",
+            sel_headers_full, _selective_rows_full(sel_res),
+            raw_html=True)
+        + render_summary_table(
+            "Protein High-Error AUROC (Full)",
+            ["Predictor", "Flag", "AUROC", "95% CI", "n pos", "n neg"],
+            _auroc_rows_full(auroc_prot), raw_html=True)
+        + render_summary_table(
+            "Residue High-Error AUROC (Full)",
+            ["Predictor", "Flag", "AUROC", "95% CI", "n pos", "n neg"],
+            _auroc_rows_full(auroc_res), raw_html=True)
+    )
+    rel_rows = []
+    for name, bins in reliability.items():
+        for item in bins:
+            rel_rows.append([
+                _label(_PAIR_LABELS, name),
+                str(item.get("bin", "")),
+                _fmt(item.get("mean_uncertainty"), 4),
+                _fmt(item.get("mean_error"), 4),
+                _fmt(item.get("std_error"), 4),
+                str(item.get("count", "")),
+            ])
+    rel_table = render_summary_table(
+        "Raw Decile Reliability Table (10 equal-count bins)",
+        ["Pair", "Bin", "Mean uncertainty", "Mean error",
+         "Std error", "Count"],
+        rel_rows, raw_html=True)
+    pp_headers = [
+        "#", "Protein", "Chain", "Length", "TM Mean", "TM Mirror-Inv",
+        "Hard lDDT-Cα", "RMSD (Å)",
+        "Global Epistemic — Unbiased (Å²)",
+        "Global Aleatoric — Unbiased (Å²)", "Epistemic Share (%)",
+        "Within-Protein ρ (Epistemic vs Hard lDDT)",
+        "Mirror Flip Rate (%)",
+    ]
+    pp_rows: List[List[str]] = []
+    for i, rec in enumerate(per_protein):
+        pp_rows.append([
+            str(i),
+            _protein_cell(rec.get("id", ""), i, link_by_idx),
+            html.escape(str(rec.get("chain", ""))),
+            _fmt(rec.get("length"), 0),
+            _fmt(_metric_value(rec, "tm_mean"), 3),
+            _fmt(_metric_value(rec, "tm_mirror_inv_mean"), 3),
+            _fmt(_metric_value(rec, "lddt_ca_hard_mean"), 4),
+            _fmt(_metric_value(rec, "rmsd_angstrom"), 3),
+            _fmt(_metric_value(rec, "global_epistemic_unbiased"), 4),
+            _fmt(_metric_value(rec, "global_aleatoric_unbiased"), 4),
+            _fmt(_metric_value(
+                rec, "epistemic_fraction_global_unbiased_pct"), 2),
+            _fmt(_metric_value(
+                rec, "within_spearman_epistemic_lddt"), 3),
+            _fmt(_metric_value(rec, "prot_mirror_flip_rate_pct"), 2),
+        ])
+    pp_table = render_summary_table(
+        f"Full Per-Protein Calibration Table ({len(per_protein)} proteins)",
+        pp_headers, pp_rows, raw_html=True)
+    aux_body = (
+        '<h3>Full Correlation Matrices</h3>' + full_corr_tables
+        + '<h3 style="margin-top:18px">Selective Prediction & AUROC '
+          'Matrices</h3>' + full_sel_tables
+        + '<h3 style="margin-top:18px">Raw Decile Reliability</h3>'
+        + rel_table
+        + '<h3 style="margin-top:18px">Full Per-Protein Calibration '
+          'Table</h3>' + pp_table
+    )
+    details = render_details(
+        f"Auxiliary Diagnostics — Full Correlation, Selective Prediction, "
+        f"Reliability & Per-Protein Tables ({len(per_protein)} proteins)",
+        aux_body, details_id="auxiliary")
+
+    subtitle = (
+        f"M={summary.get('M', '—')} · K={summary.get('K', '—')} · "
+        f"N={summary.get('N', '—')} · estimator="
+        f"{summary.get('estimator', 'unbiased')} · "
+        f"cutoff={summary.get('cutoff', '—')} Å · "
+        f"n_boot={summary.get('n_boot', '—')}"
+    )
+    nav = [
+        ("calibration", "Calibration & Selective Prediction"),
+        ("metrics", "Headline Calibration Metrics"),
+        ("m-scaling", "Ensemble Size (M) Scaling"),
+        ("cases", "Diagnostic Case Studies"),
+        ("auxiliary", "Auxiliary Diagnostics"),
+    ]
+    page = render_html_page(
+        title, subtitle, kpi_rows,
+        [section1, section2, section3, section4, details],
+        plotly_js_src=js_src, nav=nav)
+    path = out_dir / "calibration_report.html"
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+def calibration_3d_figure(
+    per_residue: Mapping[str, Any], *, title: str = "",
+    label: str = "Unbiased",
+):
+    """Build the 1x2 3D true-error vs predicted-epistemic comparison."""
+    from plotly.subplots import make_subplots
+
+    indices = np.asarray(per_residue["indices"])
+    xyz = np.asarray(per_residue["xyz"], dtype=np.float64)
+    err_lddt = np.asarray(
+        per_residue["error_lddt"], dtype=np.float64)
+    local_epi = np.asarray(
+        per_residue["local_epistemic"], dtype=np.float64)
+    valid = np.isfinite(xyz).all(axis=-1)
+    fig = make_subplots(
+        rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
+        subplot_titles=(
+            "True 1 − Hard lDDT-Cα (per residue)",
+            f"Predicted Local Epistemic — {label} (Å²)",
+        ),
+        horizontal_spacing=0.03,
+    )
+    error_vals = np.where(valid, err_lddt, 0.0)
+    error_sizes = 4.0 + 16.0 * np.clip(error_vals, 0.0, 1.0)
+    _add_chain(
+        fig, xyz, valid, 1, name="true error", color="#555555",
+        width=2.5, values=error_vals, value_sizes=error_sizes,
+        colorscale="RdYlBu_r", value_range=(0.0, 1.0),
+        cbar_title="1 − Hard lDDT-Cα (true error)", cbar_x=0.23,
+        cbar_y=-0.08, cbar_len=0.36, show_legend=False)
+    epi_vals = np.where(valid, local_epi, 0.0)
+    epi_top = max(_finite_max(local_epi), 1e-3)
+    epi_sizes = 4.0 + 16.0 * np.clip(
+        np.where(valid, epi_vals / epi_top, 0.0), 0.0, 1.0)
+    _add_chain(
+        fig, xyz, valid, 2, name="epistemic", color="#555555",
+        width=2.5, values=epi_vals, value_sizes=epi_sizes,
+        colorscale="Magma", value_range=(0.0, epi_top),
+        cbar_title=f"Local Epistemic Var — {label} (Å²)", cbar_x=0.77,
+        cbar_y=-0.08, cbar_len=0.36, show_legend=False)
+    fig.update_scenes(
+        xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
+        aspectmode="data")
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=460, margin=dict(l=10, r=10, t=65, b=85),
+        paper_bgcolor="white",
+    )
+    return fig
+
+
+def calibration_track_figure(
+    per_residue: Mapping[str, Any], *, title: str = "",
+    label: str = "Unbiased",
+):
+    """Build a synchronized 2-row 1D residue track with twin top axes."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    indices = np.asarray(per_residue["indices"])
+    err_lddt = np.asarray(
+        per_residue["error_lddt"], dtype=np.float64)
+    err_ca = np.asarray(per_residue["error_ca"], dtype=np.float64)
+    local_epi = np.asarray(
+        per_residue["local_epistemic"], dtype=np.float64)
+    local_ale = np.asarray(
+        per_residue["local_aleatoric"], dtype=np.float64)
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+        specs=[[{"secondary_y": True}], [{}]],
+    )
+    fig.add_trace(go.Scatter(
+        x=indices, y=err_lddt, mode="lines+markers",
+        name="1 − Hard lDDT-Cα",
+        line=dict(color="#c0392b", width=1.5),
+        marker=dict(size=3, color="#c0392b"),
+        hovertemplate=(
+            "Residue %{x}<br>1 − Hard lDDT-Cα = %{y:.4f}"
+            "<extra></extra>"
+        ),
+    ), row=1, col=1, secondary_y=False)
+    fig.add_trace(go.Scatter(
+        x=indices, y=err_ca, mode="lines+markers",
+        name="True Cα Error (Å)",
+        line=dict(color="#e67e22", width=1.5, dash="dot"),
+        marker=dict(size=3, color="#e67e22"),
+        hovertemplate=(
+            "Residue %{x}<br>True Cα Error = %{y:.3f} Å"
+            "<extra></extra>"
+        ),
+    ), row=1, col=1, secondary_y=True)
+    fig.add_trace(go.Scatter(
+        x=indices, y=local_epi, mode="lines+markers",
+        name=f"Local Epistemic — {label} (Å²)",
+        line=dict(color="#2b6cb0", width=1.5),
+        marker=dict(size=3, color="#2b6cb0"),
+        hovertemplate=(
+            "Residue %{x}<br>Local Epistemic = %{y:.4f} Å²"
+            "<extra></extra>"
+        ),
+    ), row=2, col=1)
+    fig.add_trace(go.Scatter(
+        x=indices, y=local_ale, mode="lines+markers",
+        name=f"Local Aleatoric — {label} (Å²)",
+        line=dict(color="#27ae60", width=1.5),
+        marker=dict(size=3, color="#27ae60"),
+        hovertemplate=(
+            "Residue %{x}<br>Local Aleatoric = %{y:.4f} Å²"
+            "<extra></extra>"
+        ),
+    ), row=2, col=1)
+    fig.update_yaxes(
+        title_text="1 − Hard lDDT-Cα", range=[0.0, 1.0],
+        row=1, col=1, secondary_y=False)
+    fig.update_yaxes(
+        title_text="Cα Error (Å)", row=1, col=1, secondary_y=True)
+    fig.update_yaxes(
+        title_text="Variance (Å²)", row=2, col=1)
+    fig.update_xaxes(
+        title_text="Residue Position (0-indexed)", row=2, col=1)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=440, margin=dict(l=58, r=62, t=65, b=48),
+        paper_bgcolor="white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def calibration_scatter_figure(
+    per_residue: Mapping[str, Any], *, title: str = "",
+    label: str = "Unbiased", rho_lddt: float | None = None,
+    pearson_lddt: float | None = None, height: int = 340,
+):
+    """Build the per-residue epistemic vs true-error scatter."""
+    import plotly.graph_objects as go
+
+    indices = np.asarray(per_residue["indices"])
+    err_lddt = np.asarray(
+        per_residue["error_lddt"], dtype=np.float64)
+    err_ca = np.asarray(per_residue["error_ca"], dtype=np.float64)
+    local_epi = np.asarray(
+        per_residue["local_epistemic"], dtype=np.float64)
+    keep = np.isfinite(local_epi) & np.isfinite(err_lddt)
+    fig = go.Figure(go.Scatter(
+        x=local_epi[keep], y=err_lddt[keep], mode="markers",
+        marker=dict(size=6, color="#2b6cb0", opacity=0.8),
+        customdata=np.stack(
+            [indices[keep], err_ca[keep]], axis=1) if keep.any()
+        else np.zeros((0, 2)),
+        hovertemplate=(
+            "Residue Position %{customdata[0]}<br>"
+            f"Local Epistemic — {label} (Å²) = %{{x:.4f}}<br>"
+            "1 − Hard lDDT-Cα = %{y:.4f}<br>"
+            "Cα Error (Å) = %{customdata[1]:.3f}<extra></extra>"
+        ),
+    ))
+    annotation = ""
+    if rho_lddt is not None and np.isfinite(rho_lddt):
+        annotation = f"Spearman ρ = {_fmt(rho_lddt, 3)}"
+        if pearson_lddt is not None and np.isfinite(pearson_lddt):
+            annotation += f" · Pearson r = {_fmt(pearson_lddt, 3)}"
+    if annotation:
+        fig.add_annotation(
+            text=annotation, xref="paper", yref="paper",
+            x=0.02, y=0.98, xanchor="left", yanchor="top",
+            showarrow=False, font=dict(size=11),
+            bgcolor="rgba(255,255,255,0.85)",
+            bordercolor="#ccc", borderwidth=1,
+        )
+    fig.update_layout(
+        title=dict(text=title, x=0.02, xanchor="left"),
+        height=height, margin=dict(l=58, r=18, t=48, b=48),
+        paper_bgcolor="white",
+        xaxis_title=f"Local Epistemic — {label} (Å²)",
+        yaxis_title="1 − Hard lDDT-Cα",
+    )
+    return fig
+
+
+_CALIBRATION_TABLE_ORDER = (
+    ("Archetype", "archetype", None),
+    ("Protein ID", "id", None),
+    ("Chain", "chain", None),
+    ("Valid Length", "length", None),
+    ("TM Mean (SO(3))", "tm_mean", 4),
+    ("TM Ens-Medoid (SO(3))", "tm_ens_medoid", 4),
+    ("TM Mirror-Inv (O(3))", "tm_mirror_inv_mean", 4),
+    ("Hard lDDT-Cα (mean)", "lddt_ca_hard_mean", 4),
+    ("Smooth lDDT-Cα (medoid)", "lddt_ca_smooth_medoid", 4),
+    ("RMSD (Å)", "rmsd_angstrom", 3),
+    ("Mirror Flip Rate (%)", "prot_mirror_flip_rate_pct", 2),
+    ("Global Aleatoric — Unbiased (Å²)",
+     "global_aleatoric_unbiased", 4),
+    ("Global Aleatoric — Plug-in (Å²)", "global_aleatoric_plugin", 4),
+    ("Global Epistemic — Unbiased (Å²)",
+     "global_epistemic_unbiased", 4),
+    ("Global Epistemic — Plug-in (Å²)", "global_epistemic_plugin", 4),
+    ("Global Total — Unbiased (Å²)", "global_total_unbiased", 4),
+    ("Global Total — Plug-in (Å²)", "global_total_plugin", 4),
+    ("Local Aleatoric — Unbiased (Å²)", "local_aleatoric_unbiased", 4),
+    ("Local Aleatoric — Plug-in (Å²)", "local_aleatoric_plugin", 4),
+    ("Local Epistemic — Unbiased (Å²)", "local_epistemic_unbiased", 4),
+    ("Local Epistemic — Plug-in (Å²)", "local_epistemic_plugin", 4),
+    ("Local Total — Unbiased (Å²)", "local_total_unbiased", 4),
+    ("Local Total — Plug-in (Å²)", "local_total_plugin", 4),
+    ("Epistemic Share — Unbiased (%)",
+     "epistemic_fraction_global_unbiased_pct", 2),
+    ("Within-protein Spearman ρ (Epistemic vs Hard lDDT)",
+     "within_spearman_epistemic_lddt", 4),
+    ("Within-protein Pearson r (Epistemic vs Hard lDDT)",
+     "within_pearson_epistemic_lddt", 4),
+    ("Within-protein Spearman ρ (Epistemic vs Cα Error)",
+     "within_spearman_epistemic_ca", 4),
+    ("Within-protein Pearson r (Epistemic vs Cα Error)",
+     "within_pearson_epistemic_ca", 4),
+)
+
+
+def _calibration_rows(
+    protein: Mapping[str, Any],
+) -> List[tuple[str, str]]:
+    rows: List[tuple[str, str]] = []
+    for label, key, digits in _CALIBRATION_TABLE_ORDER:
+        if key not in protein or protein[key] is None:
+            continue
+        value = protein[key]
+        if digits is None:
+            if key == "length":
+                try:
+                    text = str(int(float(value)))
+                except (TypeError, ValueError):
+                    text = str(value)
+            else:
+                text = str(value)
+        else:
+            text = _fmt(value, digits)
+        rows.append((label, text))
+    return rows
+
+
+def write_calibration_protein_html(
+    path: Path | str,
+    *,
+    protein: Mapping[str, Any],
+    per_residue: Mapping[str, Any],
+    title: str = "Calibration example",
+    subtitle: str | None = None,
+    plotly_js: str = "directory",
+    js_dir=None,
+    js_depth: int = 0,
+    back_link=None,
+) -> Path:
+    """Write a diagnostic calibration page with split cards + auxiliary."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    estimator_raw = str(protein.get("estimator", "unbiased")).lower()
+    label = _ESTIMATOR_LABEL.get(estimator_raw, "Unbiased")
+    archetype = str(protein.get("archetype", ""))
+    archetype_display = archetype_label(archetype)
+    diagnosis = _ARCHETYPE_NOTES.get(
+        archetype, "Representative diagnostic protein.")
+    rho = protein.get("within_spearman_epistemic_lddt")
+    pearson = protein.get("within_pearson_epistemic_lddt")
+    identity = _protein_identity(
+        protein.get("id", ""), protein.get("chain", "?"),
+        protein.get("length", 0))
+    display_title = title or identity
+
+    headline_rows = [
+        ["Archetype & Diagnosis",
+         f"{archetype_display} — {diagnosis}"],
+        ["Protein / Chain / L", identity],
+        ["TM Mean / Ens-Medoid / Mirror-Inv",
+         f"{_fmt(protein.get('tm_mean'), 3)} / "
+         f"{_fmt(protein.get('tm_ens_medoid'), 3)} / "
+         f"{_fmt(protein.get('tm_mirror_inv_mean'), 3)}"],
+        ["Hard lDDT-Cα (mean)",
+         _fmt(protein.get("lddt_ca_hard_mean"), 4)],
+        ["Global Epistemic — Unbiased (Å²)",
+         _fmt(protein.get("global_epistemic_unbiased"), 4)],
+        ["Global Aleatoric — Unbiased (Å²)",
+         _fmt(protein.get("global_aleatoric_unbiased"), 4)],
+        ["Epistemic Share (%)",
+         _fmt(protein.get("epistemic_fraction_global_unbiased_pct"), 2)],
+        ["Mirror Flip Rate (%)",
+         _fmt(protein.get("prot_mirror_flip_rate_pct"), 2)],
+        ["Within-Protein ρ (Hard lDDT / Cα)",
+         f"{_fmt(protein.get('within_spearman_epistemic_lddt'), 3)} / "
+         f"{_fmt(protein.get('within_spearman_epistemic_ca'), 3)}"],
+    ]
+    headline = render_summary_table(
+        "Headline Diagnostic Summary", ["Metric", "Value"],
+        headline_rows, raw_html=True,
+        note=("Unbiased variances are finite-K bias-corrected; within-"
+              "protein correlations are Spearman ρ per chain."))
+
+    fig_3d = calibration_3d_figure(per_residue, label=label)
+    fig_track = calibration_track_figure(per_residue, label=label)
+    fig_scatter = calibration_scatter_figure(
+        per_residue, label=label,
+        rho_lddt=None if rho is None else float(rho),
+        pearson_lddt=None if pearson is None else float(pearson))
+    cards = [
+        render_figure_card(
+            fig_3d, title="3D Error vs. Uncertainty Comparison"),
+        render_figure_card(
+            fig_track, title="Synchronized 2-Row 1D Residue Track"),
+        render_figure_card(
+            fig_scatter, title="Per-Residue Calibration Scatter"),
+    ]
+    full_rows = _calibration_rows(protein)
+    full_table = render_summary_table(
+        "Full Metric Dump (Plug-in + Unbiased)",
+        ["Metric", "Value"], full_rows, raw_html=True,
+        note=("Smooth lDDT-Cα, neighbor-count diagnostics, and both "
+              "estimators are included in this auxiliary table."))
+    details = render_details(
+        f"Auxiliary Diagnostics — Full Metric Dump ({len(full_rows)} "
+        "metrics)",
+        full_table, details_id="auxiliary")
+
+    context = subtitle
+    if not context or context == display_title:
+        context = f"Archetype: {archetype_display} · Diagnostic example"
+    js_root = Path(js_dir) if js_dir is not None else path.parent
+    js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
+    page = render_html_page(
+        display_title, context, [], [headline, *cards, details],
+        plotly_js_src=js_src, back_link=back_link,
+        nav=[("auxiliary", "Auxiliary Diagnostics")],
+    )
+    path.write_text(page, encoding="utf-8")
+    return path

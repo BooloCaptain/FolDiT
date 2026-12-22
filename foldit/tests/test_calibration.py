@@ -125,6 +125,9 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
     assert summary["selective_protein"]
     assert "global_epistemic" in summary["selective_protein"][
         "1 - tm_mean"]
+    curve = summary["selective_protein"]["1 - tm_mean"][
+        "global_epistemic"]["curve"]
+    assert len(curve["coverage"]) == len(curve["risk"]) > 1
     assert (
         "tm_mean < 0.50"
         in summary["auroc_protein"]["global_epistemic"]
@@ -140,12 +143,25 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
         text = path.read_text(errors="ignore")
         assert "<table" in text
         assert "Unbiased" in text
-        assert "Diagnostic summary" in text
+        assert "Headline Diagnostic Summary" in text
+        assert "max-width: 1240px" in text
+        assert '<details class="aux"' in text
+        assert "3D Error vs. Uncertainty Comparison" in text
+        assert "Synchronized 2-Row 1D Residue Track" in text
+        assert "Per-Residue Calibration Scatter" in text
+        assert text.count("Plotly.newPlot") == 3
+        assert "<h1>" in text and '<p class="sub">Archetype:' in text
     report_text = (out / "calibration_report.html").read_text(
         errors="ignore")
     assert "<table" in report_text
     assert "Unbiased" in report_text
-    assert "M-scaling ablation" in report_text
+    assert "Ensemble Size (M) Scaling" in report_text
+    assert report_text.count("Plotly.newPlot") >= 6
+    assert "max-width: 1240px" in report_text
+    assert '<details class="aux"' in report_text
+    assert "tm_ens_medoid_mean" not in report_text
+    assert "prot_spearman_epistemic_tm_err_mean" not in report_text
+    assert "Headline Calibration Metrics" in report_text
     assert (out / "plotly.min.js").exists()
 
 

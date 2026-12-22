@@ -527,6 +527,22 @@ def _protein_corr_stats(
     return out
 
 
+def _compact_curve(
+    coverage: np.ndarray, risk: np.ndarray, *, max_points: int = 80
+) -> dict[str, list[float]]:
+    """Downsample a risk-coverage curve for compact JSON storage."""
+    cov = np.asarray(coverage, dtype=np.float64)
+    val = np.asarray(risk, dtype=np.float64)
+    if cov.size == 0 or val.size == 0:
+        return {"coverage": [], "risk": []}
+    count = min(int(cov.size), max(int(max_points), 2))
+    idx = np.unique(np.linspace(0, cov.size - 1, count).astype(int))
+    return {
+        "coverage": cov[idx].tolist(),
+        "risk": val[idx].tolist(),
+    }
+
+
 def _selective_core(uncertainties: np.ndarray, risks: np.ndarray) -> dict[str, Any]:
     curve = risk_coverage_curve(uncertainties, risks)
     at = dict(curve["risk_at_coverage"])
@@ -541,6 +557,8 @@ def _selective_core(uncertainties: np.ndarray, risks: np.ndarray) -> dict[str, A
         "random_aurc": float(curve["random_aurc"]),
         "risk_at_coverage": at,
         "value_at_coverage": values,
+        "curve": _compact_curve(
+            curve["coverage"], curve["selective_risk"]),
     }
 
 
@@ -1248,6 +1266,7 @@ def run_calibration(
     example_records: list[dict[str, Any]] = []
     links: dict[int, str] = {}
     from .visualize import write_calibration_protein_html
+    from .reporting import archetype_label
 
     for e_idx, (archetype, pos) in enumerate(selected):
         record = records[pos]
@@ -1266,14 +1285,20 @@ def run_calibration(
             "id": record.protein_id,
             "chain": record.chain,
             "length": float(record.length),
+            "estimator": estimator,
         })
         stem = Path(record.protein_id).stem
         name = f"{e_idx:02d}_{archetype}_{stem}_{record.chain}.html"
+        estimator_label = (
+            "Unbiased" if estimator == "unbiased" else "Plug-in")
         write_calibration_protein_html(
             examples_dir / name,
             protein=protein_scalars,
             per_residue=per_residue,
-            title=f"{archetype} — {record.protein_id} chain {record.chain}",
+            title=(f"{stem} · Chain {record.chain} "
+                   f"(L = {int(record.length)})"),
+            subtitle=(f"Archetype: {archetype_label(archetype)} · "
+                      f"M={M}, K={K} · {estimator_label} estimator"),
             plotly_js=plotly_js,
             js_dir=out_dir,
             js_depth=1,

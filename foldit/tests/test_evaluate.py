@@ -120,9 +120,19 @@ def test_run_report_from_dir_offline(tmp_path, monkeypatch):
     text = pages[0].read_text(errors="ignore")
     assert "<table" in text
     assert "Hard lDDT-Cα" in text
+    assert "max-width: 1240px" in text
+    assert '<details class="aux"' in text
+    assert "Headline Summary" in text
+    assert "Full Metric Table" in text
+    assert '<p class="sub">Evaluation · split=valid' in text
+    assert "<h1>protX-1 · Chain A (L = 24)</h1>" in text
     report_text = report.read_text(errors="ignore")
     assert "Hard lDDT-Cα (mean)" in report_text
     assert "lddt_ca_smooth_medoid" not in report_text
+    assert "max-width: 1240px" in report_text
+    assert '<details class="aux"' in report_text
+    assert "Curated Examples" in report_text
+    assert report_text.count("Plotly.newPlot") >= 4
     assert {p.name: p.read_bytes() for p in eval_dir.iterdir()} == snapshot
 
 

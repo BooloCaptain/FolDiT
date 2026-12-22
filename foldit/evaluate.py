@@ -433,14 +433,20 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
             m, samples_full, true, v, extras = all_payloads[idx]
             stem = Path(str(m["id"])).stem
             name = f"{idx:04d}_{stem}_{m['chain']}.html"
+            ckpt = Path(str(ckpt_path))
+            ckpt_short = (
+                f"{ckpt.parent.name}/{ckpt.name}"
+                if ckpt.parent.name else ckpt.name
+            )
             write_protein_html(
                 proteins_dir / name, np.stack(samples_full), true, v,
                 lddt=extras["lddt_smooth"],
                 lddt_hard=extras["lddt_hard"],
                 rmsf=extras["rmsf"],
                 medoid=extras["medoid"],
-                title=(f"{m['id']} chain {m['chain']}  L={m['length']}  "
-                       f"TM={m['tm_mean']:.3f}"),
+                title=f"{stem} · Chain {m['chain']} (L = {m['length']})",
+                subtitle=(f"Evaluation · split={split} · K={K} · "
+                          f"{ckpt_short}"),
                 metrics=m, plotly_js=plotly_js, js_dir=out_dir, js_depth=1,
                 back_link=("../evaluation_report.html",
                            "Back to evaluation report"))
@@ -460,8 +466,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
                 path, np.stack(samples_full), true, v,
                 lddt=extras["lddt_smooth"], lddt_hard=extras["lddt_hard"],
                 rmsf=extras["rmsf"], medoid=extras["medoid"],
-                title=(f"{m['id']} chain {m['chain']}  L={m['length']}  "
-                       f"TM={m['tm_mean']:.3f}"),
+                title=f"{stem} · Chain {m['chain']} (L = {m['length']})",
+                subtitle=f"Evaluation · split={split} · K={K}",
                 metrics=m, plotly_js=plotly_js, js_dir=out_dir, js_depth=1)
         print(f"[EVAL] wrote {len(viz_indices)} visualizations -> {viz_dir}")
     print(f"[EVAL] saved summary + per_protein.json to {out_dir}")
@@ -515,6 +521,15 @@ def run_report_from_dir(
         summary["K"] = int(archive["coords"].shape[1])
         summary["checkpoint"] = archive.get("checkpoint", "")
 
+    split_name = str(summary.get("split", "valid"))
+    k_value = summary.get("K", archive["coords"].shape[1])
+    ckpt_raw = summary.get("checkpoint", "")
+    ckpt_path = Path(str(ckpt_raw)) if ckpt_raw else Path("")
+    ckpt_short = (
+        f"{ckpt_path.parent.name}/{ckpt_path.name}"
+        if ckpt_path.name and ckpt_path.parent.name
+        else (ckpt_path.name or "—")
+    )
     indices = select_report_indices(per_protein, int(viz_proteins))
     proteins_dir = out_dir / "proteins"
     links: Dict[int, str] = {}
@@ -546,7 +561,9 @@ def run_report_from_dir(
             proteins_dir / name, coords, true, valid,
             lddt=lddt_smooth, lddt_hard=lddt_hard, rmsf=rmsf,
             medoid=int(archive["medoid"][idx]),
-            title=f"{rec.get('id')} chain {chain}  L={length}",
+            title=f"{stem} · Chain {chain} (L = {length})",
+            subtitle=(f"Evaluation · split={split_name} · "
+                      f"K={k_value} · {ckpt_short}"),
             metrics=rec, plotly_js=plotly_js, js_dir=out_dir, js_depth=1,
             back_link=("../evaluation_report.html",
                        "Back to evaluation report"))

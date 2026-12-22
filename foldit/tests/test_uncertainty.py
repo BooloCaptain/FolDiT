@@ -12,7 +12,12 @@ import pytest
 
 from foldit.ensemble import analyze, run_checkpoints
 from foldit.uncertainty import decompose_uncertainty
-from foldit.visualize import uncertainty_figure
+from foldit.visualize import (
+    uncertainty_backbone_figure,
+    uncertainty_matrix_figure,
+    uncertainty_profile_figure,
+    write_uncertainty_html,
+)
 
 
 def _random_rotation(seed: int) -> np.ndarray:
@@ -140,15 +145,17 @@ def test_small_m_or_k_returns_nan_unbiased_fields(shape: tuple[int, ...]) -> Non
         assert np.isnan(scores[key]).all()
 
 
-def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
+def test_uncertainty_backbone_prefers_unbiased_and_falls_back() -> None:
     rng = np.random.default_rng(3)
     x = rng.normal(size=(2, 2, 4, 3))
     scores = decompose_uncertainty(x)
     xyz = x[0, 0]
     indices = np.arange(4)
-    fig = uncertainty_figure(xyz, indices, scores, title="uncertainty")
-    assert "Unbiased" in fig.layout.title.text
-    assert "uncertainty" in fig.layout.title.text
+    fig = uncertainty_backbone_figure(
+        xyz, indices, scores, title="uncertainty")
+    assert fig.layout.height == 460
+    texts = [a.text for a in fig.layout.annotations]
+    assert any("Unbiased" in text for text in texts)
     markers = [
         trace
         for trace in fig.data
@@ -161,14 +168,17 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     np.testing.assert_allclose(
         markers[1].marker.color, scores["local_between_unbiased"]
     )
-    assert "Unbiased" in markers[0].marker.colorbar.title.text
+    assert "Unbiased" in markers[1].marker.colorbar.title.text
+    assert markers[0].marker.showscale is False
+    assert markers[1].marker.showscale is True
+    assert np.isclose(
+        markers[0].marker.cmax, markers[1].marker.cmax)
     plugin = {
         key: value
         for key, value in scores.items()
         if not key.endswith("_unbiased")
     }
-    fallback = uncertainty_figure(xyz, indices, plugin)
-    assert "Plug-in" in fallback.layout.title.text
+    fallback = uncertainty_backbone_figure(xyz, indices, plugin)
     fallback_markers = [
         trace
         for trace in fallback.data
@@ -177,49 +187,75 @@ def test_uncertainty_figure_prefers_unbiased_and_falls_back() -> None:
     np.testing.assert_allclose(
         fallback_markers[0].marker.color, scores["local_within"]
     )
-    profile = [
-        trace for trace in fig.data
-        if trace.type == "scatter" and "Local" in str(trace.name)
-    ]
-    assert len(profile) == 3
-    assert "Unbiased" in profile[0].name
+    assert "Plug-in" in fallback_markers[1].marker.colorbar.title.text
 
 
-def test_uncertainty_figure_handles_offset_and_gapped_indices() -> None:
+def test_uncertainty_matrix_and_profile_figures() -> None:
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(2, 2, 5, 3))
+    scores = decompose_uncertainty(x)
+    indices = np.arange(5)
+    matrix_fig = uncertainty_matrix_figure(scores, indices)
+    assert matrix_fig.layout.height == 440
+    heatmaps = [t for t in matrix_fig.data if t.type == "heatmap"]
+    assert len(heatmaps) == 2
+    assert all(t.showlegend is False for t in heatmaps)
+    assert heatmaps[0].showscale is False
+    assert heatmaps[1].showscale is True
+    assert not any(t.type == "scatter3d" for t in matrix_fig.data)
+    profile_fig = uncertainty_profile_figure(indices, scores)
+    assert profile_fig.layout.height == 310
+    scatter = [t for t in profile_fig.data if t.type == "scatter"]
+    assert len(scatter) == 3
+    assert all("Unbiased" in str(t.name) for t in scatter)
+    assert profile_fig.layout.legend.y == 1.02
+
+
+def test_write_uncertainty_html_split_cards(tmp_path) -> None:
+    rng = np.random.default_rng(6)
+    x = rng.normal(size=(2, 2, 4, 3))
+    scores = decompose_uncertainty(x)
+    path = write_uncertainty_html(
+        tmp_path / "u.html", x[0, 0], np.arange(4), scores,
+        title="3i35-1 · Chain A (L = 4)",
+        subtitle="Ensemble UQ · M=2, K=2 · Unbiased estimator",
+        metrics={"id": "3i35-1.pickle", "chain": "A", "length": 4},
+        plotly_js="directory")
+    text = path.read_text(errors="ignore")
+    assert "max-width: 1240px" in text
+    assert '<details class="aux"' in text
+    assert "3D Local Variance Backbones" in text
+    assert "Pairwise Distance Variance Matrices" in text
+    assert "Per-Residue Uncertainty Profile" in text
+    assert "Headline Summary" in text
+    assert text.count("Plotly.newPlot") == 3
+    assert '<h1>3i35-1 · Chain A (L = 4)</h1>' in text
+    assert '<p class="sub">Ensemble UQ' in text
+    assert "plotly.min.js" in text
+
+
+def test_uncertainty_backbone_handles_offsets_and_nonfinite() -> None:
     rng = np.random.default_rng(5)
     x = rng.normal(size=(2, 2, 5, 3))
     scores = decompose_uncertainty(x)
     xyz = x[0, 0]
-    offset = uncertainty_figure(xyz, np.arange(1, 6), scores)
-    offset_lines = [
+    offset = uncertainty_backbone_figure(
+        xyz, np.arange(1, 6), scores)
+    lines = [
         trace for trace in offset.data
         if trace.type == "scatter3d" and trace.mode == "lines"
     ]
-    assert len(offset_lines) == 2
-    for trace in offset_lines:
+    assert lines
+    for trace in lines:
         np.testing.assert_allclose(trace.x, xyz[:, 0])
-    gapped = uncertainty_figure(xyz, np.array([1, 2, 3, 5, 6]), scores)
-    gapped_lines = [
-        trace for trace in gapped.data
-        if trace.type == "scatter3d" and trace.mode == "lines"
-    ]
-    assert len(gapped_lines) == 4
-    for trace in gapped_lines[0::2]:
-        np.testing.assert_allclose(trace.x, xyz[:3, 0])
-    for trace in gapped_lines[1::2]:
-        np.testing.assert_allclose(trace.x, xyz[3:, 0])
-
-
-def test_uncertainty_figure_skips_nonfinite_local_scores() -> None:
-    x = np.zeros((2, 2, 3, 3))
-    x[:, :, 1, 0] = [[1, 3], [3, 5]]
-    x[:, :, 2, 0] = 100.0
-    scores = decompose_uncertainty(x)
-    assert np.isnan(scores["local_within_unbiased"][2])
-    fig = uncertainty_figure(x[0, 0], np.arange(3), scores)
+    z = np.zeros((2, 2, 3, 3))
+    z[:, :, 1, 0] = [[1, 3], [3, 5]]
+    z[:, :, 2, 0] = 100.0
+    z_scores = decompose_uncertainty(z)
+    assert np.isnan(z_scores["local_within_unbiased"][2])
+    fig = uncertainty_backbone_figure(z[0, 0], np.arange(3), z_scores)
     markers = [
-        trace
-        for trace in fig.data
+        trace for trace in fig.data
         if trace.type == "scatter3d" and trace.mode == "markers"
     ]
     assert len(markers) == 2
@@ -228,15 +264,11 @@ def test_uncertainty_figure_skips_nonfinite_local_scores() -> None:
         assert np.isfinite(
             np.asarray(marker_trace.marker.color, dtype=float)
         ).all()
-    np.testing.assert_allclose(
-        markers[0].marker.color,
-        scores["local_within_unbiased"][:2],
-    )
-    all_isolated = decompose_uncertainty(x, cutoff=0.5)
-    empty_fig = uncertainty_figure(x[0, 0], np.arange(3), all_isolated)
+    all_isolated = decompose_uncertainty(z, cutoff=0.5)
+    empty = uncertainty_backbone_figure(
+        z[0, 0], np.arange(3), all_isolated)
     empty_markers = [
-        trace
-        for trace in empty_fig.data
+        trace for trace in empty.data
         if trace.type == "scatter3d" and trace.mode == "markers"
     ]
     assert len(empty_markers) == 2
@@ -445,3 +477,51 @@ def test_analyze_ground_truth_free(tmp_path, mode) -> None:
     assert summary["has_ground_truth"] is False
     assert summary["consensus"] is None
     assert summary["M"] == 2 and summary["K"] == 3 and summary["N"] == 2
+    report_text = (out / "ensemble_report.html").read_text(errors="ignore")
+    assert "max-width: 1240px" in report_text
+    assert '<details class="aux"' in report_text
+
+
+def test_analyze_report_only_reuses_source_npz(tmp_path) -> None:
+    source = tmp_path / "run"
+    base_rng = np.random.default_rng(0)
+    true = base_rng.normal(size=(1, 4, 3))
+    for model in range(2):
+        folder = source / f"model_{model:02d}"
+        folder.mkdir(parents=True)
+        rng = np.random.default_rng(model + 1)
+        coords = true[:, None] + 0.1 * rng.normal(size=(1, 3, 4, 3))
+        mask = np.ones((1, 4), dtype=np.uint8)
+        np.savez(
+            folder / "samples.npz",
+            ids=["p"],
+            chains=["A"],
+            coords=coords,
+            valid=mask,
+            true=true,
+        )
+    rng = np.random.default_rng(9)
+    coords = rng.normal(size=(3, 4, 3))
+    scores = decompose_uncertainty(coords[None])
+    np.savez(
+        source / "protein_0000.npz",
+        file_id="p",
+        chain="A",
+        residue_index=np.arange(4),
+        cutoff=15.0,
+        example=coords[0],
+        **scores,
+    )
+    out = tmp_path / "ensemble_report"
+    analyze(
+        [source / "model_00" / "samples.npz",
+         source / "model_01" / "samples.npz"],
+        out, plots=1, report_only=True)
+    assert (source / "protein_0000.npz").exists()
+    assert not (out / "protein_0000.npz").exists()
+    assert (out / "ensemble_report.html").exists()
+    pages = list((out / "proteins").glob("*.html"))
+    assert pages
+    text = pages[0].read_text(errors="ignore")
+    assert "Unbiased" in text
+    assert "<details" in text

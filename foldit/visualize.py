@@ -1022,7 +1022,8 @@ def write_samples(npz_path, output_dir, *, max_proteins=5) -> List[Path]:
             lddt_hard=None if lddt_hard is None else lddt_hard[i, :, :L],
             rmsf=None if rmsf is None else rmsf[i, :L],
             medoid=int(medoid[i]),
-            title=f"{ids[i]} chain {chains[i]}  L={L}")
+            title=f"{stem} · Chain {chains[i]} (L = {L})",
+            subtitle=f"Evaluation · K={coords.shape[1]}")
         paths.append(path)
     return paths
 
@@ -2005,6 +2006,28 @@ def main() -> None:
            else samples.parent / "viz")
     paths = write_samples(samples, out, max_proteins=max_proteins)
     print(f"[VIZ] wrote {len(paths)} files to {out}")
+
+
+# Refined report rendering lives in reporting.py; re-export the public API so
+# existing imports from ``foldit.visualize`` receive the new implementation.
+from .reporting import (  # noqa: E402
+    _PAGE_CSS,
+    calibration_3d_figure,
+    calibration_scatter_figure,
+    calibration_track_figure,
+    protein_figure,
+    render_html_page,
+    render_summary_table,
+    uncertainty_backbone_figure,
+    uncertainty_matrix_figure,
+    uncertainty_profile_figure,
+    write_calibration_protein_html,
+    write_calibration_report,
+    write_ensemble_report,
+    write_evaluation_report,
+    write_protein_html,
+    write_uncertainty_html,
+)
 
 
 if __name__ == "__main__":
