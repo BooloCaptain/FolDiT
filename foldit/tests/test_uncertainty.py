@@ -221,15 +221,18 @@ def test_write_uncertainty_html_split_cards(tmp_path) -> None:
         title="3i35-1 · Chain A (L = 4)",
         subtitle="Ensemble UQ · M=2, K=2 · Unbiased estimator",
         metrics={"id": "3i35-1.pickle", "chain": "A", "length": 4},
-        plotly_js="directory")
+        member_medoids=x[:, 0], all_draws=x.reshape(-1, 4, 3),
+        ens_medoid_index=0, plotly_js="directory")
     text = path.read_text(errors="ignore")
     assert "max-width: 1240px" in text
     assert '<details class="aux"' in text
+    assert "Ensemble Structure Spread" in text
+    assert "Residue Index" in text
     assert "3D Local Variance Backbones" in text
     assert "Pairwise Distance Variance Matrices" in text
     assert "Per-Residue Uncertainty Profile" in text
     assert "Headline Summary" in text
-    assert text.count("Plotly.newPlot") == 3
+    assert text.count("Plotly.newPlot") == 4
     assert '<h1>3i35-1 · Chain A (L = 4)</h1>' in text
     assert '<p class="sub">Ensemble UQ' in text
     assert "plotly.min.js" in text

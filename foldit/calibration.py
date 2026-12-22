@@ -1025,6 +1025,21 @@ def run_calibration(
 
     for e_idx, (archetype, pos) in enumerate(selected):
         record = records[pos]
+        original = int(record.index)
+        valid = reference["valid"][original]
+        coords_stack = np.stack([
+            loaded[m]["coords"][original][:, valid].astype(np.float64)
+            for m in range(M)
+        ])
+        medoids = [
+            int(loaded[m]["medoid"][original]) for m in range(M)
+        ]
+        candidates = np.stack([
+            coords_stack[m][medoids[m]] for m in range(M)
+        ])
+        pair_tm = pairwise_tm(candidates)
+        best = int(np.argmax(pair_tm.sum(axis=1)))
+        true_valid = reference["true"][original][valid]
         per_residue = {
             "indices": record.residue_indices,
             "xyz": record.xyz,
@@ -1033,6 +1048,11 @@ def run_calibration(
             "local_epistemic": record.residue_predictors["local_epistemic"],
             "local_aleatoric": record.residue_predictors["local_aleatoric"],
             "local_total": record.residue_predictors["local_total"],
+            "member_medoids": candidates,
+            "all_draws": coords_stack.reshape(
+                -1, int(valid.sum()), 3),
+            "ens_medoid_index": best,
+            "true_coords": true_valid,
         }
         protein_scalars = dict(record.scalars)
         protein_scalars.update({

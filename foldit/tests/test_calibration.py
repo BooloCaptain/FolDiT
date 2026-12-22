@@ -147,9 +147,12 @@ def test_calibration_end_to_end(tmp_path: Path) -> None:
         assert "max-width: 1240px" in text
         assert '<details class="aux"' in text
         assert "3D Error vs. Uncertainty Comparison" in text
+        assert "Ensemble Structure Spread" in text
+        assert "Residue Index" in text
         assert "Synchronized 2-Row 1D Residue Track" in text
         assert "Per-Residue Calibration Scatter" in text
-        assert text.count("Plotly.newPlot") == 3
+        assert "Ground truth is the dashed dark-gray ghost" in text
+        assert text.count("Plotly.newPlot") == 4
         assert "<h1>" in text and '<p class="sub">Archetype:' in text
     report_text = (out / "calibration_report.html").read_text(
         errors="ignore")

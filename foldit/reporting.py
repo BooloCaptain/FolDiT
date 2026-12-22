@@ -9,7 +9,12 @@ from typing import Any, List, Mapping, Sequence
 
 import numpy as np
 
-from .metrics import calculate_tm_score, kabsch_align, rmsd_after_alignment
+from .metrics import (
+    calculate_tm_score,
+    kabsch_align,
+    pairwise_tm,
+    rmsd_after_alignment,
+)
 from .schema import normalize_metrics
 
 
@@ -342,12 +347,16 @@ def _grid(items: Sequence[str], cls: str = "grid-2") -> str:
     return f'<div class="{cls}">' + "".join(items) + "</div>"
 
 
-def _fig_grid(
-    items: Sequence[tuple[Any, str]], cls: str = "grid-2"
-) -> str:
-    return _grid([
-        render_figure_card(fig, title=title) for fig, title in items
-    ], cls=cls)
+def _fig_grid(items: Sequence[tuple], cls: str = "grid-2") -> str:
+    cards = []
+    for item in items:
+        if len(item) == 2:
+            fig, title = item
+            caption = ""
+        else:
+            fig, title, caption = item
+        cards.append(render_figure_card(fig, title=title, note=caption))
+    return _grid(cards, cls=cls)
 
 
 def _scaled_marker_sizes(
@@ -462,6 +471,228 @@ def _segments(mask: np.ndarray):
         return []
     splits = np.flatnonzero(np.diff(idx) > 1) + 1
     return np.split(idx, splits)
+
+
+def _align_structures_to_reference(
+    structures: Any, reference: Any
+) -> np.ndarray:
+    """Align a stack of (L, 3) structures onto one reference by Kabsch."""
+    arr = np.asarray(structures, dtype=np.float64)
+    ref = np.asarray(reference, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[1:] != ref.shape:
+        raise ValueError("structures must have shape (N, L, 3)")
+    out = arr.copy()
+    valid = np.isfinite(ref).all(axis=-1)
+    if valid.any():
+        for i in range(arr.shape[0]):
+            out[i, valid] = kabsch_align(ref[valid], arr[i, valid])
+    return out
+
+
+def _add_ghost_structure(
+    fig, coords, col, *, color="#8a94a6", width=1.2, opacity=0.22,
+    name="", showlegend=False, dash=None,
+) -> int:
+    import plotly.graph_objects as go
+
+    line = dict(color=color, width=width)
+    if dash is not None:
+        line["dash"] = dash
+    fig.add_trace(go.Scatter3d(
+        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
+        mode="lines", line=line, name=name, showlegend=showlegend,
+        opacity=opacity, hoverinfo="skip",
+    ), row=1, col=col)
+    return len(fig.data) - 1
+
+
+def _add_gradient_structure(
+    fig, coords, residue_indices, col, *, name="",
+    colorscale="Viridis", cmin=0.0, cmax=1.0,
+    cbar_title="Residue index (N → C)", show_colorbar=True,
+    cbar_x=0.24, cbar_y=-0.06, cbar_len=0.38,
+    showlegend=False, marker_size=6, line_width=4.0,
+) -> int:
+    """Add a solid chain colored along residue order (N → C)."""
+    import plotly.graph_objects as go
+
+    idx = np.asarray(residue_indices, dtype=np.float64)
+    marker = dict(
+        size=marker_size, color=idx, colorscale=colorscale,
+        cmin=cmin, cmax=cmax, showscale=show_colorbar,
+        line=dict(color="white", width=0.5),
+    )
+    if show_colorbar:
+        marker["colorbar"] = dict(
+            title=dict(text=cbar_title, side="top"),
+            orientation="h", x=cbar_x, xanchor="center",
+            y=cbar_y, yanchor="top", len=cbar_len, thickness=12,
+            thicknessmode="pixels")
+    fig.add_trace(go.Scatter3d(
+        x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
+        mode="lines+markers",
+        line=dict(
+            color=idx, colorscale=colorscale, cmin=cmin, cmax=cmax,
+            width=line_width),
+        marker=marker, name=name, showlegend=showlegend,
+    ), row=1, col=col)
+    return len(fig.data) - 1
+
+
+def ensemble_structure_figure(
+    member_medoids,
+    all_draws=None,
+    *,
+    medoid_index: int | None = None,
+    residue_indices=None,
+    true_coords=None,
+    title: str = "",
+    default_mode: str = "plain",
+    height: int = 600,
+):
+    """Plot M member medoids and all draws with a residue-index toggle."""
+    from plotly.colors import qualitative
+    from plotly.subplots import make_subplots
+
+    medoids = np.asarray(member_medoids, dtype=np.float64)
+    if medoids.ndim != 3 or medoids.shape[-1] != 3:
+        raise ValueError("member_medoids must have shape (M, L, 3)")
+    n_members, length, _ = medoids.shape
+    if medoid_index is None:
+        pair_tm = pairwise_tm(medoids)
+        medoid_index = int(np.argmax(pair_tm.sum(axis=1)))
+    medoid_index = int(np.clip(int(medoid_index), 0, n_members - 1))
+    reference = medoids[medoid_index]
+    aligned_medoids = _align_structures_to_reference(medoids, reference)
+    consensus = aligned_medoids[medoid_index]
+
+    aligned_draws = None
+    n_draws = 0
+    if all_draws is not None:
+        draws = np.asarray(all_draws, dtype=np.float64)
+        if draws.ndim == 4:
+            draws = draws.reshape(-1, draws.shape[-2], draws.shape[-1])
+        if draws.ndim != 3 or draws.shape[1:] != consensus.shape:
+            raise ValueError("all_draws must have shape (D, L, 3)")
+        aligned_draws = _align_structures_to_reference(draws, reference)
+        n_draws = aligned_draws.shape[0]
+
+    indices = (
+        np.arange(1, length + 1, dtype=np.float64)
+        if residue_indices is None
+        else np.asarray(residue_indices, dtype=np.float64)
+    )
+    if indices.shape != (length,):
+        indices = np.arange(1, length + 1, dtype=np.float64)
+    cmin, cmax = float(indices.min()), float(indices.max())
+    if cmin == cmax:
+        cmax = cmin + 1.0
+
+    ncols = 2 if aligned_draws is not None else 1
+    panels = [f"Model Ensemble Medoids (M={n_members})"]
+    if ncols == 2:
+        panels.append(f"All Model Draws (M×K={n_draws})")
+    fig = make_subplots(
+        rows=1, cols=ncols,
+        specs=[[{"type": "scene"}] * ncols],
+        subplot_titles=panels, horizontal_spacing=0.03,
+    )
+    plain_indices: List[int] = []
+    index_indices: List[int] = []
+    common_indices: List[int] = []
+
+    if true_coords is not None:
+        true_arr = np.asarray(true_coords, dtype=np.float64)
+        if true_arr.shape == consensus.shape and np.isfinite(true_arr).all():
+            aligned_true = _align_structures_to_reference(
+                true_arr[None], reference)[0]
+            for col in range(1, ncols + 1):
+                common_indices.append(_add_ghost_structure(
+                    fig, aligned_true, col, color="#4b5563", width=2.8,
+                    opacity=0.55,
+                    name="Ground truth ghost" if col == 1 else "",
+                    showlegend=(col == 1), dash="dash"))
+
+    palette = qualitative.Plotly
+    valid = np.ones(length, dtype=bool)
+    for member in range(n_members):
+        is_consensus = member == medoid_index
+        idxs = _add_chain(
+            fig, aligned_medoids[member], valid, 1,
+            name=f"model {member:02d}",
+            color=palette[member % len(palette)],
+            width=4.5 if is_consensus else 2.2,
+            marker_size=6 if is_consensus else 4,
+            opacity=1.0 if is_consensus else 0.8,
+            show_legend=False)
+        plain_indices.extend(idxs)
+
+    if aligned_draws is not None:
+        per_model = n_draws // n_members if n_members else n_draws
+        per_model = max(per_model, 1)
+        for draw_idx in range(n_draws):
+            model_idx = draw_idx // per_model
+            plain_indices.append(_add_ghost_structure(
+                fig, aligned_draws[draw_idx], 2,
+                color=palette[model_idx % len(palette)],
+                width=1.4, opacity=0.12))
+
+    index_indices.append(_add_gradient_structure(
+        fig, consensus, indices, 1, name="Consensus medoid (N → C)",
+        cmin=cmin, cmax=cmax, cbar_x=0.24, cbar_y=-0.06,
+        cbar_len=0.36, show_colorbar=True))
+    for member in range(n_members):
+        if member == medoid_index:
+            continue
+        index_indices.append(_add_ghost_structure(
+            fig, aligned_medoids[member], 1, color="#6b7280",
+            width=1.4, opacity=0.32))
+    if aligned_draws is not None:
+        index_indices.append(_add_gradient_structure(
+            fig, consensus, indices, 2, name="Consensus medoid (N → C)",
+            cmin=cmin, cmax=cmax, show_colorbar=False))
+        for draw_idx in range(n_draws):
+            index_indices.append(_add_ghost_structure(
+                fig, aligned_draws[draw_idx], 2, color="#6b7280",
+                width=1.1, opacity=0.16))
+
+    def visibility(mode: str) -> List[bool]:
+        vis = [False] * len(fig.data)
+        for i in common_indices:
+            vis[i] = True
+        source = plain_indices if mode == "plain" else index_indices
+        for i in source:
+            vis[i] = True
+        return vis
+
+    plain_vis = visibility("plain")
+    index_vis = visibility("index")
+    active = 0 if default_mode == "plain" else 1
+    initial = plain_vis if active == 0 else index_vis
+    for i, flag in enumerate(initial):
+        fig.data[i].visible = flag
+    fig.update_scenes(
+        xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
+        aspectmode="data", camera=dict(eye=dict(x=1.0, y=1.0, z=1.0)))
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=height, margin=dict(l=10, r=10, t=75, b=150),
+        paper_bgcolor="white", showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=-0.24,
+                    x=0.5, xanchor="center"),
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True,
+            active=active, x=0.01, xanchor="left", y=1.14,
+            yanchor="bottom", bgcolor="white", bordercolor="#bbb",
+            font=dict(size=12),
+            buttons=[
+                dict(label="Plain", method="update",
+                     args=[{"visible": plain_vis}]),
+                dict(label="Residue Index", method="update",
+                     args=[{"visible": index_vis}]),
+            ])],
+    )
+    return fig
 
 
 def _finite_max(values: Any) -> float:
@@ -665,7 +896,7 @@ def _protein_metric_rows(
 
 def protein_figure(
     coords, true=None, valid=None, *, lddt=None, lddt_hard=None,
-    rmsf=None, medoid=0, title="",
+    rmsf=None, medoid=0, title="", residue_indices=None,
 ):
     """Build a 1x2 3D structure figure with clean subplot titles."""
     from plotly.colors import qualitative
@@ -687,6 +918,13 @@ def protein_figure(
                 true_arr = candidate
     has_gt = true_arr is not None
 
+    res_indices = (
+        np.arange(1, coords.shape[1] + 1, dtype=np.float64)
+        if residue_indices is None
+        else np.asarray(residue_indices, dtype=np.float64)
+    )
+    if res_indices.shape != (coords.shape[1],):
+        res_indices = np.arange(1, coords.shape[1] + 1, dtype=np.float64)
     aligned = np.zeros_like(coords)
     tms = None
     if has_gt:
@@ -769,6 +1007,7 @@ def protein_figure(
             cbar_title="ensemble RMSF (Å, confidence; blue=good)",
             cbar_x=cbar_x, show_legend=False)
 
+    sample_indices: List[int] = []
     if K > 1:
         if has_gt:
             _add_chain(
@@ -779,7 +1018,7 @@ def protein_figure(
         first_other = next((k for k in range(K) if k != medoid), None)
         for k in range(K):
             is_medoid = k == medoid
-            _add_chain(
+            sample_indices.extend(_add_chain(
                 fig, aligned[k], valid, 2,
                 name="Medoid" if is_medoid else "Other Samples",
                 color=palette[k % len(palette)],
@@ -787,9 +1026,41 @@ def protein_figure(
                 marker_size=6 if is_medoid else 4,
                 opacity=1.0 if is_medoid else 0.55,
                 show_legend=(is_medoid or k == first_other),
-                legendgroup="Medoid" if is_medoid else "Other Samples")
+                legendgroup="Medoid" if is_medoid else "Other Samples"))
 
-    labels = {"plain": "Plain", "error": "Cα Error (Å)", "rmsf": "RMSF (Å)"}
+    segments = _segments(valid)
+    valid_indices = res_indices[valid]
+    cmin = float(valid_indices.min()) if valid_indices.size else 0.0
+    cmax = float(valid_indices.max()) if valid_indices.size else 1.0
+    if cmin == cmax:
+        cmax = cmin + 1.0
+    index_traces: List[int] = []
+    for n, run in enumerate(segments):
+        index_traces.append(_add_gradient_structure(
+            fig, pred[run], res_indices[run], 1,
+            name="Medoid (N → C)", cmin=cmin, cmax=cmax,
+            cbar_x=cbar_x, cbar_y=-0.06, cbar_len=0.38,
+            show_colorbar=(n == 0), showlegend=(n == 0)))
+    if K > 1:
+        for run in segments:
+            index_traces.append(_add_gradient_structure(
+                fig, pred[run], res_indices[run], 2,
+                name="Medoid (N → C)", cmin=cmin, cmax=cmax,
+                show_colorbar=False, showlegend=False))
+        for k in range(K):
+            if k == medoid:
+                continue
+            for run in segments:
+                index_traces.append(_add_ghost_structure(
+                    fig, aligned[k][run], 2, color="#6b7280",
+                    width=1.3, opacity=0.32))
+    if index_traces:
+        groups["index"] = index_traces
+
+    labels = {
+        "plain": "Plain", "error": "Cα Error (Å)",
+        "rmsf": "RMSF (Å)", "index": "Residue Index",
+    }
     if "lddt" in groups:
         labels["lddt"] = lddt_label or "lDDT"
     default = "lddt" if "lddt" in groups else "plain"
@@ -803,6 +1074,9 @@ def protein_figure(
             if key != mode:
                 for idx in idxs:
                     vis[idx] = False
+        if mode == "index":
+            for idx in sample_indices:
+                vis[idx] = False
         return vis
 
     buttons = [
@@ -830,6 +1104,84 @@ def protein_figure(
     return fig
 
 
+def protein_profile_figure(
+    indices, *, lddt=None, lddt_label: str = "Hard lDDT-Cα",
+    err_ca=None, rmsf=None, title: str = "", height: int = 360,
+):
+    """Build a synchronized medoid profile: error/variance and RMSF."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    indices = np.asarray(indices)
+    has_top = lddt is not None or err_ca is not None
+    has_bottom = rmsf is not None
+    if has_top and has_bottom:
+        fig = make_subplots(
+            rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+            specs=[[{"secondary_y": True}], [{}]])
+        top_row, bottom_row, x_row = 1, 2, 2
+    elif has_top:
+        fig = make_subplots(
+            rows=1, cols=1, specs=[[{"secondary_y": True}]])
+        top_row, bottom_row, x_row = 1, None, 1
+    else:
+        fig = make_subplots(rows=1, cols=1)
+        top_row, bottom_row, x_row = None, 1, 1
+
+    if lddt is not None:
+        vals = 1.0 - np.asarray(lddt, dtype=np.float64)
+        fig.add_trace(go.Scatter(
+            x=indices, y=vals, mode="lines+markers",
+            name=f"1 − {lddt_label}",
+            line=dict(color="#c0392b", width=1.8),
+            marker=dict(size=4, color="#c0392b"),
+            hovertemplate=(
+                "Residue %{x}<br>1 − " + lddt_label
+                + " = %{y:.4f}<extra></extra>"
+            ),
+        ), row=top_row, col=1, secondary_y=False)
+        fig.update_yaxes(
+            title_text=f"1 − {lddt_label}", range=[0.0, 1.0],
+            row=top_row, col=1, secondary_y=False)
+    if err_ca is not None:
+        fig.add_trace(go.Scatter(
+            x=indices, y=np.asarray(err_ca, dtype=np.float64),
+            mode="lines+markers", name="True Cα Error (Å)",
+            line=dict(color="#e67e22", width=1.8, dash="dot"),
+            marker=dict(size=4, color="#e67e22"),
+            hovertemplate=(
+                "Residue %{x}<br>True Cα Error = %{y:.3f} Å"
+                "<extra></extra>"
+            ),
+        ), row=top_row, col=1, secondary_y=True)
+        fig.update_yaxes(
+            title_text="Cα Error (Å)", row=top_row, col=1,
+            secondary_y=True)
+    if rmsf is not None:
+        fig.add_trace(go.Scatter(
+            x=indices, y=np.asarray(rmsf, dtype=np.float64),
+            mode="lines+markers", name="Ensemble RMSF (Å)",
+            line=dict(color="#2563eb", width=1.8),
+            marker=dict(size=4, color="#2563eb"),
+            hovertemplate=(
+                "Residue %{x}<br>Ensemble RMSF = %{y:.4f} Å"
+                "<extra></extra>"
+            ),
+        ), row=bottom_row, col=1)
+        fig.update_yaxes(
+            title_text="RMSF (Å)", row=bottom_row, col=1)
+    fig.update_xaxes(
+        title_text="Residue Position (0-indexed)", row=x_row, col=1)
+    fig.update_layout(
+        title=dict(text=title, x=0.5, xanchor="center"),
+        height=height, margin=dict(l=58, r=62, t=50, b=48),
+        paper_bgcolor="white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0),
+    )
+    return fig
+
+
 def write_protein_html(
     path,
     coords,
@@ -843,6 +1195,7 @@ def write_protein_html(
     title="",
     subtitle=None,
     metrics=None,
+    residue_indices=None,
     plotly_js="directory",
     js_dir=None,
     js_depth=0,
@@ -867,7 +1220,16 @@ def write_protein_html(
             and np.isfinite(candidate[valid_arr]).all()
         ):
             true_arr = candidate
+    res_idx_full = (
+        np.arange(1, coords_arr.shape[1] + 1, dtype=np.float64)
+        if residue_indices is None
+        else np.asarray(residue_indices, dtype=np.float64)
+    )
+    if res_idx_full.shape != (coords_arr.shape[1],):
+        res_idx_full = np.arange(
+            1, coords_arr.shape[1] + 1, dtype=np.float64)
     computed: dict[str, Any] = {"K": K, "medoid": medoid}
+    profile_err_ca = None
     if true_arr is not None:
         t_valid = true_arr[valid_arr]
         tms = np.array([
@@ -877,6 +1239,8 @@ def write_protein_html(
         ])
         aligned_med = kabsch_align(
             t_valid, coords_arr[medoid, valid_arr])
+        profile_err_ca = np.linalg.norm(
+            aligned_med - t_valid, axis=-1)
         computed.update({
             "tm_mean": float(tms.mean()),
             "tm_medoid": float(tms[medoid]),
@@ -941,13 +1305,78 @@ def write_protein_html(
               "Smooth lDDT-Cα is the sigmoid surrogate used in training."))
     fig = protein_figure(
         coords_arr, true_arr, valid_arr, lddt=lddt, lddt_hard=lddt_hard,
-        rmsf=rmsf, medoid=medoid, title="")
+        rmsf=rmsf, medoid=medoid, title="",
+        residue_indices=res_idx_full)
     figure_title = (
         "3D Structure — Ground Truth vs. Medoid & Samples"
         if true_arr is not None
         else "3D Structure — Prediction & Sample Ensemble"
     )
-    figure_card = render_figure_card(fig, title=figure_title)
+    available = []
+    if lddt_hard is not None:
+        available.append("Hard lDDT-Cα")
+    elif lddt is not None:
+        available.append("Smooth lDDT-Cα")
+    if true_arr is not None:
+        available.append("Cα Error (Å)")
+    if rmsf is not None:
+        available.append("RMSF (Å)")
+    available.append(
+        "Residue Index (medoid solid N→C gradient, other samples ghosts)")
+    metric_text = "; ".join(available)
+    if true_arr is not None:
+        figure_caption = (
+            "Left: ground-truth Cα trace (light-gray ghost) and the "
+            f"K={K} sample medoid; right: ground-truth ghost plus all "
+            f"K={K} samples aligned onto the ground truth. "
+            f"Toggle buttons: Plain; {metric_text}.")
+    else:
+        figure_caption = (
+            f"No ground truth shown; K={K} samples are aligned onto the "
+            f"medoid. Toggle buttons: Plain; {metric_text}.")
+    figure_card = render_figure_card(
+        fig, title=figure_title, note=figure_caption)
+
+    profile_card = None
+    if valid_arr.any():
+        profile_lddt = None
+        profile_label = "Hard lDDT-Cα"
+        if lddt_hard is not None:
+            arr = np.asarray(lddt_hard, dtype=np.float64)
+            if arr.ndim == 2:
+                profile_lddt = arr[medoid][valid_arr]
+        elif lddt is not None:
+            arr = np.asarray(lddt, dtype=np.float64)
+            if arr.ndim == 2:
+                profile_lddt = arr[medoid][valid_arr]
+                profile_label = "Smooth lDDT-Cα"
+        profile_rmsf = (
+            None if rmsf is None
+            else np.asarray(rmsf, dtype=np.float64)[valid_arr]
+        )
+        profile_parts = []
+        if profile_lddt is not None:
+            profile_parts.append(
+                f"top: medoid 1−{profile_label} (left axis)")
+        if profile_err_ca is not None:
+            profile_parts.append("true Cα error Å (right axis)")
+        if profile_rmsf is not None:
+            profile_parts.append("ensemble RMSF Å (bottom panel)")
+        if profile_parts:
+            profile_fig = protein_profile_figure(
+                res_idx_full[valid_arr], lddt=profile_lddt,
+                lddt_label=profile_label, err_ca=profile_err_ca,
+                rmsf=profile_rmsf)
+            profile_title = (
+                "Per-Residue Profile — Medoid vs Ground Truth"
+                if true_arr is not None
+                else "Per-Residue Profile — Ensemble RMSF"
+            )
+            profile_card = render_figure_card(
+                profile_fig, title=profile_title,
+                note=("Residue profile: " + "; ".join(profile_parts)
+                      + "."))
+
     details = render_details(
         f"Auxiliary Diagnostics — Full Metric Table ({len(full_rows)} metrics)",
         full_table, details_id="auxiliary")
@@ -958,8 +1387,12 @@ def write_protein_html(
         context = "Per-protein diagnostic view"
     js_root = Path(js_dir) if js_dir is not None else path.parent
     js_src = resolve_plotlyjs(js_root, plotly_js, depth=js_depth)
+    sections = [headline, figure_card]
+    if profile_card is not None:
+        sections.append(profile_card)
+    sections.append(details)
     page = render_html_page(
-        display_title, context, [], [headline, figure_card, details],
+        display_title, context, [], sections,
         plotly_js_src=js_src, back_link=back_link,
         nav=[("auxiliary", "Auxiliary Diagnostics")],
     )
@@ -969,7 +1402,7 @@ def write_protein_html(
 
 def uncertainty_backbone_figure(
     xyz, indices, scores: Mapping[str, np.ndarray], *, title: str = "",
-    estimator: str = "auto",
+    estimator: str = "auto", true_coords=None,
 ):
     """Build a shared-colorbar 1x2 3D local-variance backbone figure."""
     import plotly.graph_objects as go
@@ -1006,6 +1439,17 @@ def uncertainty_backbone_figure(
         _add_chain(
             fig, xyz, valid, col, name="", color="lightgray", width=3,
             mode="lines", show_legend=False, show_colorbar=False)
+    if true_coords is not None:
+        true_arr = np.asarray(true_coords, dtype=np.float64)
+        if true_arr.shape == xyz.shape and np.isfinite(true_arr).all():
+            aligned_true = _align_structures_to_reference(
+                true_arr[None], xyz)[0]
+            for col in (1, 2):
+                _add_ghost_structure(
+                    fig, aligned_true, col, color="#4b5563", width=2.8,
+                    opacity=0.55,
+                    name="Ground truth ghost" if col == 1 else "",
+                    showlegend=(col == 1), dash="dash")
     cbar_col = 2 if np.isfinite(local_epi).any() else 1
     cbar = dict(
         title=dict(text=f"Local variance (Å²) — {label}", side="top"),
@@ -1269,6 +1713,10 @@ def write_uncertainty_html(
     estimator: str = "auto",
     metrics: Mapping[str, Any] | None = None,
     cutoff: float | None = None,
+    member_medoids=None,
+    all_draws=None,
+    ens_medoid_index: int | None = None,
+    true_coords=None,
     plotly_js: str = "directory",
     js_dir=None,
     js_depth: int = 0,
@@ -1322,24 +1770,56 @@ def write_uncertainty_html(
               "Å². Global variances are strict-upper-triangle means "
               "(self-pairs excluded)."))
 
+    gt_note = (
+        "Ground truth is the dashed dark-gray ghost."
+        if true_coords is not None
+        else "No ground truth reference is included on this page.")
+    cards = []
+    if member_medoids is not None:
+        fig_structure = ensemble_structure_figure(
+            member_medoids, all_draws, medoid_index=ens_medoid_index,
+            residue_indices=indices, true_coords=true_coords)
+        structure_caption = (
+            "Left: M per-model medoid structures aligned onto the "
+            "pairwise-TM consensus medoid; right: all M×K individual "
+            "model draws aligned onto the same consensus medoid. "
+            "Residue Index (default) shows the consensus medoid solid "
+            "with an N→C sequence gradient and all other structures as "
+            "faint gray ghosts; Plain colors each member/draw by source "
+            f"model. {gt_note}")
+        cards.append(render_figure_card(
+            fig_structure,
+            title="Ensemble Structure Spread — Model Medoids & All Draws",
+            note=structure_caption))
     fig_backbone = uncertainty_backbone_figure(
-        xyz, indices, scores, title="", estimator=resolved)
+        xyz, indices, scores, title="", estimator=resolved,
+        true_coords=true_coords)
     fig_matrix = uncertainty_matrix_figure(
         scores, indices, title="", estimator=resolved)
     fig_profile = uncertainty_profile_figure(
         indices, scores, title="", estimator=resolved)
-    cards = [
+    cards.extend([
         render_figure_card(
             fig_backbone,
-            title=(f"3D Local Variance Backbones — {label} estimator")),
+            title=(f"3D Local Variance Backbones — {label} estimator"),
+            note=("Consensus ensemble medoid geometry colored by local "
+                  f"aleatoric (left) and local epistemic (right) variance "
+                  f"in Å² with a shared color scale ({label} estimator; "
+                  f"15 Å cutoff). {gt_note}")),
         render_figure_card(
             fig_matrix,
             title=(f"Pairwise Distance Variance Matrices — {label} "
-                   "estimator")),
+                   "estimator"),
+            note=("Pairwise Cα-distance variance matrices in Å²: "
+                  "aleatoric (within-model, left) and epistemic "
+                  f"(between-model, right), {label} estimator.")),
         render_figure_card(
             fig_profile,
-            title=f"Per-Residue Uncertainty Profile — {label} estimator"),
-    ]
+            title=f"Per-Residue Uncertainty Profile — {label} estimator",
+            note=("Local (15 Å cutoff) aleatoric, epistemic and total "
+                  f"variance along residue position ({label} estimator, "
+                  "Å²); hover includes neighbour count.")),
+    ])
     aux_rows = _uncertainty_summary_rows(
         scores, resolved, metrics=metrics, cutoff=cutoff)
     aux_table = render_summary_table(
@@ -1485,21 +1965,29 @@ def write_evaluation_report(
     headline_figs = [
         (_histogram_figure(
             tm, xaxis_title="TM Mean (SO(3))", height=340),
-         "TM Mean (SO(3)) distribution"),
+         "TM Mean (SO(3)) distribution",
+         "Per-protein TM Mean against ground truth using proper-rotation "
+         "Kabsch (SO(3)); higher is better."),
         (_histogram_figure(
             lddt_hard, xaxis_title="Hard lDDT-Cα", height=340),
-         "Hard lDDT-Cα (mean) distribution"),
+         "Hard lDDT-Cα (mean) distribution",
+         "Per-protein mean Hard lDDT-Cα against ground truth (hard "
+         "thresholds 0.5/1/2/4 Å at 15 Å cutoff); higher is better."),
         (_scatter_figure(
             lengths, tm, xaxis_title="Valid length (residues)",
             yaxis_title="TM Mean (SO(3))", height=340),
-         "TM Mean (SO(3)) vs. Chain Length"),
+         "TM Mean (SO(3)) vs. Chain Length",
+         "Per-protein TM Mean (SO(3)) vs valid chain length in residues."),
         (_scatter_figure(
             tm, tm_mirror, xaxis_title="TM Mean (SO(3))",
             yaxis_title="TM Mirror-Inv (O(3))",
             priority_mask=tm_mirror > tm + 1e-9,
             priority_label="mirror-inv > SO(3)",
             diagonal=True, height=340),
-         "TM Mean (SO(3)) vs. TM Mirror-Inv (O(3))"),
+         "TM Mean (SO(3)) vs. TM Mirror-Inv (O(3))",
+         "Proper-rotation TM Mean vs mirror-invariant TM (O(3)); the "
+         "dashed y=x line is the reference, points above prefer mirrored "
+         "folds (red diamonds)."),
     ]
     charts_section = render_section(
         "charts", "Headline Diagnostics", _fig_grid(headline_figs))
@@ -1517,14 +2005,19 @@ def write_evaluation_report(
 
     secondary = _fig_grid([
         (_histogram_figure(rmsd, xaxis_title="RMSD (Å)", height=320),
-         "RMSD Medoid (Å) distribution"),
+         "RMSD Medoid (Å) distribution",
+         "Per-protein medoid RMSD after Kabsch alignment to ground truth."),
         (_histogram_figure(
             bond, xaxis_title="Bond length error (Å)", height=320),
-         "Bond Length Error (Å) distribution"),
+         "Bond Length Error (Å) distribution",
+         "Per-protein mean absolute Cα–Cα bond-length deviation from "
+         "3.80 Å."),
         (_scatter_figure(
             rmsf, tm, xaxis_title="Mean Cα RMSF (Å)",
             yaxis_title="TM Mean (SO(3))", height=320),
-         "TM Mean (SO(3)) vs. Mean Cα RMSF (Å)"),
+         "TM Mean (SO(3)) vs. Mean Cα RMSF (Å)",
+         "Per-protein TM Mean vs mean Cα RMSF within the K sample draws "
+         "(Å; larger means more within-model spread)."),
     ], cls="grid-3")
     full_headers = [
         "#", "Protein", "Chain", "L", "TM Mean", "TM Medoid",
@@ -1799,8 +2292,13 @@ def write_ensemble_report(
         share, xaxis_title="Epistemic Share — Unbiased (%)", height=360)
     charts = _fig_grid([
         (fig_global, "Global Aleatoric vs. Epistemic — Unbiased (Å²) "
-         "(log–log)"),
-        (fig_share, "Per-Protein Epistemic Share — Unbiased (%)"),
+         "(log–log)",
+         "Per-protein global aleatoric vs epistemic variance (Unbiased, "
+         "Å²), log–log; dashed y=x line marks equal contributions. "
+         "Points above the line are epistemic-dominated."),
+        (fig_share, "Per-Protein Epistemic Share — Unbiased (%)",
+         "Histogram of per-protein epistemic share of total global "
+         "variance (%)."),
     ])
     charts_section = render_section(
         "charts", "Uncertainty Charts", charts)
@@ -1898,7 +2396,10 @@ def write_ensemble_report(
         log_x=True, log_y=True, diagonal=True, marker_label="proteins",
         height=340)
     local_card = render_figure_card(
-        fig_local, title="Local (15 Å) Aleatoric vs. Epistemic — Unbiased")
+        fig_local, title="Local (15 Å) Aleatoric vs. Epistemic — Unbiased",
+        note=("Per-protein local (15 Å cutoff) aleatoric vs epistemic "
+              "variance (Unbiased, Å²), log–log; dashed y=x line marks "
+              "equal contributions."))
     uq_headers = [
         "#", "Protein", "Chain", "L",
         "Global Aleatoric — Unbiased (Å²)",
@@ -2595,11 +3096,24 @@ def write_calibration_report(
     section1 = render_section(
         "calibration", "Calibration & Selective Prediction",
         _fig_grid([
-            (fig_prot_sel, "Protein Selective Prediction (Risk–Coverage)"),
-            (fig_res_sel, "Residue Selective Prediction (Risk–Coverage)"),
-            (fig_rel, "Decile Reliability (Mean Error ± SE)"),
+            (fig_prot_sel, "Protein Selective Prediction (Risk–Coverage)",
+             "Risk–coverage curves for 1 − TM Mean (lower is better). "
+             "Proteins are ranked by global epistemic/aleatoric/total "
+             "uncertainty; random and oracle curves are shown; legend "
+             "reports AURC, the mean selective risk."),
+            (fig_res_sel, "Residue Selective Prediction (Risk–Coverage)",
+             "Risk–coverage curves for 1 − Hard lDDT-Cα (lower is better). "
+             "Residues are ranked by local epistemic/aleatoric/total "
+             "uncertainty or Ens RMSF; random and oracle curves are shown."),
+            (fig_rel, "Decile Reliability (Mean Error ± SE)",
+             "Equal-count uncertainty deciles: mean error ± standard "
+             "error for global epistemic → 1 − TM Mean and local "
+             "epistemic → 1 − Hard lDDT-Cα."),
             (fig_unc, "Protein Error vs. Uncertainty — Diagnostic "
-                      "Archetypes"),
+             "Archetypes",
+             "Per-protein 1 − TM Mean vs global epistemic variance "
+             "(Unbiased, Å², log x); marker color is mean Hard lDDT-Cα; "
+             "stars/labels mark the six diagnostic archetypes."),
         ]))
 
     residue_corr_rows = []
@@ -2741,8 +3255,13 @@ def write_calibration_report(
     section3 = render_section(
         "m-scaling", "Ensemble Size (M) Scaling",
         _fig_grid([
-            (fig_m_corr, "Correlation vs. Ensemble Size M"),
-            (fig_m_acc, "Accuracy & Estimator Stability vs. M"),
+            (fig_m_corr, "Correlation vs. Ensemble Size M",
+             "Spearman correlations vs ensemble size M (mean ± std across "
+             "random member subsets) for protein/residue epistemic "
+             "uncertainty against TM and Hard lDDT errors."),
+            (fig_m_acc, "Accuracy & Estimator Stability vs. M",
+             "Ensemble-medoid TM (SO(3); left axis, mean ± std) and "
+             "epistemic cross-subset CV (right axis) vs ensemble size M."),
         ]) + m_table)
 
     case_rows = []
@@ -2929,6 +3448,18 @@ def calibration_3d_figure(
         ),
         horizontal_spacing=0.03,
     )
+    true_coords = per_residue.get("true_coords")
+    if true_coords is not None:
+        true_arr = np.asarray(true_coords, dtype=np.float64)
+        if true_arr.shape == xyz.shape and np.isfinite(true_arr).all():
+            aligned_true = _align_structures_to_reference(
+                true_arr[None], xyz)[0]
+            for col in (1, 2):
+                _add_ghost_structure(
+                    fig, aligned_true, col, color="#4b5563", width=2.8,
+                    opacity=0.55,
+                    name="Ground truth ghost" if col == 1 else "",
+                    showlegend=False, dash="dash")
     error_vals = np.where(valid, err_lddt, 0.0)
     error_sizes = _scaled_marker_sizes(
         error_vals, 1.0, base=5.0, span=16.0)
@@ -3214,12 +3745,45 @@ def write_calibration_protein_html(
         pearson_lddt=None if pearson is None else float(pearson))
     cards = [
         render_figure_card(
-            fig_3d, title="3D Error vs. Uncertainty Comparison"),
-        render_figure_card(
-            fig_track, title="Synchronized 2-Row 1D Residue Track"),
-        render_figure_card(
-            fig_scatter, title="Per-Residue Calibration Scatter"),
+            fig_3d, title="3D Error vs. Uncertainty Comparison",
+            note=("Same ensemble medoid geometry in both panels: left "
+                  "colored by true 1 − Hard lDDT-Cα, right by predicted "
+                  f"local epistemic variance ({label} estimator, Å²). "
+                  "Ground truth is the dashed dark-gray ghost aligned "
+                  "onto the ensemble medoid.")),
     ]
+    if per_residue.get("member_medoids") is not None:
+        fig_structure = ensemble_structure_figure(
+            per_residue["member_medoids"],
+            per_residue.get("all_draws"),
+            medoid_index=per_residue.get("ens_medoid_index"),
+            residue_indices=per_residue.get("indices"),
+            true_coords=per_residue.get("true_coords"))
+        cards.append(render_figure_card(
+            fig_structure,
+            title="Ensemble Structure Spread — Model Medoids & All Draws",
+            note=("Left: M per-model medoid structures aligned onto the "
+                  "pairwise-TM consensus medoid; right: all M×K draws "
+                  "aligned onto the same consensus medoid. Residue Index "
+                  "(default) shows the consensus medoid solid with an "
+                  "N→C sequence gradient and all other structures as "
+                  "faint gray ghosts; Plain colors each member/draw by "
+                  "source model. Ground truth is the dashed dark-gray "
+                  "ghost.")))
+    cards.extend([
+        render_figure_card(
+            fig_track, title="Synchronized 2-Row 1D Residue Track",
+            note=("Top: true 1 − Hard lDDT-Cα (left axis) and true Cα "
+                  "error in Å (right axis) along residue positions. "
+                  "Bottom: predicted local epistemic and aleatoric "
+                  f"variance in Å² ({label} estimator).")),
+        render_figure_card(
+            fig_scatter, title="Per-Residue Calibration Scatter",
+            note=("Per-residue local epistemic variance (Å², "
+                  f"{label} estimator) vs true 1 − Hard lDDT-Cα; "
+                  "annotation reports residue-level Spearman ρ and "
+                  "Pearson r.")),
+    ])
     full_rows = _calibration_rows(protein)
     full_table = render_summary_table(
         "Full Metric Dump (Plug-in + Unbiased)",

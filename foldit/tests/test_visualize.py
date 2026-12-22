@@ -37,8 +37,9 @@ def test_protein_figure_and_html(tmp_path):
     assert menus and len(menus) == 1
     labels = [b.label for b in menus[0].buttons]
     assert labels == [
-        "Plain", "Hard lDDT-Cα", "Cα Error (Å)", "RMSF (Å)"]
-    assert len([b.args[0]["visible"] for b in menus[0].buttons]) == 4
+        "Plain", "Hard lDDT-Cα", "Cα Error (Å)", "RMSF (Å)",
+        "Residue Index"]
+    assert len([b.args[0]["visible"] for b in menus[0].buttons]) == 5
     texts = [annotation.text for annotation in fig.layout.annotations]
     assert texts == [
         "Ground Truth vs. Medoid",
@@ -60,7 +61,7 @@ def test_protein_figure_and_html(tmp_path):
         tr = next(t for t in fig.data if t.name == name)
         assert np.corrcoef(tr.marker.size, tr.marker.color)[0, 1] > 0.99
     fig_plain = protein_figure(coords, true, mask, medoid=1)
-    assert len(fig_plain.layout.updatemenus[0].buttons) == 2
+    assert len(fig_plain.layout.updatemenus[0].buttons) == 3
     path = write_protein_html(tmp_path / "p.html", coords, true, mask,
                               lddt=lddt, rmsf=rmsf, medoid=1,
                               title="test")
@@ -74,6 +75,9 @@ def test_protein_figure_and_html(tmp_path):
     assert '<details class="aux"' in text
     assert "Headline Summary" in text
     assert "Full Metric Table" in text
+    assert "Per-Residue Profile" in text
+    assert "Residue Index" in text
+    assert "ground-truth Cα trace" in text
     assert "<h1>test</h1>" in text
     assert '<p class="sub">Per-protein diagnostic view</p>' in text
 
@@ -105,7 +109,7 @@ def test_protein_figure_truth_free_mode(tmp_path):
     rmsf = rng.rand(30).astype(np.float32)
     fig = protein_figure(coords, None, mask, rmsf=rmsf, medoid=1)
     labels = [b.label for b in fig.layout.updatemenus[0].buttons]
-    assert labels == ["Plain", "RMSF (Å)"]
+    assert labels == ["Plain", "RMSF (Å)", "Residue Index"]
     assert all("lDDT" not in label for label in labels)
     path = write_protein_html(
         tmp_path / "p.html", coords, None, mask, rmsf=rmsf, medoid=1,
@@ -114,6 +118,7 @@ def test_protein_figure_truth_free_mode(tmp_path):
     assert "<table" in text
     assert "Headline Summary" in text
     assert "truth-free" in text
+    assert "Per-Residue Profile — Ensemble RMSF" in text
     assert '<details class="aux"' in text
 
 

@@ -516,12 +516,20 @@ def analyze(
             consensus = _consensus_record(archives, rows)
             if consensus is not None:
                 consensus_rows.append(consensus)
+        member_medoids = np.stack([
+            draws[model_idx][
+                int(archives[model_idx]["medoid"][rows[model_idx]])]
+            for model_idx in range(n_models)
+        ])
         per_protein.append(record)
         payloads[i] = {
             "xyz": draws[0][0],
             "indices": indices,
             "scores": scores,
             "record": record,
+            "key": key,
+            "member_medoids": member_medoids,
+            "true_coords": reference,
         }
 
     selected = _select_plot_indices(per_protein, int(plots))
@@ -537,9 +545,15 @@ def analyze(
                 f"{Path(str(record['id'])).stem} · Chain "
                 f"{record['chain']} (L = {int(record['length'])})"
             )
+            selected_draws = np.stack([
+                model[payload["key"]][2] for model in models
+            ]).reshape(-1, len(payload["indices"]), 3)
+            member_medoids = payload["member_medoids"]
+            pair_tm = pairwise_tm(member_medoids)
+            ens_medoid_index = int(np.argmax(pair_tm.sum(axis=1)))
             write_uncertainty_html(
                 proteins_dir / name,
-                payload["xyz"],
+                member_medoids[ens_medoid_index],
                 payload["indices"],
                 payload["scores"],
                 title=identity,
@@ -550,6 +564,10 @@ def analyze(
                 estimator="auto",
                 metrics=record,
                 cutoff=cutoff,
+                member_medoids=member_medoids,
+                all_draws=selected_draws,
+                ens_medoid_index=ens_medoid_index,
+                true_coords=payload.get("true_coords"),
                 plotly_js=plotly_js,
                 js_dir=out,
                 js_depth=1,
