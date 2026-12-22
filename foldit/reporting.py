@@ -1919,15 +1919,6 @@ _PAIR_LABELS = {
         "Local Epistemic → 1 − Hard lDDT-Cα",
 }
 
-_ARCHETYPE_SHORT = {
-    "well_calibrated_confident": "well-cal",
-    "well_calibrated_uncertain": "cal-uncertain",
-    "overconfident_failure": "overconfident",
-    "underconfident_conservative": "underconfident",
-    "high_aleatoric_flexible": "high-aleatoric",
-    "mirror_flip_case": "mirror-flip",
-}
-
 _ARCHETYPE_DISPLAY = {
     "well_calibrated_confident": "Well-Calibrated Confident",
     "well_calibrated_uncertain": "Well-Calibrated Uncertain",
