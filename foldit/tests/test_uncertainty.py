@@ -153,7 +153,7 @@ def test_uncertainty_backbone_prefers_unbiased_and_falls_back() -> None:
     indices = np.arange(4)
     fig = uncertainty_backbone_figure(
         xyz, indices, scores, title="uncertainty")
-    assert fig.layout.height == 460
+    assert fig.layout.height == 520
     texts = [a.text for a in fig.layout.annotations]
     assert any("Unbiased" in text for text in texts)
     markers = [
@@ -171,6 +171,7 @@ def test_uncertainty_backbone_prefers_unbiased_and_falls_back() -> None:
     assert "Unbiased" in markers[1].marker.colorbar.title.text
     assert markers[0].marker.showscale is False
     assert markers[1].marker.showscale is True
+    assert len(set(np.round(markers[1].marker.size, 4))) > 1
     assert np.isclose(
         markers[0].marker.cmax, markers[1].marker.cmax)
     plugin = {
@@ -196,7 +197,7 @@ def test_uncertainty_matrix_and_profile_figures() -> None:
     scores = decompose_uncertainty(x)
     indices = np.arange(5)
     matrix_fig = uncertainty_matrix_figure(scores, indices)
-    assert matrix_fig.layout.height == 440
+    assert matrix_fig.layout.height == 470
     heatmaps = [t for t in matrix_fig.data if t.type == "heatmap"]
     assert len(heatmaps) == 2
     assert all(t.showlegend is False for t in heatmaps)
@@ -204,7 +205,7 @@ def test_uncertainty_matrix_and_profile_figures() -> None:
     assert heatmaps[1].showscale is True
     assert not any(t.type == "scatter3d" for t in matrix_fig.data)
     profile_fig = uncertainty_profile_figure(indices, scores)
-    assert profile_fig.layout.height == 310
+    assert profile_fig.layout.height == 350
     scatter = [t for t in profile_fig.data if t.type == "scatter"]
     assert len(scatter) == 3
     assert all("Unbiased" in str(t.name) for t in scatter)

@@ -45,10 +45,12 @@ def test_protein_figure_and_html(tmp_path):
         "All K Samples (K=4)",
     ]
     assert not any("TM mean" in text for text in texts)
-    assert fig.layout.height == 560
+    assert fig.layout.height == 620
     assert fig.layout.title.xref == "paper"
     assert fig.layout.title.xanchor == "left"
     lddt_tr = next(t for t in fig.data if t.name == "lddt")
+    names = [t.name for t in fig.data]
+    assert names.index("lddt_line") < names.index("lddt")
     assert lddt_tr.marker.colorbar.orientation == "h"
     assert lddt_tr.marker.colorbar.title.side == "top"
     assert lddt_tr.marker.colorbar.y == -0.06
@@ -93,6 +95,7 @@ def test_plotlyjs_directory_mode_is_compact(tmp_path):
     text = path.read_text(errors="ignore")
     assert 'src="plotly.min.js"' in text
     assert "<table" in text
+    assert "ResizeObserver" in text
 
 
 def test_protein_figure_truth_free_mode(tmp_path):
@@ -134,6 +137,7 @@ def test_render_summary_table_and_page_escape_html():
     assert "&lt;b&gt;x&lt;/b&gt;" in table
     assert 'class="num"' in table
     assert 'class="table-wrap"' in table
+    assert 'class="card compact"' in table
     page = render_html_page(
         "Title", "sub", [("A", "1", "hint")], [table])
     assert page.startswith("<!DOCTYPE html>")

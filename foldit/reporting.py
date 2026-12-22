@@ -37,14 +37,17 @@ h3 { margin: 0 0 10px; font-size: 15px; }
 .kpi .hint { font-size: 11px; color: #8b95a3; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px; align-items: start; }
-.grid-2 > * { min-width: 0; }
-.grid-2 > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px; align-items: start; }
+.grid-2 > *, .grid-3 > * { min-width: 0; }
 .card { background: #fff; border: 1px solid #e2e6ec; border-radius: 10px;
   padding: 16px 18px; margin: 14px 0; overflow-x: auto; }
-.grid-2 > .card { margin: 0; }
+.card.compact { max-width: 720px; }
+.grid-2 > .card, .grid-3 > .card { margin: 0; }
 .card h3 { margin: 0 0 10px; font-size: 15px; }
 .fig { margin: 8px 0; }
-.grid-2 > .fig { margin: 0; }
+.grid-2 > .fig, .grid-3 > .fig { margin: 0; }
+.plotly-graph-div { max-width: 100%; }
 .table-wrap { overflow-x: auto; max-height: 520px; overflow-y: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { padding: 5px 10px; border-bottom: 1px solid #eceff3; }
@@ -65,11 +68,51 @@ details.aux > summary::before { content: "▸"; color: #6b7684;
   transition: transform .15s ease; }
 details.aux[open] > summary::before { transform: rotate(90deg); }
 details.aux > .aux-body { padding: 0 16px 16px; }
+@media (max-width: 1100px) {
+  .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 900px) {
   body { padding: 16px; }
-  .grid-2 { grid-template-columns: 1fr; }
-  .grid-2 > :last-child:nth-child(odd) { grid-column: auto; }
+  .grid-2, .grid-3 { grid-template-columns: 1fr; }
 }
+"""
+
+_RESIZE_SCRIPT = """
+<script>
+(function () {
+  function resizePlots(root) {
+    if (!window.Plotly || !window.Plotly.Plots) { return; }
+    var scope = root || document;
+    var plots = scope.querySelectorAll(".plotly-graph-div");
+    for (var i = 0; i < plots.length; i++) {
+      var el = plots[i];
+      if (el.offsetWidth > 0) {
+        try { window.Plotly.Plots.resize(el); } catch (err) {}
+      }
+    }
+  }
+  function observe() {
+    resizePlots(document);
+    if (window.ResizeObserver) {
+      var ro = new ResizeObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          resizePlots(entries[i].target);
+        }
+      });
+      document.querySelectorAll(".card.fig").forEach(function (card) {
+        ro.observe(card);
+      });
+    }
+  }
+  window.addEventListener("load", observe);
+  document.addEventListener("toggle", function (event) {
+    if (event.target && event.target.tagName === "DETAILS"
+        && event.target.open) {
+      window.setTimeout(function () { resizePlots(event.target); }, 0);
+    }
+  }, true);
+})();
+</script>
 """
 
 
@@ -177,8 +220,9 @@ def render_summary_table(
         body.append("<tr>" + "".join(cells) + "</tr>")
     note_html = f'<div class="note">{note}</div>' if note else ""
     title_html = f"<h3>{html.escape(title)}</h3>" if title else ""
+    card_class = "card compact" if len(headers) == 2 else "card"
     return (
-        f'<div class="card">{title_html}<div class="table-wrap">'
+        f'<div class="{card_class}">{title_html}<div class="table-wrap">'
         f"<table><thead><tr>{head}</tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table></div>"
         f"{note_html}</div>"
@@ -235,6 +279,7 @@ def render_html_page(
     kpi_block = (
         f'<div class="kpi-grid">{kpi_html}</div>' if kpi_html else ""
     )
+    resize_script = _RESIZE_SCRIPT if plotly_js_src is not None else ""
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
@@ -245,7 +290,7 @@ def render_html_page(
         '<div class="page">'
         f"{back_html}<h1>{html.escape(title)}</h1>"
         f'<p class="sub">{subtitle}</p>'
-        f"{nav_html}{kpi_block}{body}</div></body></html>"
+        f"{nav_html}{kpi_block}{body}</div>{resize_script}</body></html>"
     )
 
 
@@ -297,10 +342,28 @@ def _grid(items: Sequence[str], cls: str = "grid-2") -> str:
     return f'<div class="{cls}">' + "".join(items) + "</div>"
 
 
-def _fig_grid(items: Sequence[tuple[Any, str]]) -> str:
+def _fig_grid(
+    items: Sequence[tuple[Any, str]], cls: str = "grid-2"
+) -> str:
     return _grid([
         render_figure_card(fig, title=title) for fig, title in items
-    ])
+    ], cls=cls)
+
+
+def _scaled_marker_sizes(
+    values: Any,
+    max_value: float,
+    *,
+    base: float = 5.0,
+    span: float = 17.0,
+    power: float = 1.0,
+) -> np.ndarray:
+    """Map non-negative metric values to visible node sizes."""
+    arr = np.asarray(values, dtype=np.float64)
+    top = float(max_value) if np.isfinite(max_value) and max_value > 0 else 1.0
+    norm = np.where(
+        np.isfinite(arr), np.clip(arr / top, 0.0, 1.0), 0.0)
+    return base + span * np.power(norm, power)
 
 
 def _add_chain(
@@ -349,19 +412,47 @@ def _add_chain(
                     thicknessmode="pixels"))
         else:
             marker = dict(size=marker_size, color=color)
-        fig.add_trace(go.Scatter3d(
-            x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
-            mode=mode,
-            line=dict(color=color, width=width),
-            marker=marker,
-            name=name,
-            legendgroup=legendgroup or name,
-            showlegend=(
-                n == 0 and bool(name) and show_legend and mode != "markers"
-            ),
-            opacity=opacity,
-        ), row=1, col=col)
-        added.append(len(fig.data) - 1)
+        group = legendgroup or name
+        legend_visible = n == 0 and bool(name) and show_legend
+        if mode == "lines+markers":
+            fig.add_trace(go.Scatter3d(
+                x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
+                mode="lines",
+                line=dict(color=color, width=width),
+                name=f"{name}_line" if name else "",
+                legendgroup=group,
+                showlegend=False,
+                opacity=opacity,
+                hoverinfo="skip",
+            ), row=1, col=col)
+            added.append(len(fig.data) - 1)
+            fig.add_trace(go.Scatter3d(
+                x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
+                mode="markers",
+                marker=marker,
+                name=name,
+                legendgroup=group,
+                showlegend=legend_visible,
+                opacity=opacity,
+            ), row=1, col=col)
+            added.append(len(fig.data) - 1)
+        else:
+            trace_kwargs = dict(
+                x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
+                mode=mode,
+                name=name,
+                legendgroup=group,
+                showlegend=legend_visible,
+                opacity=opacity,
+            )
+            if mode == "markers":
+                trace_kwargs["marker"] = marker
+            else:
+                trace_kwargs["line"] = dict(color=color, width=width)
+                trace_kwargs["marker"] = dict(size=0, color=color)
+            fig.add_trace(
+                go.Scatter3d(**trace_kwargs), row=1, col=col)
+            added.append(len(fig.data) - 1)
     return added
 
 
@@ -627,17 +718,17 @@ def protein_figure(
     if has_gt:
         _add_chain(
             fig, true_m, valid, 1, name="Ground Truth", color="lightgray",
-            width=3, marker_size=3, show_legend=True,
+            width=3, marker_size=4, show_legend=True,
             legendgroup="Ground Truth")
 
     pred = aligned[medoid]
     groups: dict[str, List[int]] = {}
     groups["plain"] = _add_chain(
         fig, pred, valid, 1, name="prediction", color="#1f77b4",
-        width=3, marker_size=4, show_legend=False, legendgroup="prediction")
+        width=3, marker_size=5, show_legend=False, legendgroup="prediction")
 
     def bad_size(badness):
-        return 4.0 + 18.0 * np.clip(badness, 0.0, 1.0)
+        return _scaled_marker_sizes(badness, 1.0, base=5.0, span=17.0)
 
     lddt_used = None
     lddt_label = None
@@ -682,7 +773,7 @@ def protein_figure(
         if has_gt:
             _add_chain(
                 fig, true_m, valid, 2, name="Ground Truth",
-                color="lightgray", width=2, marker_size=2,
+                color="lightgray", width=2, marker_size=3,
                 show_legend=False, legendgroup="Ground Truth")
         palette = qualitative.Plotly
         first_other = next((k for k in range(K) if k != medoid), None)
@@ -693,7 +784,7 @@ def protein_figure(
                 name="Medoid" if is_medoid else "Other Samples",
                 color=palette[k % len(palette)],
                 width=4 if is_medoid else 2,
-                marker_size=5 if is_medoid else 3,
+                marker_size=6 if is_medoid else 4,
                 opacity=1.0 if is_medoid else 0.55,
                 show_legend=(is_medoid or k == first_other),
                 legendgroup="Medoid" if is_medoid else "Other Samples")
@@ -721,11 +812,11 @@ def protein_figure(
     ]
     fig.update_scenes(
         xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
-        aspectmode="data")
+        aspectmode="data", camera=dict(eye=dict(x=1.0, y=1.0, z=1.0)))
     fig.update_layout(
         title=dict(text=title, xref="paper", yref="paper",
                    x=0.012, xanchor="left", y=0.995, yanchor="top"),
-        height=560, margin=dict(l=10, r=10, t=95, b=125),
+        height=620, margin=dict(l=10, r=10, t=95, b=125),
         paper_bgcolor="white", showlegend=True,
         legend=dict(orientation="h", yanchor="bottom", y=-0.32,
                     x=0.5, xanchor="center"),
@@ -925,7 +1016,8 @@ def uncertainty_backbone_figure(
         (2, local_epi, "local epistemic"),
     ):
         finite = np.isfinite(values)
-        sizes = np.full(len(xyz), 5.0)
+        sizes = _scaled_marker_sizes(
+            values, shared_max, base=5.0, span=15.0)
         if finite.any():
             _add_chain(
                 fig, xyz, finite, col, name=trace_name, color="#555555",
@@ -944,10 +1036,10 @@ def uncertainty_backbone_figure(
                 showlegend=False), row=1, col=col)
     fig.update_scenes(
         xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
-        aspectmode="data")
+        aspectmode="data", camera=dict(eye=dict(x=1.0, y=1.0, z=1.0)))
     fig.update_layout(
         title=dict(text=title, x=0.5, xanchor="center"),
-        height=460, margin=dict(l=10, r=10, t=70, b=85),
+        height=520, margin=dict(l=10, r=10, t=70, b=95),
         paper_bgcolor="white",
     )
     return fig
@@ -1009,7 +1101,7 @@ def uncertainty_matrix_figure(
             row=1, col=col)
     fig.update_layout(
         title=dict(text=title, x=0.5, xanchor="center"),
-        height=440, margin=dict(l=55, r=95, t=55, b=50),
+        height=470, margin=dict(l=55, r=95, t=55, b=50),
         paper_bgcolor="white",
     )
     return fig
@@ -1063,7 +1155,7 @@ def uncertainty_profile_figure(
         fig.add_trace(trace)
     fig.update_layout(
         title=dict(text=title, x=0.5, xanchor="center"),
-        height=310, margin=dict(l=58, r=18, t=50, b=48),
+        height=350, margin=dict(l=58, r=18, t=50, b=48),
         paper_bgcolor="white",
         xaxis_title="Residue Position (0-indexed)",
         yaxis_title="Variance (Å²)",
@@ -1433,7 +1525,7 @@ def write_evaluation_report(
             rmsf, tm, xaxis_title="Mean Cα RMSF (Å)",
             yaxis_title="TM Mean (SO(3))", height=320),
          "TM Mean (SO(3)) vs. Mean Cα RMSF (Å)"),
-    ])
+    ], cls="grid-3")
     full_headers = [
         "#", "Protein", "Chain", "L", "TM Mean", "TM Medoid",
         "TM Mirror-Inv", "Hard lDDT-Cα", "Smooth lDDT-Cα",
@@ -2838,7 +2930,8 @@ def calibration_3d_figure(
         horizontal_spacing=0.03,
     )
     error_vals = np.where(valid, err_lddt, 0.0)
-    error_sizes = 4.0 + 16.0 * np.clip(error_vals, 0.0, 1.0)
+    error_sizes = _scaled_marker_sizes(
+        error_vals, 1.0, base=5.0, span=16.0)
     _add_chain(
         fig, xyz, valid, 1, name="true error", color="#555555",
         width=2.5, values=error_vals, value_sizes=error_sizes,
@@ -2847,8 +2940,8 @@ def calibration_3d_figure(
         cbar_y=-0.08, cbar_len=0.36, show_legend=False)
     epi_vals = np.where(valid, local_epi, 0.0)
     epi_top = max(_finite_max(local_epi), 1e-3)
-    epi_sizes = 4.0 + 16.0 * np.clip(
-        np.where(valid, epi_vals / epi_top, 0.0), 0.0, 1.0)
+    epi_sizes = _scaled_marker_sizes(
+        epi_vals, epi_top, base=5.0, span=16.0)
     _add_chain(
         fig, xyz, valid, 2, name="epistemic", color="#555555",
         width=2.5, values=epi_vals, value_sizes=epi_sizes,
@@ -2857,10 +2950,10 @@ def calibration_3d_figure(
         cbar_y=-0.08, cbar_len=0.36, show_legend=False)
     fig.update_scenes(
         xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
-        aspectmode="data")
+        aspectmode="data", camera=dict(eye=dict(x=1.0, y=1.0, z=1.0)))
     fig.update_layout(
         title=dict(text=title, x=0.5, xanchor="center"),
-        height=460, margin=dict(l=10, r=10, t=65, b=85),
+        height=520, margin=dict(l=10, r=10, t=65, b=95),
         paper_bgcolor="white",
     )
     return fig
@@ -2889,8 +2982,8 @@ def calibration_track_figure(
     fig.add_trace(go.Scatter(
         x=indices, y=err_lddt, mode="lines+markers",
         name="1 − Hard lDDT-Cα",
-        line=dict(color="#c0392b", width=1.5),
-        marker=dict(size=3, color="#c0392b"),
+        line=dict(color="#c0392b", width=1.8),
+        marker=dict(size=4, color="#c0392b"),
         hovertemplate=(
             "Residue %{x}<br>1 − Hard lDDT-Cα = %{y:.4f}"
             "<extra></extra>"
@@ -2899,8 +2992,8 @@ def calibration_track_figure(
     fig.add_trace(go.Scatter(
         x=indices, y=err_ca, mode="lines+markers",
         name="True Cα Error (Å)",
-        line=dict(color="#e67e22", width=1.5, dash="dot"),
-        marker=dict(size=3, color="#e67e22"),
+        line=dict(color="#e67e22", width=1.8, dash="dot"),
+        marker=dict(size=4, color="#e67e22"),
         hovertemplate=(
             "Residue %{x}<br>True Cα Error = %{y:.3f} Å"
             "<extra></extra>"
@@ -2909,8 +3002,8 @@ def calibration_track_figure(
     fig.add_trace(go.Scatter(
         x=indices, y=local_epi, mode="lines+markers",
         name=f"Local Epistemic — {label} (Å²)",
-        line=dict(color="#2b6cb0", width=1.5),
-        marker=dict(size=3, color="#2b6cb0"),
+        line=dict(color="#2b6cb0", width=1.8),
+        marker=dict(size=4, color="#2b6cb0"),
         hovertemplate=(
             "Residue %{x}<br>Local Epistemic = %{y:.4f} Å²"
             "<extra></extra>"
@@ -2919,8 +3012,8 @@ def calibration_track_figure(
     fig.add_trace(go.Scatter(
         x=indices, y=local_ale, mode="lines+markers",
         name=f"Local Aleatoric — {label} (Å²)",
-        line=dict(color="#27ae60", width=1.5),
-        marker=dict(size=3, color="#27ae60"),
+        line=dict(color="#27ae60", width=1.8),
+        marker=dict(size=4, color="#27ae60"),
         hovertemplate=(
             "Residue %{x}<br>Local Aleatoric = %{y:.4f} Å²"
             "<extra></extra>"
@@ -2937,7 +3030,7 @@ def calibration_track_figure(
         title_text="Residue Position (0-indexed)", row=2, col=1)
     fig.update_layout(
         title=dict(text=title, x=0.5, xanchor="center"),
-        height=440, margin=dict(l=58, r=62, t=65, b=48),
+        height=480, margin=dict(l=58, r=62, t=65, b=48),
         paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="bottom", y=1.02,
                     xanchor="left", x=0.0),
@@ -2948,7 +3041,7 @@ def calibration_track_figure(
 def calibration_scatter_figure(
     per_residue: Mapping[str, Any], *, title: str = "",
     label: str = "Unbiased", rho_lddt: float | None = None,
-    pearson_lddt: float | None = None, height: int = 340,
+    pearson_lddt: float | None = None, height: int = 380,
 ):
     """Build the per-residue epistemic vs true-error scatter."""
     import plotly.graph_objects as go
