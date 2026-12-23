@@ -218,6 +218,12 @@ def _condition_title(cond: Mapping[str, Any]) -> str:
     return f"SDE τ = {float(cond.get('tau', 0.0)):g}"
 
 
+def _condition_short(cond: Mapping[str, Any]) -> str:
+    if str(cond.get("sampler", "")).lower() == "ode":
+        return "ODE"
+    return f"SDE\u00a0τ={_tau_label(cond)}"
+
+
 # ---------------------------------------------------------------------------
 # Metric extraction
 # ---------------------------------------------------------------------------
@@ -1235,18 +1241,17 @@ def nll_pi95_vs_tau_figure(
     fig.update_xaxes(
         type="category",
         title_text="Sampling temperature τ (ODE at left)",
-        row=1, col=1)
+        tickfont=dict(size=10), tickangle=-30, row=1, col=1)
     fig.update_xaxes(
-        type="category",
-        title_text="Sampling temperature τ (ODE at left)",
+        type="category", tickfont=dict(size=10), tickangle=-30,
         row=1, col=2)
     fig.update_yaxes(type="log", title_text="NLL (nats)", row=1, col=1)
     fig.update_yaxes(
         title_text="95% PI coverage", range=[0.0, 1.02], row=1, col=2)
     fig.update_layout(
-        height=400, margin=dict(l=62, r=18, t=62, b=58),
+        height=450, margin=dict(l=62, r=18, t=105, b=82),
         paper_bgcolor="white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+        legend=dict(orientation="h", yanchor="bottom", y=1.13,
                     xanchor="left", x=0.0),
     )
     return fig
@@ -1397,7 +1402,7 @@ def _headline_summary_rows(
             f"{_fmt(q.get('tm_oracle'), 3)}"
         )
         rows.append([
-            _condition_title(cond),
+            _condition_short(cond),
             tm_triplet,
             _fmt(q.get("lddt_ca_hard_mean"), 3),
             _fmt(q.get("bond_err"), 3),
