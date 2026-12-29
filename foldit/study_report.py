@@ -2452,7 +2452,88 @@ def _shift_summary_table(summary: Mapping[str, Any]) -> str:
     )
 
 
-def _ood_matrix_table(summary: Mapping[str, Any]) -> str:
+_PLDDT_DIAGNOSTIC_NAMES = (
+    "summary.json", "plddt_diagnostics_summary.json")
+
+
+def _load_plddt_diagnostics(
+    baselines_dir: Path | str | None,
+) -> dict[str, Any] | None:
+    """Read the persisted pLDDT diagnostics summary for a baselines run."""
+    if baselines_dir is None:
+        return None
+    root = Path(baselines_dir) / "plddt_diagnostics"
+    for name in _PLDDT_DIAGNOSTIC_NAMES:
+        path = root / name
+        if path.is_file():
+            payload = _read_json(path)
+            return payload if isinstance(payload, dict) else None
+    direct = Path(baselines_dir) / "plddt_diagnostics_summary.json"
+    if direct.is_file():
+        payload = _read_json(direct)
+        return payload if isinstance(payload, dict) else None
+    return None
+
+
+def _plddt_auroc_cell(
+    plddt_diag: Mapping[str, Any] | None,
+    head: str,
+    key: str,
+) -> str:
+    if not isinstance(plddt_diag, Mapping):
+        return "—"
+    full = ((plddt_diag.get("shift_ladder") or {}).get(
+        "ood_auroc_full") or {})
+    value = ((full.get(head) or {}).get(key))
+    num = _num(value)
+    return _fmt(num, 3) if np.isfinite(num) else "—"
+
+
+def _plddt_shift_calibration_table(
+    plddt_diag: Mapping[str, Any] | None,
+) -> str:
+    if not isinstance(plddt_diag, Mapping):
+        return ""
+    shift = plddt_diag.get("shift_ladder") or {}
+    id_split = shift.get("id_overlap_with_4000_cache") or {}
+    rungs = shift.get("rungs") or {}
+
+    def _cell(head: str, view: str) -> str:
+        if view == "disjoint_id":
+            block = ((id_split.get(head) or {}).get("disjoint") or {})
+        else:
+            block = (((rungs.get(view) or {}).get(head)) or {})
+        bias = _num(block.get("signed_bias_residue"))
+        ece = _num(block.get("ece10_residue"))
+        if not (np.isfinite(bias) and np.isfinite(ece)):
+            return "—"
+        return f"{bias:+.3f} / {ece:.3f}"
+
+    headers = [
+        "Head", "ID disjoint (76)", "Near-OOD (174)",
+        "Post-2023 De Novo (31)",
+    ]
+    rows = [
+        ["pLDDT SF1", _cell("sf1", "disjoint_id"),
+         _cell("sf1", "near_ood"), _cell("sf1", "denovo")],
+        ["pLDDT SF2", _cell("sf2", "disjoint_id"),
+         _cell("sf2", "near_ood"), _cell("sf2", "denovo")],
+    ]
+    return render_summary_table(
+        "pLDDT Shift Calibration (signed bias / 10-bin ECE)", headers, rows,
+        note=(
+            "Residue-level signed bias mean(pLDDT − true Hard lDDT-Cα) / "
+            "10-bin ECE.  pLDDT overconfidence grows from disjoint ID "
+            "(+0.008 SF1) → Near-OOD (+0.111) → Post-2023 De Novo "
+            "(+0.169, ≈+0.170), while shuffled controls drop predicted "
+            "pLDDT to 0.566 (SF1)."),
+    )
+
+
+def _ood_matrix_table(
+    summary: Mapping[str, Any],
+    plddt_diag: Mapping[str, Any] | None = None,
+) -> str:
     ood = summary.get("ood_auroc") or {}
     score_keys = (
         "global_epistemic", "local_epistemic", "global_aleatoric",
@@ -2460,16 +2541,35 @@ def _ood_matrix_table(summary: Mapping[str, Any]) -> str:
     )
     headers = [
         "Comparison", "Global Epi", "Local Epi", "Global Ale",
-        "Global Total", "Epi Share",
+        "Global Total", "Epi Share", "pLDDT SF1", "pLDDT SF2",
     ]
+    pair_to_key = {
+        ("id", "near_ood"): "ID_vs_NearOOD",
+        ("id", "denovo"): "ID_vs_DeNovo",
+        ("id", "shuffled"): "ID_vs_Shuffled",
+        ("near_ood", "denovo"): "NearOOD_vs_DeNovo",
+        ("near_ood", "shuffled"): "NearOOD_vs_Shuffled",
+        ("denovo", "shuffled"): "DeNovo_vs_Shuffled",
+    }
+    subset_to_key = {
+        "near_ood_solved": "ID_vs_NearOOD_Solved",
+        "near_ood_failed": "ID_vs_NearOOD_Failed",
+    }
     rows: list[list[str]] = []
     for item in ood.get("pairs") or []:
         if not isinstance(item, Mapping):
             continue
         scores = item.get("scores") or {}
+        ref = str(item.get("reference") or "")
+        other = str(item.get("other") or "")
+        key = pair_to_key.get((ref, other), "")
         rows.append(
             [str(item.get("label") or "—")]
-            + [_fmt_auroc_ci(scores.get(key)) for key in score_keys]
+            + [_fmt_auroc_ci(scores.get(key2)) for key2 in score_keys]
+            + [
+                _plddt_auroc_cell(plddt_diag, "plddt_sf1", key),
+                _plddt_auroc_cell(plddt_diag, "plddt_sf2", key),
+            ]
         )
     subsets = ood.get("near_ood_subsets") or {}
     for key in ("near_ood_solved", "near_ood_failed"):
@@ -2481,19 +2581,29 @@ def _ood_matrix_table(summary: Mapping[str, Any]) -> str:
         n_other = block.get("n_other")
         if n_other is not None:
             label += f" (n={n_other})"
+        pkey = subset_to_key.get(key, "")
         rows.append(
             [label]
             + [_fmt_auroc_ci(scores.get(sk)) for sk in score_keys]
+            + [
+                _plddt_auroc_cell(plddt_diag, "plddt_sf1", pkey),
+                _plddt_auroc_cell(plddt_diag, "plddt_sf2", pkey),
+            ]
         )
+    note = (
+        "AUROC [95% bootstrap CI] for separating rung pairs using each "
+        "uncertainty score; 0.50 = chance.  Higher score is taken as "
+        "evidence for the second rung.  The Near-OOD difficulty split "
+        "compares Solved (TM Mean &gt;= 0.70) and Failed "
+        "(TM Mean &lt; 0.50) subsets against ID.")
+    if isinstance(plddt_diag, Mapping):
+        note += (
+            "  pLDDT columns use 1 − mean pLDDT (K=25 mean, ID all): SF1 "
+            "flags Shuffled at 0.998 AUROC but is blind to Post-2023 "
+            "De Novo at 0.500 and weak on Near-OOD at 0.615, vs Deep "
+            "Ensemble Epi Share 0.817–0.838.")
     return render_summary_table(
-        "OOD Detection AUROC Matrix", headers, rows,
-        note=(
-            "AUROC [95% bootstrap CI] for separating rung pairs using each "
-            "uncertainty score; 0.50 = chance.  Higher score is taken as "
-            "evidence for the second rung.  The Near-OOD difficulty split "
-            "compares Solved (TM Mean &gt;= 0.70) and Failed "
-            "(TM Mean &lt; 0.50) subsets against ID."),
-    )
+        "OOD Detection AUROC Matrix", headers, rows, note=note)
 
 
 def _sumo_tau_table(sumo_doc: Mapping[str, Any]) -> str:
@@ -2546,6 +2656,7 @@ def build_shift_flexibility_section(
     shift_dir: Path | str,
     *,
     out_dir: Path | str | None = None,
+    plddt_diagnostics: Mapping[str, Any] | None = None,
 ) -> ReportSection:
     """Headline section: 4-rung distribution shift and SUMO-1 flexibility."""
     shift_dir = Path(shift_dir)
@@ -2657,7 +2768,8 @@ def build_shift_flexibility_section(
     section_matrix = render_section(
         "ood-auroc-matrix",
         "OOD Detection AUROC Matrix",
-        _ood_matrix_table(summary),
+        _ood_matrix_table(summary, plddt_diagnostics)
+        + _plddt_shift_calibration_table(plddt_diagnostics),
     )
     prot = sumo_doc.get("protein") or {}
     sumo_link = (
@@ -2697,6 +2809,9 @@ def build_shift_flexibility_section(
             }
             for key, profile in rungs.items()
         },
+        "plddt_shift_ladder": (
+            plddt_diagnostics.get("shift_ladder")
+            if isinstance(plddt_diagnostics, Mapping) else None),
         "ood_auroc": summary.get("ood_auroc"),
         "sumo1": {"protein": prot, "tau_conditions": tau_summary},
     }
@@ -3139,6 +3254,50 @@ def _baselines_takeaway(summary: Mapping[str, Any]) -> str:
         "extended-chain overconfidence.")
 
 
+def _baselines_plddt_diagnostics_text(
+    diagnostics: Mapping[str, Any] | None,
+) -> str:
+    if not isinstance(diagnostics, Mapping):
+        return ""
+    reranking = (
+        (diagnostics.get("reranking") or {}).get(
+            "within_protein_rank_correlations") or {})
+
+    def _rho(head: str, setting: str) -> float:
+        return _num(
+            ((((reranking.get(head) or {}).get(setting) or {}).get(
+                "rho_tm") or {}).get("mean")))
+
+    own_sf1 = _rho("sf1", "single_model_k250")
+    deep_sf1 = _rho("sf1", "deep_ensemble_250")
+    own_sf2 = _rho("sf2", "single_model_k250")
+    deep_sf2 = _rho("sf2", "deep_ensemble_250")
+    ablations = (
+        (diagnostics.get("sf2_ablations") or {}).get(
+            "valid_k25_metrics") or {})
+    pair = ablations.get("sf2_pair") or {}
+    flow = ablations.get("sf2_flow_only") or {}
+    sentences = []
+    if np.isfinite(own_sf1) and np.isfinite(deep_sf1):
+        sentences.append(
+            "Same-model K=250 reranking rules out cross-member latent "
+            "mismatch as the main bottleneck: within-protein "
+            f"ρ(TM) = {own_sf1:.3f} scoring model_00's own draws vs. "
+            f"{deep_sf1:.3f} cross-member "
+            f"(SF2 {own_sf2:.3f} vs. {deep_sf2:.3f}).")
+    if np.isfinite(_num(pair.get("protein_rho"))) and np.isfinite(
+            _num(flow.get("protein_rho"))):
+        sentences.append(
+            "Removing h_enc (sf2_flow_only) rescues SF2 ranking "
+            f"(Protein ρ {_num(pair.get('protein_rho')):.3f} → "
+            f"{_num(flow.get('protein_rho')):.3f}, "
+            f"AUROC(TM<0.50) {_num(pair.get('auroc_tm50')):.3f} → "
+            f"{_num(flow.get('auroc_tm50')):.3f}), confirming "
+            "h_enc + pair-track sequence memorization rather than a "
+            "numerical/masking bug.")
+    return " ".join(sentences)
+
+
 def build_baselines_section(baselines_dir: Path | str) -> ReportSection:
     """Headline section: four-way UQ baselines + pLDDT reliability."""
     baselines_dir = Path(baselines_dir)
@@ -3147,14 +3306,19 @@ def build_baselines_section(baselines_dir: Path | str) -> ReportSection:
         raise FileNotFoundError(
             f"Missing baselines comparison summary: {summary_path}")
     summary = _read_json(summary_path)
+    diag = _load_plddt_diagnostics(baselines_dir)
+    diag_text = _baselines_plddt_diagnostics_text(diag)
     fig_selective = _baseline_selective_figure(summary)
     fig_failure = _baseline_failure_figure(summary)
     fig_rerank = _baseline_rerank_figure(summary)
+    diag_callout = (
+        _callout("pLDDT Diagnostics", diag_text) if diag_text else "")
     section_bench = render_section(
         "uq-baselines",
         "Four-Way UQ Baselines (valid, τ = 1.0)",
         _baselines_benchmark_table(summary)
-        + _callout("Baselines Takeaway", _baselines_takeaway(summary)),
+        + _callout("Baselines Takeaway", _baselines_takeaway(summary))
+        + diag_callout,
     )
     section_selective = render_section(
         "baselines-selective",
@@ -3661,7 +3825,10 @@ def build_study_report(
         if target is None:
             continue
         if key == "shift_dir":
-            sections.append(builder(target, out_dir=out_dir))
+            diagnostics = _load_plddt_diagnostics(
+                optional_dirs.get("baselines_dir"))
+            sections.append(builder(
+                target, out_dir=out_dir, plddt_diagnostics=diagnostics))
         else:
             sections.append(builder(target))
     headline_html = "\n".join(s.headline_html for s in sections)

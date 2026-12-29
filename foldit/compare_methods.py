@@ -1282,6 +1282,111 @@ def compare_methods(
 
 
 # ---------------------------------------------------------------------------
+# pLDDT diagnostics summary packaging (Steps 3 follow-up -> study report)
+# ---------------------------------------------------------------------------
+
+PLDDT_DIAGNOSTICS_NAMES = (
+    "summary.json", "plddt_diagnostics_summary.json")
+
+
+def plddt_diagnostics_summary_path(
+    baselines_dir: Path | str,
+) -> Path | None:
+    """Return the first existing diagnostics summary under ``baselines_dir``."""
+    root = Path(baselines_dir) / "plddt_diagnostics"
+    for name in PLDDT_DIAGNOSTICS_NAMES:
+        path = root / name
+        if path.is_file():
+            return path
+    direct = Path(baselines_dir) / "plddt_diagnostics_summary.json"
+    return direct if direct.is_file() else None
+
+
+def load_plddt_diagnostics_summary(
+    baselines_dir: Path | str,
+) -> dict[str, Any] | None:
+    path = plddt_diagnostics_summary_path(baselines_dir)
+    if path is None:
+        return None
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def build_plddt_diagnostics_summary(
+    diagnostics_dir: Path | str,
+    *,
+    out_path: Path | str | None = None,
+    write_alias: bool = True,
+) -> dict[str, Any]:
+    """Assemble the schema-stable pLDDT diagnostics summary JSON.
+
+    Reads the Inquiry 1-3 JSONs produced under ``diagnostics_dir`` and writes
+    ``summary.json`` (plus the identical ``plddt_diagnostics_summary.json``
+    alias) so the study report can consume a single stable artifact for
+    ``valid`` or ``test``.
+    """
+    diag = Path(diagnostics_dir)
+
+    def _load(name: str) -> dict[str, Any]:
+        path = diag / name
+        if not path.is_file():
+            return {}
+        with open(path) as fh:
+            payload = json.load(fh)
+        return payload if isinstance(payload, dict) else {}
+
+    inquiry1 = _load("inquiry1_shift_ladder_plddt.json")
+    if not inquiry1:
+        raise FileNotFoundError(
+            f"Missing inquiry1_shift_ladder_plddt.json under {diag}")
+    inquiry2 = _load("inquiry2_same_vs_cross_reranking.json")
+    inquiry3 = _load("inquiry3_sf2_ablations.json")
+    audit = _load("inquiry3_sf2_audit.json")
+    summary: dict[str, Any] = {
+        "format": "foldit-plddt-diagnostics-summary-v1",
+        "created_at": _utcnow(),
+        "shift_ladder": {
+            "rungs": inquiry1.get("rungs") or {},
+            "id_overlap_with_4000_cache": inquiry1.get(
+                "id_overlap_with_4000_cache") or {},
+            "near_ood_solved_n": inquiry1.get("near_ood_solved_n"),
+            "near_ood_failed_n": inquiry1.get("near_ood_failed_n"),
+            "ood_auroc": inquiry1.get("ood_auroc") or {},
+            "ood_auroc_full": inquiry1.get("ood_auroc_full") or {},
+        },
+        "reranking": {
+            "deep_breakdown_model00_vs_others": inquiry2.get(
+                "deep_breakdown_model00_vs_others") or {},
+            "within_protein_rank_correlations": inquiry2.get(
+                "within_protein_rank_correlations") or {},
+            "single_model_reranking": inquiry2.get(
+                "single_model_reranking") or {},
+        },
+        "sf2_ablations": {
+            "audit": {
+                "best_epoch": audit.get("sf2_pair_best_epoch"),
+                "best_row": audit.get("sf2_pair_best_row"),
+                "epoch_30": audit.get("sf2_pair_epoch_30"),
+                "numerical_audit": audit.get("numerical_audit") or {},
+            },
+            "valid_k25_metrics": inquiry3.get(
+                "valid_k25_metrics") or {},
+            "history_summary": inquiry3.get(
+                "ablation_history_summary") or {},
+        },
+    }
+    target = Path(out_path) if out_path is not None else \
+        diag / "summary.json"
+    target.write_text(
+        json.dumps(_json_safe(summary), indent=2), encoding="utf-8")
+    if write_alias and out_path is None:
+        alias = diag / "plddt_diagnostics_summary.json"
+        alias.write_text(
+            json.dumps(_json_safe(summary), indent=2), encoding="utf-8")
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # Single-model baseline runner (Phase 1, GPU)
 # ---------------------------------------------------------------------------
 

@@ -1374,10 +1374,12 @@ def _valid_sequences_for_archives(
     ids: Sequence[str],
     chains: Sequence[str],
     lengths: Sequence[int],
+    *,
+    split: str = "valid",
 ) -> list[str]:
     from .data import ProteinFlowMonomerDataset
 
-    ds = ProteinFlowMonomerDataset(cfg, "valid")
+    ds = ProteinFlowMonomerDataset(cfg, split)
     lookup = {
         (str(r["file"]), str(r.get("chain", ""))): r
         for r in ds.records
@@ -1409,6 +1411,7 @@ def evaluate_plddt_heads(
     device: torch.device | None = None,
     chunk_size: int = 25,
     max_proteins: int | None = None,
+    split: str = "valid",
 ) -> dict[str, Any]:
     """Evaluate SF1/SF2 heads on valid incl. 250-draw reranking."""
     from .cache import (cache_pool_name, open_cache_reader,
@@ -1482,9 +1485,10 @@ def evaluate_plddt_heads(
     medoids_models = np.stack(
         [np.asarray(a["medoid"][:N], dtype=np.int64) for a in loaded],
         axis=0)
-    seqs = _valid_sequences_for_archives(cfg, ids, chains, lengths)
+    seqs = _valid_sequences_for_archives(
+        cfg, ids, chains, lengths, split=split)
     reader = open_cache_reader(
-        cfg.cache.dir, cache_pool_name(cfg, "valid"), drop_pages=False)
+        cfg.cache.dir, cache_pool_name(cfg, split), drop_pages=False)
     model_00 = load_model_from_checkpoint(
         cfg, str(checkpoint_path), device)
     model_00.eval()
@@ -1872,6 +1876,7 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--checkpoint", type=Path, default=None)
     eval_p.add_argument("--chunk-size", type=int, default=25)
     eval_p.add_argument("--max-proteins", type=int, default=None)
+    eval_p.add_argument("--split", default="valid")
     return parser
 
 
@@ -1917,7 +1922,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         summary = evaluate_plddt_heads(
             cfg, args.out_root, args.archives_dir,
             out_dir=args.out_dir, checkpoint_path=args.checkpoint,
-            chunk_size=args.chunk_size, max_proteins=args.max_proteins)
+            chunk_size=args.chunk_size,
+            max_proteins=args.max_proteins, split=args.split)
         print(
             f"[PLDDT:eval] N={summary['N']} "
             f"SF1 rerank TM={summary['reranking']['sf1']['tm_reranked_mean']:.4f} "
