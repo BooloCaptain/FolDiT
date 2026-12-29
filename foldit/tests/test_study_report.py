@@ -622,7 +622,7 @@ def test_study_report_is_reproducible_and_skips_optional(tmp_path: Path) -> None
     assert "Distribution Shift" not in plain
     assert "Four-Way UQ Baselines" not in plain
     assert "Held-Out Test Evaluation" not in plain
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(FileNotFoundError):
         build_study_report(
             study_root=root, out_dir=tmp_path / "c", cold_ref="sde:0.01",
             conditions=["sde:0.01", "sde:1.5"],

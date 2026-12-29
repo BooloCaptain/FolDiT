@@ -176,6 +176,7 @@ class MiniSimpleFoldDiT(nn.Module):
         self.esm_proj = nn.Sequential(
             nn.Linear(self.esm_dim, d), nn.SiLU(), nn.Linear(d, d))
         self.esm_dropout = float(m.esm_dropout)
+        self.esm_drop = nn.Dropout(p=self.esm_dropout)
         self.coord_enc = FourierCoordEncoder(d, m.n_freqs)
         self.time_embed = SinusoidalTimeEmbed(d)
         ffn_hidden = int(m.ffn_mult * d)
@@ -196,9 +197,7 @@ class MiniSimpleFoldDiT(nn.Module):
 
     def project_esm(self, esm_emb: torch.Tensor) -> torch.Tensor:
         tokens = self.esm_proj(self.esm_norm(esm_emb.float()))
-        if self.esm_dropout > 0.0 and self.training:
-            tokens = F.dropout(tokens, self.esm_dropout, self.training)
-        return tokens
+        return self.esm_drop(tokens)
 
     def encode_sequence(self, esm_emb: torch.Tensor,
                         valid: torch.Tensor) -> torch.Tensor:
@@ -214,8 +213,10 @@ class MiniSimpleFoldDiT(nn.Module):
         return h
 
     def forward(self, esm_tokens: torch.Tensor, x_t: torch.Tensor,
-                t: torch.Tensor, valid: torch.Tensor
-                ) -> Dict[str, torch.Tensor]:
+                t: torch.Tensor, valid: torch.Tensor,
+                return_latents: bool = False
+                ) -> Dict[str, torch.Tensor] | tuple[
+                    Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
         B, L, _ = x_t.shape
         device = x_t.device
         coord_tokens = self.coord_enc(x_t, valid)
@@ -235,7 +236,11 @@ class MiniSimpleFoldDiT(nn.Module):
             velocity = self.vel_head(h.float()) * v_mask
             denom = v_mask.sum(dim=1, keepdim=True).clamp(min=1.0)
             velocity = (velocity - velocity.sum(dim=1, keepdim=True) / denom) * v_mask
-        return {"velocity": velocity, "latents": latents}
+        out = {"velocity": velocity, "latents": latents}
+        if return_latents:
+            h_enc = esm_tokens * valid[..., None]
+            return out, {"enc": h_enc, "flow": latents}
+        return out
 
 
 def count_parameters(model: torch.nn.Module) -> int:

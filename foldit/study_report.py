@@ -120,6 +120,10 @@ _STUDY_CSS = (
     "<style>"
     ".study-wide td:first-child, .study-wide th:first-child "
     "{ min-width: 260px; }"
+    ".baselines-wide table { font-size: 11.5px; }"
+    ".baselines-wide th { white-space: normal; line-height: 1.25; }"
+    ".baselines-wide td, .baselines-wide th { padding: 5px 6px; }"
+    ".baselines-wide td:first-child { min-width: 118px; }"
     "</style>"
 )
 
@@ -2707,11 +2711,523 @@ def build_shift_flexibility_section(
     )
 
 
+_BASELINE_ORDER: tuple[tuple[str, str, str], ...] = (
+    ("deep_ensemble", "Deep Ensemble (Epistemic)", "#2b6cb0"),
+    ("single_model", "Single-Model Spread (K=250)", "#c0392b"),
+    ("mc_dropout", "Locked-Mask MC Dropout", "#dd6b20"),
+    ("plddt_sf1_k25", "Frozen-Trunk pLDDT SF1", "#805ad5"),
+    ("plddt_sf2_k25", "Frozen-Trunk pLDDT SF2", "#2f855a"),
+)
+_BASELINE_SHORT = {
+    "deep_ensemble": "Deep",
+    "single_model": "Single",
+    "mc_dropout": "MC",
+    "plddt_sf1_k1": "SF1 K=1",
+    "plddt_sf1_k25": "SF1",
+    "plddt_sf2_k1": "SF2 K=1",
+    "plddt_sf2_k25": "SF2",
+}
+
+
+def _baseline_methods(
+    summary: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    methods = summary.get("methods")
+    return methods if isinstance(methods, Mapping) else {}
+
+
+def _baseline_summary(
+    summary: Mapping[str, Any], key: str
+) -> Mapping[str, Any]:
+    entry = _baseline_methods(summary).get(key)
+    if not isinstance(entry, Mapping):
+        return {}
+    block = entry.get("summary")
+    return block if isinstance(block, Mapping) else {}
+
+
+def _baseline_selective_figure(summary: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    methods = _baseline_methods(summary)
+    random_oracle = summary.get("random_oracle_curves") or {}
+    fig = make_subplots(
+        rows=1, cols=2, horizontal_spacing=0.11,
+        subplot_titles=(
+            "Protein — Selective Risk (1 − TM Mean)",
+            "Residue — Selective Risk (1 − Hard lDDT-Cα)"))
+    for col, curve_key in ((1, "protein"), (2, "residue")):
+        for key, label, color in _BASELINE_ORDER:
+            entry = methods.get(key) or {}
+            curve = (entry.get("curves") or {}).get(curve_key) or {}
+            cov = curve.get("coverage") or []
+            risk = curve.get("risk") or []
+            if not cov or not risk:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=cov, y=risk, mode="lines", name=label,
+                    legendgroup=key, showlegend=(col == 1),
+                    line=dict(color=color, width=2.2),
+                    hovertemplate=(
+                        f"{label}<br>coverage=%{{x:.2f}}"
+                        "<br>selective risk=%{y:.3f}<extra></extra>"),
+                ), row=1, col=col)
+        for kind, label, color, dash in (
+            ("random", "Random", "#a0aec0", "dot"),
+            ("oracle", "Oracle", "#1a202c", "dash"),
+        ):
+            curve = (random_oracle.get(curve_key) or {}).get(kind) or {}
+            cov = curve.get("coverage") or []
+            risk = curve.get("risk") or []
+            if not cov or not risk:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=cov, y=risk, mode="lines", name=label,
+                    legendgroup=kind, showlegend=(col == 1),
+                    line=dict(color=color, width=1.6, dash=dash),
+                    hovertemplate=(
+                        f"{label}<br>coverage=%{{x:.2f}}"
+                        "<br>selective risk=%{y:.3f}<extra></extra>"),
+                ), row=1, col=col)
+        fig.update_xaxes(
+            title_text="Coverage", range=[0.0, 1.0], automargin=True,
+            row=1, col=col)
+    fig.update_yaxes(
+        title_text="Selective risk (lower is better)", automargin=True,
+        row=1, col=1)
+    fig.update_layout(
+        height=470, margin=dict(l=70, r=25, t=55, b=85),
+        paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.22))
+    return fig
+
+
+def _baseline_failure_figure(summary: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    methods = _baseline_methods(summary)
+    fig = make_subplots(
+        rows=1, cols=3, horizontal_spacing=0.09,
+        subplot_titles=(
+            "Protein ROC (TM < 0.50)",
+            "Residue ROC (Hard lDDT-Cα < 0.60)",
+            "pLDDT Reliability (K=25 mean)"))
+    for col, roc_key in ((1, "tm50"), (2, "res_lddt60")):
+        for key, label, color in _BASELINE_ORDER:
+            roc = ((methods.get(key) or {}).get("roc") or {}).get(
+                roc_key) or {}
+            fpr = roc.get("fpr") or []
+            tpr = roc.get("tpr") or []
+            if not fpr or not tpr:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=fpr, y=tpr, mode="lines", name=label,
+                    legendgroup=key, showlegend=(col == 1),
+                    line=dict(color=color, width=2.0),
+                    hovertemplate=(
+                        f"{label}<br>FPR=%{{x:.3f}}"
+                        "<br>TPR=%{y:.3f}<extra></extra>"),
+                ), row=1, col=col)
+        fig.add_trace(
+            go.Scatter(
+                x=[0.0, 1.0], y=[0.0, 1.0], mode="lines",
+                name="Chance", legendgroup="chance",
+                showlegend=(col == 1),
+                line=dict(color="#a0aec0", width=1.2, dash="dash"),
+                hoverinfo="skip"),
+            row=1, col=col)
+        lines = []
+        for key, label, _color in _BASELINE_ORDER:
+            roc = ((methods.get(key) or {}).get("roc") or {}).get(
+                roc_key) or {}
+            auc = _num(roc.get("auc"))
+            if np.isfinite(auc):
+                lines.append(
+                    f"{_BASELINE_SHORT.get(key, label)}: {auc:.3f}")
+        if lines:
+            xref = "x domain" if col == 1 else f"x{col} domain"
+            yref = "y domain" if col == 1 else f"y{col} domain"
+            fig.add_annotation(
+                text="<br>".join(lines), xref=xref, yref=yref,
+                x=0.98, y=0.04, xanchor="right", yanchor="bottom",
+                showarrow=False, align="right",
+                font=dict(size=9, color="#3b4252"),
+                bgcolor="rgba(255,255,255,0.88)",
+                bordercolor="#d8dee9", borderwidth=1, borderpad=3)
+        fig.update_xaxes(
+            title_text="False positive rate", range=[0.0, 1.0],
+            automargin=True, row=1, col=col)
+        fig.update_yaxes(
+            title_text="True positive rate", range=[0.0, 1.0],
+            automargin=True, row=1, col=col)
+    plddt_block = summary.get("plddt") or {}
+    calibration = plddt_block.get("calibration") or {}
+    for head, label, color in (
+        ("sf1", "pLDDT SF1", "#805ad5"),
+        ("sf2", "pLDDT SF2", "#2f855a"),
+    ):
+        cal = ((calibration.get(head) or {}).get("k25") or {}).get(
+            "residue") or {}
+        bins = cal.get("bins") or []
+        xs, ys = [], []
+        for item in bins:
+            if not isinstance(item, Mapping) or int(
+                    item.get("count", 0) or 0) <= 0:
+                continue
+            mp = _num(item.get("mean_pred"))
+            mt = _num(item.get("mean_true"))
+            if np.isfinite(mp) and np.isfinite(mt):
+                xs.append(mp)
+                ys.append(mt)
+        ece = _num(cal.get("ece"))
+        name = (
+            f"{label} (ECE {ece:.3f})" if np.isfinite(ece)
+            else label)
+        if xs:
+            fig.add_trace(
+                go.Scatter(
+                    x=xs, y=ys, mode="lines+markers", name=name,
+                    legendgroup=head, showlegend=True,
+                    line=dict(color=color, width=1.8),
+                    marker=dict(size=7, color=color),
+                    hovertemplate=(
+                        f"{label}<br>predicted=%{{x:.3f}}"
+                        "<br>observed=%{y:.3f}<extra></extra>"),
+                ), row=1, col=3)
+    fig.add_trace(
+        go.Scatter(
+            x=[0.0, 1.0], y=[0.0, 1.0], mode="lines",
+            name="Identity", legendgroup="identity",
+            showlegend=False,
+            line=dict(color="#1a202c", width=1.2, dash="dash"),
+            hoverinfo="skip"),
+        row=1, col=3)
+    fig.update_xaxes(
+        title_text="Predicted pLDDT", range=[0.0, 1.0], automargin=True,
+        row=1, col=3)
+    fig.update_yaxes(
+        title_text="Observed Hard lDDT-Cα", range=[0.0, 1.0],
+        automargin=True, row=1, col=3)
+    fig.update_layout(
+        height=450, margin=dict(l=65, r=25, t=55, b=90),
+        paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.24))
+    return fig
+
+
+def _baseline_rerank_figure(summary: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+
+    plddt_block = summary.get("plddt") or {}
+    plddt_summary = plddt_block.get("summary") or {}
+    shared = plddt_summary.get("shared") or {}
+    reranking = plddt_block.get("reranking") or {}
+    tm_mean = _num(shared.get("tm_mean_250"))
+    tm_ens = _num(shared.get("tm_ens_medoid"))
+    tm_oracle = _num(shared.get("tm_oracle_250"))
+    tm_sf1 = _num(
+        (reranking.get("sf1") or {}).get("tm_reranked_mean"))
+    tm_sf2 = _num(
+        (reranking.get("sf2") or {}).get("tm_reranked_mean"))
+    labels = [
+        "Single-Draw Mean", "Ens-Medoid",
+        "pLDDT SF1 Reranked", "pLDDT SF2 Reranked", "Oracle-250",
+    ]
+    values = [tm_mean, tm_ens, tm_sf1, tm_sf2, tm_oracle]
+    colors = ["#718096", "#2b6cb0", "#805ad5", "#2f855a", "#1a202c"]
+    fig = go.Figure(go.Bar(
+        x=labels, y=values, marker_color=colors,
+        text=[_fmt(v, 3) for v in values], textposition="outside",
+        cliponaxis=False,
+        hovertemplate="%{x}<br>TM Mean = %{y:.4f}<extra></extra>",
+    ))
+    finite = [v for v in values if np.isfinite(v)]
+    if finite:
+        lo = max(0.0, min(finite) - 0.05)
+        hi = min(1.0, max(finite) + 0.07)
+        fig.update_yaxes(range=[lo, hi])
+    fig.update_layout(
+        height=420, margin=dict(l=65, r=25, t=50, b=80),
+        paper_bgcolor="white", plot_bgcolor="white",
+        yaxis_title="TM Mean (SO(3))", showlegend=False)
+    if np.isfinite(tm_oracle) and np.isfinite(tm_ens) and (
+            tm_oracle > tm_ens):
+        headroom = tm_oracle - tm_ens
+        parts = []
+        if np.isfinite(tm_sf1):
+            parts.append(
+                f"SF1 recovers {100.0 * (tm_sf1 - tm_ens) / headroom:.0f}%")
+        if np.isfinite(tm_sf2):
+            parts.append(
+                f"SF2 recovers {100.0 * (tm_sf2 - tm_ens) / headroom:.0f}%")
+        if parts:
+            fig.add_annotation(
+                text=(
+                    f"Oracle headroom: {headroom:+.3f} TM<br>"
+                    + " · ".join(parts)),
+                xref="paper", yref="paper", x=0.01, y=0.97,
+                xanchor="left", yanchor="top", showarrow=False,
+                align="left", font=dict(size=11, color="#3b4252"),
+                bgcolor="rgba(255,255,255,0.88)",
+                bordercolor="#d8dee9", borderwidth=1, borderpad=4)
+    return fig
+
+
+def _baseline_calibration_cell(
+    summary: Mapping[str, Any], key: str
+) -> str:
+    s = _baseline_summary(summary, key)
+    family = ((_baseline_methods(summary).get(key) or {}).get("family"))
+    if family == "plddt":
+        return (
+            f"{_fmt(s.get('plddt_residue_mae'), 3)} / "
+            f"{_fmt(s.get('plddt_residue_ece'), 3)}")
+    pi95 = _num(s.get("local_nll_pi95"))
+    pi_text = (
+        f"{100.0 * pi95:.1f}%" if np.isfinite(pi95) else "—")
+    return (
+        f"{_fmt(s.get('local_nll'), 3)} [{pi_text}] / "
+        f"{_fmt(s.get('local_nll_cal'), 3)}")
+
+
+def _baselines_benchmark_table(summary: Mapping[str, Any]) -> str:
+    headers = [
+        "Method", "TM (Mean / Selected)", "Hard lDDT",
+        "Prot. ρ", "Pooled ρ", "Within ρ",
+        "Retained TM @ 80%", "E-AURC (Prot / Res)",
+        "AUROC (TM<0.50 / Res lDDT<0.60)",
+        "Calibration (NLL [PI95] / CV-Cal · MAE / ECE)",
+    ]
+    rows: list[list[str]] = []
+    for key, _label, _color in (
+        ("deep_ensemble", "", ""),
+        ("single_model", "", ""),
+        ("mc_dropout", "", ""),
+        ("plddt_sf1_k1", "", ""),
+        ("plddt_sf1_k25", "", ""),
+        ("plddt_sf2_k1", "", ""),
+        ("plddt_sf2_k25", "", ""),
+    ):
+        entry = _baseline_methods(summary).get(key)
+        if not isinstance(entry, Mapping):
+            continue
+        s = _baseline_summary(summary, key)
+        rows.append([
+            str(entry.get("label") or key),
+            f"{_fmt(s.get('tm_mean'), 3)} / "
+            f"{_fmt(s.get('tm_selected'), 3)}",
+            _fmt(s.get("hard_lddt_mean"), 3),
+            _fmt(s.get("across_protein_rho"), 3),
+            _fmt(s.get("pooled_residue_rho"), 3),
+            _fmt(s.get("within_chain_median_rho"), 3),
+            _fmt(s.get("retained_tm_80"), 3),
+            f"{_fmt(s.get('protein_e_aurc'), 3)} / "
+            f"{_fmt(s.get('residue_e_aurc'), 3)}",
+            f"{_fmt(s.get('auroc_tm50'), 3)} / "
+            f"{_fmt(s.get('auroc_res_lddt60'), 3)}",
+            _baseline_calibration_cell(summary, key),
+        ])
+    return '<div class="baselines-wide">' + render_summary_table(
+        "Four-Way UQ Benchmark (valid, τ = 1.0, N = 174)", headers, rows,
+        note=(
+            "TM Selected = Deep Ensemble / MC Dropout Ens-Medoid, "
+            "Single-Model Medoid, pLDDT pLDDT-selected draw.  "
+            "Lower E-AURC is better.  Calibration column: distance-UQ "
+            "rows show Local Gaussian NLL [95% PI coverage] / 5-fold "
+            "CV-calibrated NLL; pLDDT rows show residue-level MAE / "
+            "10-bin ECE.  All rows use the same 174 valid monomers at "
+            "τ = 1.0."),
+    ) + "</div>"
+
+
+def _baselines_failure_table(summary: Mapping[str, Any]) -> str:
+    headers = [
+        "Protein (L)", "TM / Hard lDDT-Cα", "Deep Epi / Ale",
+        "Single Spread", "MC Epi / Ale", "pLDDT SF1 (K=25)",
+        "pLDDT SF2 (K=25)", "Flagged (top-quartile uncertainty)",
+    ]
+    rows: list[list[str]] = []
+    failure_block = summary.get("failures") or {}
+    for row in failure_block.get("rows") or []:
+        if not isinstance(row, Mapping):
+            continue
+        entries = row.get("methods") or {}
+
+        def _entry(key: str) -> Mapping[str, Any]:
+            item = entries.get(key)
+            return item if isinstance(item, Mapping) else {}
+
+        def _epi_ale(key: str) -> str:
+            item = _entry(key)
+            epi = item.get("global_epistemic")
+            ale = item.get("global_aleatoric")
+            if epi is None:
+                epi = item.get("uncertainty")
+            return f"{_fmt(epi, 3)} / {_fmt(ale, 3)}"
+
+        def _plddt_cell(key: str) -> str:
+            item = _entry(key)
+            val = item.get("plddt_protein")
+            if val is None:
+                val = 1.0 - _num(item.get("uncertainty"))
+            return _fmt(val, 3)
+
+        flagged = [
+            _BASELINE_SHORT.get(key, key)
+            for key in (
+                "deep_ensemble", "single_model", "mc_dropout",
+                "plddt_sf1_k25", "plddt_sf2_k25")
+            if bool(_entry(key).get("flagged"))
+        ]
+        stem = Path(str(row.get("id", "?"))).stem
+        rows.append([
+            f"{stem} · {row.get('chain', '')} "
+            f"(L={row.get('length', '—')})",
+            f"{_fmt(row.get('tm_mean'), 3)} / "
+            f"{_fmt(row.get('hard_lddt'), 3)}",
+            _epi_ale("deep_ensemble"),
+            _fmt(_entry("single_model").get("uncertainty"), 3),
+            _epi_ale("mc_dropout"),
+            _plddt_cell("plddt_sf1_k25"),
+            _plddt_cell("plddt_sf2_k25"),
+            ", ".join(flagged) if flagged else "—",
+        ])
+    return render_summary_table(
+        "Extended-Chain & Top Failure Comparison", headers, rows,
+        note=(
+            "3g2b-1 and 7vz2-1 plus the next top overconfident failures "
+            "ranked by Deep Ensemble rank gap.  pLDDT cells show the "
+            "predicted protein pLDDT confidence (higher is better; "
+            "flagged via 1 − pLDDT).  Flagged = protein uncertainty in "
+            "the top quartile (≥75th percentile) of the 174 valid "
+            "proteins; a dash means all methods missed the failure."),
+    )
+
+
+def _baselines_takeaway(summary: Mapping[str, Any]) -> str:
+    deep = _baseline_summary(summary, "deep_ensemble")
+    single = _baseline_summary(summary, "single_model")
+    mc = _baseline_summary(summary, "mc_dropout")
+    sf1 = _baseline_summary(summary, "plddt_sf1_k25")
+    sf2 = _baseline_summary(summary, "plddt_sf2_k25")
+    plddt_block = summary.get("plddt") or {}
+    shared = (plddt_block.get("summary") or {}).get("shared") or {}
+    reranking = plddt_block.get("reranking") or {}
+    tm_ens = _num(shared.get("tm_ens_medoid"))
+    tm_oracle = _num(shared.get("tm_oracle_250"))
+    tm_sf1 = _num((reranking.get("sf1") or {}).get("tm_reranked_mean"))
+    tm_sf2 = _num((reranking.get("sf2") or {}).get("tm_reranked_mean"))
+    return (
+        f"Deep Ensemble protein E-AURC {_fmt(deep.get('protein_e_aurc'), 3)} "
+        f"vs Single-Model {_fmt(single.get('protein_e_aurc'), 3)}, "
+        f"MC Dropout {_fmt(mc.get('protein_e_aurc'), 3)}, pLDDT SF1 "
+        f"{_fmt(sf1.get('protein_e_aurc'), 3)} and pLDDT SF2 "
+        f"{_fmt(sf2.get('protein_e_aurc'), 3)}; pooled residue ρ "
+        f"{_fmt(deep.get('pooled_residue_rho'), 3)} vs "
+        f"{_fmt(single.get('pooled_residue_rho'), 3)} / "
+        f"{_fmt(mc.get('pooled_residue_rho'), 3)} / "
+        f"{_fmt(sf1.get('pooled_residue_rho'), 3)} / "
+        f"{_fmt(sf2.get('pooled_residue_rho'), 3)}.  At the same 250-draw "
+        f"budget, pLDDT reranking reaches TM {_fmt(tm_sf1, 3)} (SF1) and "
+        f"{_fmt(tm_sf2, 3)} (SF2) vs Ens-Medoid {_fmt(tm_ens, 3)} and "
+        f"Oracle-250 {_fmt(tm_oracle, 3)}; see the failure table for "
+        "extended-chain overconfidence.")
+
+
 def build_baselines_section(baselines_dir: Path | str) -> ReportSection:
-    """Reserved hook for the four-way UQ baselines analysis."""
-    raise NotImplementedError(
-        f"Four-way UQ baselines analysis has not been implemented yet; "
-        f"cannot consume {baselines_dir}.")
+    """Headline section: four-way UQ baselines + pLDDT reliability."""
+    baselines_dir = Path(baselines_dir)
+    summary_path = baselines_dir / "comparison_summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(
+            f"Missing baselines comparison summary: {summary_path}")
+    summary = _read_json(summary_path)
+    fig_selective = _baseline_selective_figure(summary)
+    fig_failure = _baseline_failure_figure(summary)
+    fig_rerank = _baseline_rerank_figure(summary)
+    section_bench = render_section(
+        "uq-baselines",
+        "Four-Way UQ Baselines (valid, τ = 1.0)",
+        _baselines_benchmark_table(summary)
+        + _callout("Baselines Takeaway", _baselines_takeaway(summary)),
+    )
+    section_selective = render_section(
+        "baselines-selective",
+        "Baselines — Selective Prediction (Risk–Coverage)",
+        _figure_card(
+            fig_selective, div_id="fig-baselines-selective",
+            title="Protein & Residue Risk–Coverage (τ = 1.0)",
+            note=(
+                "Overlaid selective-risk curves for Deep Ensemble "
+                "(epistemic), Single-Model Spread (K=250), Locked-Mask MC "
+                "Dropout, Frozen-Trunk pLDDT SF1 and pLDDT SF2 (1 − pLDDT), "
+                "Random and Oracle.  Lower risk at a given coverage is "
+                "better; the Oracle curve sorts by true error."),
+        ),
+    )
+    section_failure = render_section(
+        "baselines-failure",
+        "Baselines — Failure Detection & pLDDT Calibration",
+        _figure_card(
+            fig_failure, div_id="fig-baselines-failure",
+            title=(
+                "High-Error ROC Curves & pLDDT Reliability Diagram"),
+            note=(
+                "Left/centre: overlaid ROC curves for flagging high-error "
+                "proteins (TM < 0.50) and residues (Hard lDDT-Cα < 0.60); "
+                "inset lists AUROC per method.  Right: 10-bin reliability "
+                "diagram of predicted pLDDT vs observed Hard lDDT-Cα for "
+                "both heads (K=25 mean), with the dashed identity line and "
+                "ECE in the legend."),
+        ),
+    )
+    section_rerank = render_section(
+        "baselines-reranking",
+        "Baselines — Deep Ensemble Reranking & Extended-Chain Check",
+        _figure_card(
+            fig_rerank, div_id="fig-baselines-rerank",
+            title=(
+                "Deep Ensemble 250-Draw Reranking vs. Ens-Medoid & Oracle"),
+            note=(
+                "TM score of the Deep Ensemble single-draw mean, pairwise "
+                "Ens-Medoid, pLDDT-SF1/SF2 top-1 reranked draw among all "
+                "250 draws, and the Oracle-250 best draw."),
+        ) + _baselines_failure_table(summary),
+    )
+    headline_html = (
+        section_bench + section_selective + section_failure
+        + section_rerank)
+    compact_methods = {
+        key: {
+            "label": entry.get("label"),
+            "family": entry.get("family"),
+            "n_draws": entry.get("n_draws"),
+            "summary": entry.get("summary"),
+        }
+        for key, entry in _baseline_methods(summary).items()
+        if isinstance(entry, Mapping)
+    }
+    summary_data = {
+        "methods": compact_methods,
+        "paired_bootstrap": summary.get("paired_bootstrap"),
+        "plddt": summary.get("plddt"),
+        "failures": summary.get("failures"),
+        "source_dirs": summary.get("source_dirs"),
+    }
+    return ReportSection(
+        id="uq-baselines",
+        nav_label="Four-Way UQ Baselines",
+        title="Four-Way UQ Baselines",
+        summary_data=summary_data,
+        headline_html=headline_html,
+        appendix_html="",
+        used_terms=_used_terms(headline_html),
+    )
 
 
 def build_test_evaluation_section(test_dir: Path | str) -> ReportSection:

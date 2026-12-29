@@ -928,6 +928,51 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
         (("n neg",),
          "Number of negative cases for the binary AUROC flag."),
     )),
+    ("UQ baselines & pLDDT", (
+        (("pLDDT", "Predicted lDDT"),
+         "Predicted per-residue lDDT confidence from a frozen-trunk 50-bin "
+         "distributional head; 0–1, higher is more confident (and usually "
+         "more accurate)."),
+        (("SF1", "pLDDT SF1", "Single-sequence pLDDT"),
+         "SimpleFold v1 parity pLDDT head: 4-layer sequence-only "
+         "Transformer on flow-trunk latents (no pair track)."),
+        (("SF2", "pLDDT SF2", "Pair+triangle pLDDT"),
+         "SimpleFold2 monomer parity pLDDT head: 64-channel pair track "
+         "(rank-64 outer sum + binned distances) with pair-biased "
+         "attention and triangle multiplicative updates."),
+        (("MC Dropout", "Locked-Mask MC Dropout",
+          "Locked-Mask MC Dropout (M=10×K=25)"),
+         "Variational dropout baseline using 10 persistent locked binary "
+         "masks (identical across 200 SDE steps and all K draws) to form a "
+         "virtual ensemble."),
+        (("Single-Model Spread", "Single-Model Spread (K=250)",
+          "Matched-Budget Single-Model Spread"),
+         "Uncertainty baseline using spread among K=250 draws from one "
+         "model (matched total sampling budget to M=10×K=25)."),
+        (("Reranking", "pLDDT Reranking", "pLDDT-Reranked"),
+         "Selecting the top-1 structure per protein by highest predicted "
+         "pLDDT among the 250 Deep Ensemble draws."),
+        (("ECE", "Expected Calibration Error"),
+         "Weighted mean |mean predicted − mean observed| across 10 "
+         "prediction bins; 0 is perfectly calibrated, lower is better."),
+        (("MAE", "Mean Absolute Error"),
+         "Mean |predicted pLDDT − true Hard lDDT-Cα|; lower is better."),
+        (("RMSE", "Root-Mean-Square Error"),
+         "Root mean squared prediction error; lower is better."),
+        (("Cross-Entropy (50-bin)", "50-bin Cross-Entropy", "Binned CE"),
+         "Residue-averaged negative log-likelihood (nats) of the true "
+         "Hard lDDT-Cα bin under the 50-bin pLDDT distribution; lower is "
+         "better."),
+        (("Reliability Diagram",),
+         "Binned predicted pLDDT vs observed Hard lDDT-Cα with the "
+         "identity line; points on the diagonal are calibrated."),
+        (("Pair Track", "64-channel pair track"),
+         "L×L×64 representation combining rank-64 outer sums of the "
+         "sequence state with binned predicted Cα distances."),
+        (("Triangle Multiplicative Update", "Triangle Multiplication"),
+         "AF2/AF3 gated outgoing + incoming updates propagating "
+         "three-residue geometric constraints through the pair track."),
+    )),
 )
 
 _DEFINITIONS: dict[str, str] = {}
