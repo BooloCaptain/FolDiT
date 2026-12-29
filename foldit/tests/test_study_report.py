@@ -626,4 +626,4 @@ def test_study_report_is_reproducible_and_skips_optional(tmp_path: Path) -> None
         build_study_report(
             study_root=root, out_dir=tmp_path / "c", cold_ref="sde:0.01",
             conditions=["sde:0.01", "sde:1.5"],
-            shift_dir=tmp_path / "shift")
+            baselines_dir=tmp_path / "baselines")

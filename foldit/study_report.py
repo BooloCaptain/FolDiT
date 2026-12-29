@@ -2063,13 +2063,648 @@ def build_ensemble_tau_calibration_section(
     )
 
 
+# ---------------------------------------------------------------------------
+# Distribution shift & flexibility section helpers
+# ---------------------------------------------------------------------------
+
+_RUNG_KEYS: tuple[str, ...] = ("id", "near_ood", "denovo", "shuffled")
+_RUNG_SHORT = {
+    "id": "ID",
+    "near_ood": "Near-OOD",
+    "denovo": "De Novo",
+    "shuffled": "Shuffled",
+}
+_RUNG_COLORS = {
+    "id": "#2b6cb0",
+    "near_ood": "#dd6b20",
+    "denovo": "#805ad5",
+    "shuffled": "#718096",
+}
+
+
+def _fmt_auroc_ci(block: Any) -> str:
+    if not isinstance(block, Mapping):
+        return "—"
+    value = _num(block.get("auroc"))
+    if not np.isfinite(value):
+        return "—"
+    ci = block.get("ci") or []
+    if isinstance(ci, (list, tuple)) and len(ci) >= 2:
+        lo, hi = _num(ci[0]), _num(ci[1])
+        if np.isfinite(lo) and np.isfinite(hi):
+            return f"{value:.3f} [{lo:.3f}, {hi:.3f}]"
+    return f"{value:.3f}"
+
+
+def _fmt_value_ci(value: Any, ci: Any) -> str:
+    val = _num(value)
+    if not np.isfinite(val):
+        return "—"
+    if isinstance(ci, (list, tuple)) and len(ci) >= 2:
+        lo, hi = _num(ci[0]), _num(ci[1])
+        if np.isfinite(lo) and np.isfinite(hi):
+            return f"{val:.3f} [{lo:.3f}, {hi:.3f}]"
+    return f"{val:.3f}"
+
+
+def _fmt_med_iqr(stats: Any, digits: int = 4) -> str:
+    if not isinstance(stats, Mapping):
+        return "—"
+    med = _num(stats.get("median"))
+    if not np.isfinite(med):
+        return "—"
+    iqr = stats.get("iqr") or []
+    if isinstance(iqr, (list, tuple)) and len(iqr) >= 2:
+        lo, hi = _num(iqr[0]), _num(iqr[1])
+        if np.isfinite(lo) and np.isfinite(hi):
+            return f"{med:.{digits}f} [{lo:.{digits}f}, {hi:.{digits}f}]"
+    return f"{med:.{digits}f}"
+
+
+def _rung_pairs(
+    summary: Mapping[str, Any],
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    out: dict[tuple[str, str], Mapping[str, Any]] = {}
+    ood = summary.get("ood_auroc") or {}
+    for item in ood.get("pairs") or []:
+        if not isinstance(item, Mapping):
+            continue
+        out[(str(item.get("reference")), str(item.get("other")))] = item
+    return out
+
+
+def _shift_ladder_figure(summary: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+
+    rungs = summary.get("rungs") or {}
+    fig = go.Figure()
+    first = {"global_epistemic": True, "global_aleatoric": True}
+    all_vals: list[float] = []
+    specs = (
+        ("global_epistemic", "Global Epistemic (U)", "#2b6cb0"),
+        ("global_aleatoric", "Global Aleatoric (U)", "#dd6b20"),
+    )
+    for field, trace_name, color in specs:
+        for key in _RUNG_KEYS:
+            profile = rungs.get(key) or {}
+            per = profile.get("per_protein") or []
+            vals: list[float] = []
+            for item in per:
+                if not isinstance(item, Mapping) or item.get(field) is None:
+                    continue
+                value = _num(item.get(field))
+                if np.isfinite(value) and value > 0:
+                    vals.append(value)
+            if not vals:
+                continue
+            all_vals.extend(vals)
+            fig.add_trace(go.Box(
+                x=[_RUNG_SHORT[key]] * len(vals),
+                y=vals,
+                name=trace_name,
+                legendgroup=field,
+                showlegend=first[field],
+                marker_color=color,
+                boxpoints="all",
+                jitter=0.25,
+                pointpos=0,
+                opacity=0.65,
+                hovertemplate=(
+                    f"{trace_name}<br>%{{x}}"
+                    "<br>variance=%{y:.4f} Å²<extra></extra>"),
+            ))
+            first[field] = False
+    pairs = _rung_pairs(summary)
+    ann_lines = ["OOD AUROC (Global Epistemic)"]
+    for a_key, b_key in (
+        ("id", "near_ood"), ("id", "denovo"), ("id", "shuffled")
+    ):
+        item = pairs.get((a_key, b_key))
+        auroc = (
+            _fmt_auroc_ci((item.get("scores") or {}).get("global_epistemic"))
+            if item is not None else "—"
+        )
+        ann_lines.append(f"ID vs {_RUNG_SHORT[b_key]}: {auroc}")
+    fig.add_annotation(
+        text="<br>".join(ann_lines),
+        xref="paper", yref="paper", x=0.01, y=0.99,
+        xanchor="left", yanchor="top", showarrow=False,
+        align="left", font=dict(size=11, color="#3b4252"),
+        bgcolor="rgba(255,255,255,0.85)", bordercolor="#d8dee9",
+        borderwidth=1, borderpad=4,
+    )
+    log_y: dict[str, Any] = {
+        "type": "log", "title_text": "Variance (Å², log scale)",
+        "automargin": True,
+    }
+    if all_vals:
+        lo, hi = min(all_vals), max(all_vals)
+        grid = (
+            0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
+            20.0, 50.0, 100.0,
+        )
+        ticks = [t for t in grid if lo / 1.6 <= t <= hi * 1.6]
+        if ticks:
+            log_y["tickmode"] = "array"
+            log_y["tickvals"] = ticks
+            log_y["ticktext"] = [f"{t:g}" for t in ticks]
+    fig.update_yaxes(**log_y)
+    fig.update_xaxes(title_text="Distribution-shift rung", automargin=True)
+    fig.update_layout(
+        height=520, margin=dict(l=70, r=25, t=30, b=70),
+        paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.18),
+        boxmode="group",
+    )
+    return fig
+
+
+def _shift_error_figure(summary: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    rungs = summary.get("rungs") or {}
+    fig = make_subplots(
+        rows=1, cols=2,
+        subplot_titles=(
+            "TM Mean vs. Global Epistemic (U)",
+            "Hard lDDT-Cα vs. Global Epistemic (U)"),
+        horizontal_spacing=0.09,
+    )
+    for col, target_key, y_title in (
+        (1, "tm_mean", "TM Mean"),
+        (2, "lddt_ca_hard_mean", "Hard lDDT-Cα"),
+    ):
+        for key in ("id", "near_ood", "denovo"):
+            profile = rungs.get(key) or {}
+            per = profile.get("per_protein") or []
+            xs: list[float] = []
+            ys: list[float] = []
+            for item in per:
+                if not isinstance(item, Mapping):
+                    continue
+                x = _num(item.get("global_epistemic"))
+                y = _num(item.get(target_key))
+                if np.isfinite(x) and x > 0 and np.isfinite(y):
+                    xs.append(x)
+                    ys.append(y)
+            if not xs:
+                continue
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="markers",
+                name=profile.get("label") or _RUNG_SHORT[key],
+                legendgroup=key,
+                showlegend=(col == 1),
+                marker=dict(
+                    size=6, color=_RUNG_COLORS[key], opacity=0.72,
+                    line=dict(width=0.4, color="white")),
+                hovertemplate=(
+                    f"{_RUNG_SHORT[key]}<br>Global Epi=%{{x:.4f}} Å²"
+                    f"<br>{y_title}=%{{y:.3f}}<extra></extra>"),
+            ), row=1, col=col)
+        fig.update_xaxes(
+            type="log", title_text="Global Epistemic (U) variance (Å²)",
+            automargin=True, row=1, col=col)
+        fig.update_yaxes(
+            title_text=y_title, range=[0.0, 1.02],
+            automargin=True, row=1, col=col)
+    fig.update_layout(
+        height=470, margin=dict(l=65, r=25, t=45, b=65),
+        paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.22),
+    )
+    return fig
+
+
+def _contiguous_runs(mask: Sequence[bool]) -> list[tuple[int, int]]:
+    runs: list[tuple[int, int]] = []
+    start: int | None = None
+    for i, flag in enumerate(mask):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            runs.append((start, i - 1))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask) - 1))
+    return runs
+
+
+def _sumo_flexibility_figure(sumo_doc: Mapping[str, Any]) -> Any:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    conditions = sumo_doc.get("tau_conditions") or {}
+    cond = conditions.get("1") or conditions.get("1.0") or {}
+    if not cond and conditions:
+        key = sorted(conditions, key=lambda k: float(k))[0]
+        cond = conditions.get(key) or {}
+    profiles = cond.get("profiles") or {}
+    residue_ids = np.asarray(
+        sumo_doc.get("residue_index") or [], dtype=np.float64)
+    nmr_rmsf = np.asarray(sumo_doc.get("nmr_rmsf") or [], dtype=np.float64)
+    if residue_ids.size == 0:
+        residue_ids = np.arange(1, nmr_rmsf.size + 1, dtype=np.float64)
+    nmr_var = np.asarray(
+        sumo_doc.get("nmr_local_variance") or [], dtype=np.float64)
+    ale = np.asarray(profiles.get("local_aleatoric") or [], dtype=np.float64)
+    epi = np.asarray(
+        profiles.get("local_epistemic") or [], dtype=np.float64)
+    rigid = [bool(v) for v in (sumo_doc.get("rigid_core_mask") or [])]
+    flex = [bool(v) for v in (sumo_doc.get("flexible_mask") or [])]
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        vertical_spacing=0.09, row_heights=[0.42, 0.58],
+        subplot_titles=(
+            "A. Experimental NMR flexibility (RMSF, Å)",
+            "B. Local 15 Å distance variance (Å², log scale)"),
+    )
+    if nmr_rmsf.size == residue_ids.size:
+        fig.add_trace(go.Scatter(
+            x=residue_ids, y=nmr_rmsf, mode="lines", name="NMR RMSF (Å)",
+            line=dict(color="#2b6cb0", width=2.2),
+            hovertemplate=(
+                "residue %{x}<br>NMR RMSF=%{y:.3f} Å<extra></extra>"),
+        ), row=1, col=1)
+    for vals, label, color, dash in (
+        (nmr_var, "NMR local variance (Å²)", "#2b6cb0", "dot"),
+        (ale, "Local Aleatoric (U) (Å²)", "#dd6b20", "solid"),
+        (epi, "Local Epistemic (U) (Å²)", "#805ad5", "solid"),
+    ):
+        if vals.size != residue_ids.size:
+            continue
+        ys = np.where(vals > 0, vals, np.nan)
+        fig.add_trace(go.Scatter(
+            x=residue_ids, y=ys, mode="lines", name=label,
+            line=dict(color=color, width=1.8, dash=dash),
+            hovertemplate=(
+                f"residue %{{x}}<br>{label}=%{{y:.4f}}<extra></extra>"),
+        ), row=2, col=1)
+    for flag_mask, color in (
+        (rigid, "rgba(43,108,176,0.10)"),
+        (flex, "rgba(221,107,32,0.14)"),
+    ):
+        for start, end in _contiguous_runs(flag_mask):
+            if start >= residue_ids.size or end >= residue_ids.size:
+                continue
+            fig.add_shape(
+                type="rect",
+                x0=float(residue_ids[start]) - 0.5,
+                x1=float(residue_ids[end]) + 0.5,
+                y0=0.0, y1=1.0, xref="x", yref="paper",
+                fillcolor=color, line_width=0, layer="below",
+            )
+    fig.update_xaxes(title_text="Residue index", row=2, col=1)
+    fig.update_yaxes(title_text="RMSF (Å)", row=1, col=1)
+    pos_vals = [
+        float(v) for arr in (nmr_var, ale, epi)
+        for v in arr.ravel() if np.isfinite(v) and v > 0
+    ]
+    tick_vals = None
+    if pos_vals:
+        lo, hi = min(pos_vals), max(pos_vals)
+        grid = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0)
+        tick_vals = [t for t in grid if lo / 1.6 <= t <= hi * 1.6]
+    log_y: dict[str, Any] = {
+        "type": "log", "title_text": "Variance (Å²)",
+    }
+    if tick_vals:
+        log_y["tickmode"] = "array"
+        log_y["tickvals"] = tick_vals
+        log_y["ticktext"] = [f"{t:g}" for t in tick_vals]
+    fig.update_yaxes(**log_y, row=2, col=1)
+    fig.update_layout(
+        height=560, margin=dict(l=65, r=25, t=50, b=60),
+        paper_bgcolor="white", plot_bgcolor="white",
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.16),
+    )
+    return fig
+
+
+def _shift_summary_table(summary: Mapping[str, Any]) -> str:
+    rungs = summary.get("rungs") or {}
+    short_labels = {
+        "id": "ID", "near_ood": "Near-OOD",
+        "denovo": "De Novo", "shuffled": "Shuffled",
+    }
+    headers = [
+        "Rung", "N", "TM Mean / Medoid", "Hard lDDT-Cα",
+        "Global Epi / Ale", "Local Epi / Ale",
+        "ρ(epi,ale) P/R", "Error ρ P/R",
+        "AUROC (TM<0.5)", "Local NLL · PI95",
+    ]
+    rows: list[list[str]] = []
+    for key in _RUNG_KEYS:
+        profile = rungs.get(key) or {}
+        accuracy = profile.get("accuracy") or {}
+        unc = profile.get("uncertainty") or {}
+        coll = profile.get("collinearity") or {}
+        cal = profile.get("error_calibration") or {}
+        has_truth = bool(profile.get("has_truth"))
+        tm_text = (
+            f"{_fmt(accuracy.get('tm_mean'), 3)} / "
+            f"{_fmt(accuracy.get('tm_ens_medoid'), 3)}"
+            if has_truth else "—")
+        lddt_text = (
+            _fmt(accuracy.get("lddt_ca_hard_mean"), 3)
+            if has_truth else "—")
+        auroc_text = (
+            _fmt(cal.get("auroc_tm50"), 3) if has_truth else "—")
+        nll_text = "—"
+        if has_truth and np.isfinite(_num(cal.get("local_nll"))):
+            nll_text = _fmt(cal.get("local_nll"), 3)
+            pi95 = _num(cal.get("local_pi95_coverage"))
+            if np.isfinite(pi95):
+                nll_text += f" · PI {100.0 * pi95:.1f}%"
+        def _median(field: str, digits: int = 3) -> str:
+            block = unc.get(field) or {}
+            return _fmt(block.get("median"), digits)
+
+        rows.append([
+            short_labels[key],
+            str(profile.get("n", "—")),
+            tm_text, lddt_text,
+            f"{_median('global_epistemic')} / "
+            f"{_median('global_aleatoric')}",
+            f"{_median('local_epistemic')} / "
+            f"{_median('local_aleatoric')}",
+            f"{_fmt(coll.get('across_protein_global'), 3)} / "
+            f"{_fmt(coll.get('pooled_residue'), 3)}",
+            (f"{_fmt(cal.get('across_protein_rho_epi_vs_tm_err'), 3)} / "
+             f"{_fmt(cal.get('pooled_residue_rho_local_epi_vs_lddt_err'), 3)}"
+             if has_truth else "—"),
+            auroc_text, nll_text,
+        ])
+    return render_summary_table(
+        "4-Rung Distribution-Shift Summary", headers, rows,
+        note=(
+            "Rungs: ID (length-matched train subset), Near-OOD (valid), "
+            "Post-2023 De Novo Far-OOD and Shuffled (unphysical control, "
+            "ground-truth-free).  Values are per-protein medians of "
+            "unbiased variances (Å²); full median [IQR] and mean are in "
+            "shift_ladder_summary.json / .csv.  P/R = across-protein / "
+            "pooled-residue; Error ρ P/R is Global Epi vs 1−TM (P) / Local "
+            "Epi vs 1−Hard lDDT (R); Local NLL with 95% PI coverage."),
+    )
+
+
+def _ood_matrix_table(summary: Mapping[str, Any]) -> str:
+    ood = summary.get("ood_auroc") or {}
+    score_keys = (
+        "global_epistemic", "local_epistemic", "global_aleatoric",
+        "global_total", "epistemic_share",
+    )
+    headers = [
+        "Comparison", "Global Epi", "Local Epi", "Global Ale",
+        "Global Total", "Epi Share",
+    ]
+    rows: list[list[str]] = []
+    for item in ood.get("pairs") or []:
+        if not isinstance(item, Mapping):
+            continue
+        scores = item.get("scores") or {}
+        rows.append(
+            [str(item.get("label") or "—")]
+            + [_fmt_auroc_ci(scores.get(key)) for key in score_keys]
+        )
+    subsets = ood.get("near_ood_subsets") or {}
+    for key in ("near_ood_solved", "near_ood_failed"):
+        block = subsets.get(key)
+        if not isinstance(block, Mapping):
+            continue
+        scores = block.get("scores") or {}
+        label = str(block.get("label") or key)
+        n_other = block.get("n_other")
+        if n_other is not None:
+            label += f" (n={n_other})"
+        rows.append(
+            [label]
+            + [_fmt_auroc_ci(scores.get(sk)) for sk in score_keys]
+        )
+    return render_summary_table(
+        "OOD Detection AUROC Matrix", headers, rows,
+        note=(
+            "AUROC [95% bootstrap CI] for separating rung pairs using each "
+            "uncertainty score; 0.50 = chance.  Higher score is taken as "
+            "evidence for the second rung.  The Near-OOD difficulty split "
+            "compares Solved (TM Mean &gt;= 0.70) and Failed "
+            "(TM Mean &lt; 0.50) subsets against ID."),
+    )
+
+
+def _sumo_tau_table(sumo_doc: Mapping[str, Any]) -> str:
+    conditions = sumo_doc.get("tau_conditions") or {}
+    keys = sorted(conditions, key=lambda k: _num(k))
+    headers = [
+        "τ", "TM Mean / Medoid / Hard lDDT-Cα",
+        "ρ(NMR var, ale / epi)", "ρ(NMR RMSF, ale / epi)",
+        "Flexible tails (NMR var / ale / epi / share)",
+        "Rigid core (NMR var / ale / epi / share)",
+    ]
+
+    def _group_cell(group: Mapping[str, Any]) -> str:
+        return (
+            f"{_fmt(group.get('nmr_local_var_mean'), 3)} / "
+            f"{_fmt(group.get('local_aleatoric_mean'), 3)} / "
+            f"{_fmt(group.get('local_epistemic_mean'), 3)} / "
+            f"{_fmt(group.get('epistemic_share_pct'), 1)}%")
+
+    rows: list[list[str]] = []
+    for key in keys:
+        cond = conditions.get(key) or {}
+        acc = cond.get("accuracy") or {}
+        corr = cond.get("correlations") or {}
+        rows.append([
+            f"{_num(cond.get('tau')):g}",
+            f"{_fmt(acc.get('tm_mean'), 3)} / "
+            f"{_fmt(acc.get('tm_ens_medoid'), 3)} / "
+            f"{_fmt(acc.get('lddt_ca_hard_mean'), 3)}",
+            f"{_fmt(corr.get('nmr_local_var_vs_local_aleatoric'), 3)} / "
+            f"{_fmt(corr.get('nmr_local_var_vs_local_epistemic'), 3)}",
+            f"{_fmt(corr.get('nmr_rmsf_vs_local_aleatoric'), 3)} / "
+            f"{_fmt(corr.get('nmr_rmsf_vs_local_epistemic'), 3)}",
+            _group_cell(cond.get("flexible_tails") or {}),
+            _group_cell(cond.get("rigid_core") or {}),
+        ])
+    return render_summary_table(
+        "SUMO-1 (1A5R) Flexibility Summary — τ ∈ {0.01, 1.0, 1.5}",
+        headers, rows,
+        note=(
+            "Flexible tails = top-25% experimental NMR RMSF residues; rigid "
+            "core = bottom-50% iterative rigid-core residues.  Groups show "
+            "NMR local variance (Å²) / predicted local aleatoric (Å²) / "
+            "predicted local epistemic (Å²) / epistemic share (%).  τ=1.0 "
+            "is the locked ladder temperature."),
+    )
+
+
 def build_shift_flexibility_section(
     shift_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
 ) -> ReportSection:
-    """Reserved hook for the Distribution Shift & Flexibility analysis."""
-    raise NotImplementedError(
-        f"Distribution-shift & flexibility analysis has not been "
-        f"implemented yet; cannot consume {shift_dir}.")
+    """Headline section: 4-rung distribution shift and SUMO-1 flexibility."""
+    shift_dir = Path(shift_dir)
+    summary_path = shift_dir / "shift_ladder_summary.json"
+    sumo_path = shift_dir / "sumo1_flexibility.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(
+            f"Missing shift-ladder summary: {summary_path}")
+    if not sumo_path.is_file():
+        raise FileNotFoundError(
+            f"Missing SUMO-1 flexibility summary: {sumo_path}")
+    summary = _read_json(summary_path)
+    sumo_doc = _read_json(sumo_path)
+    link_target = shift_dir / "sumo1_3d.html"
+    link_href = (
+        _relative_href(link_target, Path(out_dir))
+        if out_dir is not None else link_target.name)
+    rungs = summary.get("rungs") or {}
+    pairs = _rung_pairs(summary)
+
+    def _pair_auroc(a_key: str, b_key: str) -> str:
+        item = pairs.get((a_key, b_key))
+        if item is None:
+            return "—"
+        return _fmt_auroc_ci((item.get("scores") or {}).get("global_epistemic"))
+
+    def _median(key: str, field: str) -> float:
+        profile = rungs.get(key) or {}
+        block = (profile.get("uncertainty") or {}).get(field) or {}
+        return _num(block.get("median"))
+
+    conditions = sumo_doc.get("tau_conditions") or {}
+    cond = conditions.get("1") or conditions.get("1.0") or {}
+    corr = cond.get("correlations") or {}
+    flex = cond.get("flexible_tails") or {}
+    core = cond.get("rigid_core") or {}
+    denovo_cal = (rungs.get("denovo") or {}).get("error_calibration") or {}
+    denovo_auroc = _fmt_value_ci(
+        denovo_cal.get("auroc_tm50"), denovo_cal.get("auroc_tm50_ci"))
+    takeaway = (
+        f"Median Global Epistemic (U) moves ID "
+        f"{_fmt(_median('id', 'global_epistemic'), 4)} → Near-OOD "
+        f"{_fmt(_median('near_ood', 'global_epistemic'), 4)} → De Novo "
+        f"{_fmt(_median('denovo', 'global_epistemic'), 4)} → Shuffled "
+        f"{_fmt(_median('shuffled', 'global_epistemic'), 4)} Å²; OOD AUROC "
+        f"for Global Epistemic is {_pair_auroc('id', 'near_ood')} "
+        f"(ID vs Near-OOD), {_pair_auroc('id', 'denovo')} (ID vs De Novo) "
+        f"and {_pair_auroc('id', 'shuffled')} (ID vs Shuffled).  On "
+        f"Post-2023 De Novo chains, you can see error tracking is "
+        f"preserved (protein ρ="
+        f"{_fmt(denovo_cal.get('across_protein_rho_epi_vs_tm_err'), 3)}, "
+        f"residue ρ="
+        f"{_fmt(denovo_cal.get('pooled_residue_rho_local_epi_vs_lddt_err'), 3)}, "
+        f"AUROC TM<0.5 {denovo_auroc})."
+    )
+    sumo_takeaway = (
+        f"At τ=1.0, flexible tails carry NMR local variance "
+        f"{_fmt(flex.get('nmr_local_var_mean'), 3)} Å² vs rigid core "
+        f"{_fmt(core.get('nmr_local_var_mean'), 3)} Å²; predicted local "
+        f"aleatoric {_fmt(flex.get('local_aleatoric_mean'), 3)} vs "
+        f"{_fmt(core.get('local_aleatoric_mean'), 3)} Å², predicted local "
+        f"epistemic {_fmt(flex.get('local_epistemic_mean'), 3)} vs "
+        f"{_fmt(core.get('local_epistemic_mean'), 3)} Å² "
+        f"(epistemic share {_fmt(flex.get('epistemic_share_pct'), 1)}% vs "
+        f"{_fmt(core.get('epistemic_share_pct'), 1)}%).  Within-chain "
+        f"Spearman ρ(NMR local var, local aleatoric)="
+        f"{_fmt(corr.get('nmr_local_var_vs_local_aleatoric'), 3)}, "
+        f"ρ(NMR local var, local epistemic)="
+        f"{_fmt(corr.get('nmr_local_var_vs_local_epistemic'), 3)}, "
+        f"ρ(NMR RMSF, local aleatoric)="
+        f"{_fmt(corr.get('nmr_rmsf_vs_local_aleatoric'), 3)}, "
+        f"ρ(NMR RMSF, local epistemic)="
+        f"{_fmt(corr.get('nmr_rmsf_vs_local_epistemic'), 3)}."
+    )
+    section_ladder = render_section(
+        "shift-ladder",
+        "4-Rung Distribution Shift Ladder (ID → Near-OOD → De Novo → Shuffled)",
+        _figure_card(
+            _shift_ladder_figure(summary), div_id="fig-shift-ladder",
+            title=(
+                "4-Rung Distribution Shift Ladder — "
+                "Global Epistemic vs. Global Aleatoric (U)"),
+            note=(
+                "Per-protein Global Epistemic (U) and Global Aleatoric (U) "
+                "variances (Å², log scale) across ID → Near-OOD → Post-2023 "
+                "De Novo Far-OOD → Shuffled.  Inset reports OOD-detection "
+                "AUROC for Global Epistemic."),
+        ) + _callout("Takeaway", takeaway),
+    )
+    section_error = render_section(
+        "shift-error-tracking",
+        "Error Tracking Across Shift Regimes",
+        _figure_card(
+            _shift_error_figure(summary), div_id="fig-shift-error",
+            title=(
+                "Folding Error vs. Global Epistemic (U) Across Shift Regimes"),
+            note=(
+                "Each point is one protein; colors denote ID, Near-OOD and "
+                "Post-2023 De Novo Far-OOD.  Left: TM Mean; right: Hard "
+                "lDDT-Cα.  The De Novo cloud tests whether epistemic "
+                "uncertainty still ranks folding error on novel folds."),
+        ),
+    )
+    section_tables = render_section(
+        "shift-summary",
+        "4-Rung Distribution-Shift Summary",
+        _shift_summary_table(summary),
+    )
+    section_matrix = render_section(
+        "ood-auroc-matrix",
+        "OOD Detection AUROC Matrix",
+        _ood_matrix_table(summary),
+    )
+    prot = sumo_doc.get("protein") or {}
+    sumo_link = (
+        f'<p style="margin:0.5rem 0 0"><a href="{link_href}">'
+        "Open the standalone 3D NMR vs. predicted ensemble superposition "
+        "(sumo1_3d.html)</a></p>")
+    section_sumo = render_section(
+        "sumo1-flexibility",
+        "Single-Protein Flexibility Case Study — Human SUMO-1 (1A5R)",
+        _figure_card(
+            _sumo_flexibility_figure(sumo_doc), div_id="fig-sumo1-flex",
+            title="SUMO-1 (1A5R) 1D Flexibility Profile — τ = 1.0",
+            note=(
+                f"Human SUMO-1 (1A5R, chain {prot.get('chain', 'A')}, "
+                f"L={prot.get('length')}, {prot.get('n_models')} NMR models; "
+                f"max seq-id to train "
+                f"{_fmt(prot.get('max_seq_id_to_train'), 3)}).  Shaded "
+                "columns mark the rigid core (blue, bottom-50% iterative NMR "
+                "RMSF) and flexible tails (orange, top-25% NMR RMSF)."),
+        ) + sumo_link + _sumo_tau_table(sumo_doc)
+        + _callout("SUMO-1 Takeaway", sumo_takeaway),
+    )
+    headline_html = (
+        section_ladder + section_error + section_tables
+        + section_matrix + section_sumo)
+    tau_summary = {
+        key: {
+            kk: vv for kk, vv in (value or {}).items() if kk != "profiles"
+        }
+        for key, value in conditions.items()
+    }
+    summary_data = {
+        "rungs": {
+            key: {
+                kk: vv for kk, vv in (profile or {}).items()
+                if kk != "per_protein"
+            }
+            for key, profile in rungs.items()
+        },
+        "ood_auroc": summary.get("ood_auroc"),
+        "sumo1": {"protein": prot, "tau_conditions": tau_summary},
+    }
+    return ReportSection(
+        id="distribution-shift-flexibility",
+        nav_label="Distribution Shift & Flexibility",
+        title="Distribution Shift & Flexibility",
+        summary_data=summary_data,
+        headline_html=headline_html,
+        appendix_html="",
+        used_terms=_used_terms(headline_html),
+    )
 
 
 def build_baselines_section(baselines_dir: Path | str) -> ReportSection:
@@ -2509,7 +3144,10 @@ def build_study_report(
         target = optional_dirs.get(key)
         if target is None:
             continue
-        sections.append(builder(target))
+        if key == "shift_dir":
+            sections.append(builder(target, out_dir=out_dir))
+        else:
+            sections.append(builder(target))
     headline_html = "\n".join(s.headline_html for s in sections)
     appendix_body = (
         "".join(s.appendix_html for s in sections)

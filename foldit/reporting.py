@@ -497,14 +497,14 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
          "Sum of aleatoric and epistemic variances; Å², ≥ 0; lower means a "
          "tighter ensemble, not necessarily smaller error."),
         (("Global", "Global variance", "Global Aleatoric",
-          "Global Epistemic", "Global Total"),
+          "Global Epistemic", "Global Total", "Global Epi", "Global Ale"),
          "Variance averaged over all off-diagonal residue pairs (strict "
          "upper triangle); Å², ≥ 0; lower means a tighter ensemble."),
         (("Local", "Local 15 Å", "Local variance", "Local Aleatoric",
           "Local Epistemic", "Local Total", "Local Aleatoric Mean",
           "Local Epistemic Mean", "Local Total Mean",
           "Local 15 Å Aleatoric", "Local 15 Å Epistemic",
-          "Local 15 Å Total"),
+          "Local 15 Å Total", "Local Epi", "Local Ale"),
          "Per-residue average of neighbour-pair variances within 15 Å; "
          "averaged across valid residues when reported as a protein-level "
          "scalar; Å², ≥ 0; lower means a tighter local ensemble."),
@@ -547,7 +547,7 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
           "Epistemic Share — Unbiased (%)",
           "Global Epistemic Share", "Global Epistemic Share (%)",
           "Global Epistemic Share — Unbiased (%)",
-          "Global Epistemic Share (global, Unbiased) (%)"),
+          "Global Epistemic Share (global, Unbiased) (%)", "Epi Share"),
          "100 × global epistemic variance / global total variance "
          "(Unbiased); 0–100%, higher means model disagreement dominates; "
          "direction depends on calibration, not inherently good or bad. "
@@ -567,6 +567,21 @@ _DEFINITION_GROUPS: tuple[tuple[str, tuple[tuple[tuple[str, ...], str], ...]],
         (("Variance Decomposition",),
          "ANOVA split of distance variance into within-model (aleatoric) and "
          "between-model (epistemic) components."),
+        (("OOD Detection AUROC", "OOD AUROC"),
+         "AUROC [95% bootstrap CI] for separating two shift rungs using an "
+         "uncertainty score; 0.5 = chance, 1.0 = perfect separation."),
+        (("NMR RMSF", "NMR local variance", "NMR Local Variance"),
+         "Experimental flexibility from the 10-model NMR bundle: "
+         "per-residue rigid-core-aligned RMSF (Å) and per-residue local "
+         "15 Å pairwise distance variance (Å²)."),
+        (("Rigid core", "Flexible tails"),
+         "Rigid core = bottom-50% experimental NMR RMSF residues after "
+         "iterative core alignment; flexible tails = top-25% NMR RMSF "
+         "residues."),
+        (("Distribution-shift rung", "Distribution shift", "Shuffled"),
+         "Shift-ladder regime: ID (train subset), Near-OOD (valid), "
+         "Post-2023 De Novo Far-OOD, or Shuffled (composition-preserving "
+         "unphysical control)."),
     )),
     ("Correlation & calibration", (
         (("Spearman ρ", "Spearman rank correlation", "ρ"),

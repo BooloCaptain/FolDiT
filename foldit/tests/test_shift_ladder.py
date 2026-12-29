@@ -1,0 +1,429 @@
+"""Tests for the 4-rung distribution-shift ladder and SUMO-1 analysis."""
+
+from __future__ import annotations
+
+import html
+import importlib.util
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from foldit import shift_ladder as sh
+from foldit.study_report import (
+    build_shift_flexibility_section,
+    build_study_report,
+)
+
+
+def _record(
+    file: str,
+    length: int,
+    *,
+    chain: str = "A",
+    seq: str | None = None,
+    missing_frac: float = 0.0,
+    n_chains_biounit: int = 1,
+    finite: bool = True,
+) -> dict:
+    return {
+        "file": file,
+        "chain": chain,
+        "length": int(length),
+        "missing_frac": float(missing_frac),
+        "n_chains_biounit": int(n_chains_biounit),
+        "finite": bool(finite),
+        "offset": 0,
+        "seq": seq if seq is not None else ("A" * int(length)),
+        "cluster": "c",
+    }
+
+
+def _make_cif(
+    seq: str,
+    *,
+    gap_indices: tuple[int, ...] = (),
+    model: int = 1,
+    chain: str = "A",
+) -> str:
+    aa3 = {v: k for k, v in sh.AA3_TO_1.items()}
+    lines = [
+        "data_test",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    atom_id = 1
+    for idx, aa in enumerate(seq, start=1):
+        if idx in gap_indices:
+            continue
+        comp = aa3[aa]
+        x = 3.8 * (idx - 1)
+        lines.append(
+            f"ATOM {atom_id} C CA . {comp} {chain} 1 {idx} "
+            f"{x:.3f} 0.000 0.000 {chain} CA {model}")
+        atom_id += 1
+    return "\n".join(lines) + "\n"
+
+
+def test_blosum62_identity_and_internal_dedup() -> None:
+    rng = np.random.default_rng(7)
+    alphabet = list(sh.STANDARD_AA)
+    s1 = "".join(rng.choice(alphabet, size=90))
+    mutated = list(s1)
+    for pos in (5, 20, 35, 50):
+        mutated[pos] = alphabet[(alphabet.index(mutated[pos]) + 1) % 20]
+    s2 = "".join(mutated)
+    s3 = "".join(rng.choice(alphabet, size=90))
+    assert sh.local_alignment_identity(s1, s1) == pytest.approx(1.0)
+    assert sh.local_alignment_identity(s1, s2) >= 0.80
+    assert sh.local_alignment_identity(s1, s3) < 0.30
+    items = [
+        {"id": "a", "seq": s1},
+        {"id": "b", "seq": s2},
+        {"id": "c", "seq": s3},
+    ]
+    kept = sh.deduplicate_by_identity(
+        items, lambda r: str(r["seq"]), max_identity=0.30)
+    assert [r["id"] for r in kept] == ["a", "c"]
+
+
+def test_stratified_train_subset_matches_length_distribution() -> None:
+    valid_lengths = [30, 31, 45, 60, 60, 127]
+    valid = [
+        _record(f"v{i}-1.pickle", length) for i, length in enumerate(
+            valid_lengths)
+    ]
+    train: list[dict] = []
+    for blob in (0, 1):
+        for i, length in enumerate(valid_lengths):
+            train.append(_record(f"t{blob}_{i}-1.pickle", length))
+    train.append(_record("v0-1.pickle", 30))
+    train.append(_record("short-1.pickle", 25))
+    train.append(_record("bad-1.pickle", 60, missing_frac=0.2))
+    train.append(_record("multi-1.pickle", 60, n_chains_biounit=2))
+
+    first = sh.stratified_train_subset(
+        train, valid, seed=42, is_present=lambda _rec: True)
+    second = sh.stratified_train_subset(
+        train, valid, seed=42, is_present=lambda _rec: True)
+    assert len(first) == len(valid)
+    assert Counter(r["length"] for r in first) == Counter(valid_lengths)
+    valid_ids = {(r["file"], r["chain"]) for r in valid}
+    assert all((r["file"], r["chain"]) not in valid_ids for r in first)
+    assert [r["file"] for r in first] == [r["file"] for r in second]
+    assert all(sh._record_passes_monomer_filter(r) for r in first)
+
+
+def test_shuffle_sequence_preserves_composition_and_identity() -> None:
+    rng = np.random.default_rng(11)
+    seq = "".join(rng.choice(list(sh.STANDARD_AA), size=120))
+    out1 = sh.shuffle_sequence(seq, np.random.default_rng(42))
+    out2 = sh.shuffle_sequence(seq, np.random.default_rng(42))
+    assert out1 == out2
+    assert len(out1) == len(seq)
+    assert Counter(out1) == Counter(seq)
+    assert sh._positional_identity(seq, out1) < 0.25
+    with pytest.raises(ValueError):
+        sh.shuffle_sequence("A" * 50, np.random.default_rng(42))
+
+
+def test_build_shuffled_controls_length_stratified() -> None:
+    rng = np.random.default_rng(13)
+    records = []
+    lengths = [30 + i for i in range(30)] + [60, 61, 62, 90, 91, 92, 120]
+    for i, length in enumerate(lengths):
+        seq = "".join(rng.choice(list(sh.STANDARD_AA), size=length))
+        records.append(_record(f"p{i}-1.pickle", length, seq=seq))
+    controls = sh.build_shuffled_controls(records, n=20, seed=42)
+    assert len(controls) == 20
+    for item in controls:
+        original = str(item["seq"])
+        shuffled = str(item["shuffled_seq"])
+        assert len(shuffled) == len(original)
+        assert Counter(shuffled) == Counter(original)
+        assert float(item["identity_to_original"]) < 0.25
+    again = sh.build_shuffled_controls(records, n=20, seed=42)
+    assert [c["shuffled_seq"] for c in controls] == [
+        c["shuffled_seq"] for c in again]
+
+
+def test_mmcif_parser_resolved_sequence_one_to_one() -> None:
+    seq = "ACDEFGHILK"
+    models = sh.parse_mmcif_models(_make_cif(seq))
+    assert set(models) == {1}
+    rec = models[1]["A"]
+    assert rec["seq"] == seq
+    assert rec["coords"].shape == (len(seq), 3)
+    assert int(rec["mask"].sum()) == len(seq)
+    assert rec["missing_frac"] == 0.0
+    assert rec["n_breaks"] == 0
+    assert int(rec["residue_ids"][0]) == 1
+    gapped = sh.parse_mmcif_models(_make_cif(seq, gap_indices=(4,)))
+    rec_g = gapped[1]["A"]
+    assert rec_g["seq"] == "ACDFGHILK"
+    assert rec_g["coords"].shape == (len(rec_g["seq"]), 3)
+    assert rec_g["missing_frac"] > 0.0
+    assert rec_g["n_breaks"] >= 1
+
+
+def test_nmr_local_variance_and_rigid_core_rmsf() -> None:
+    rng = np.random.default_rng(3)
+    length, n_models = 40, 8
+    base = np.zeros((length, 3), dtype=np.float64)
+    base[:, 0] = np.arange(length, dtype=np.float64) * 3.8
+    models = np.repeat(base[None], n_models, axis=0)
+    for k in range(n_models):
+        models[k, :10] += rng.normal(0.0, 1.0, size=(10, 3))
+        models[k, 30:] += rng.normal(0.0, 1.5, size=(10, 3))
+    scores = sh.nmr_local_variance(models, cutoff=15.0)
+    local = scores["local_variance"]
+    assert local.shape == (length,)
+    tail = np.concatenate([local[:8], local[32:]])
+    core = local[12:28]
+    assert np.nanmean(tail) > np.nanmean(core)
+    rmsf, core_mask, aligned = sh.rigid_core_rmsf(models, ref_index=0)
+    assert rmsf.shape == (length,)
+    assert aligned.shape == models.shape
+    assert core_mask.dtype == bool
+    assert np.mean(rmsf[core_mask]) < np.mean(rmsf[~core_mask])
+
+
+def test_bootstrap_auroc_ci_separation() -> None:
+    rng = np.random.default_rng(0)
+    ref = rng.normal(0.0, 1.0, size=40)
+    other = rng.normal(3.0, 1.0, size=30)
+    result = sh.bootstrap_auroc_ci(ref, other, n_boot=200, seed=1)
+    assert result["auroc"] > 0.90
+    assert 0.0 < result["ci"][0] <= result["ci"][1] <= 1.0
+    reversed_result = sh.bootstrap_auroc_ci(
+        other, ref, n_boot=200, seed=1)
+    assert reversed_result["auroc"] < 0.10
+    empty = sh.bootstrap_auroc_ci([], [1.0], n_boot=10)
+    assert math.isnan(empty["auroc"])
+
+
+def _study_helpers() -> object:
+    path = Path(__file__).with_name("test_study_report.py")
+    spec = importlib.util.spec_from_file_location("_study_helpers", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_shift_dir(tmp_path: Path) -> Path:
+    shift = tmp_path / "shift_ladder"
+    shift.mkdir()
+    rungs: dict[str, dict] = {}
+    labels = {
+        "id": "ID (train subset)",
+        "near_ood": "Near-OOD (valid)",
+        "denovo": "Post-2023 De Novo (Far-OOD)",
+        "shuffled": "Shuffled (unphysical control)",
+    }
+    for key in ("id", "near_ood", "denovo", "shuffled"):
+        has_truth = key != "shuffled"
+        per = []
+        for i in range(4):
+            per.append({
+                "id": f"{key}{i}-1.pickle",
+                "chain": "A",
+                "length": 60 + i,
+                "global_epistemic": 0.04 + 0.02 * i
+                + (0.2 if not has_truth else 0.0),
+                "global_aleatoric": 0.30 + 0.02 * i,
+                "global_total": 0.34 + 0.04 * i,
+                "local_epistemic": 0.02 + 0.01 * i,
+                "local_aleatoric": 0.15 + 0.01 * i,
+                "epistemic_share": 15.0 + 2.0 * i,
+                "tm_mean": 0.60 + 0.05 * i if has_truth else None,
+                "lddt_ca_hard_mean": 0.55 + 0.05 * i if has_truth else None,
+            })
+        unc = {}
+        for field in (
+            "global_epistemic", "global_aleatoric", "global_total",
+            "local_epistemic", "local_aleatoric", "epistemic_share",
+        ):
+            vals = np.asarray([p[field] for p in per], dtype=float)
+            q25, med, q75 = np.quantile(vals, [0.25, 0.5, 0.75])
+            unc[field] = {
+                "median": float(med), "iqr": [float(q25), float(q75)],
+                "q25": float(q25), "q75": float(q75),
+                "mean": float(vals.mean()), "n": 4,
+            }
+        accuracy = {
+            "tm_mean": 0.68, "tm_ens_medoid": 0.70,
+            "lddt_ca_hard_mean": 0.64,
+        } if has_truth else {}
+        error_cal = {
+            "across_protein_rho_epi_vs_tm_err": 0.5,
+            "pooled_residue_rho_local_epi_vs_lddt_err": 0.7,
+            "auroc_tm50": 0.8, "auroc_tm50_ci": [0.7, 0.9],
+            "local_nll": 1.2, "local_nll_ci": [1.0, 1.4],
+            "local_pi95_coverage": 0.9,
+        } if has_truth else {}
+        rungs[key] = {
+            "key": key, "label": labels[key],
+            "run_dir": str(shift / key), "has_truth": has_truth,
+            "n": len(per), "median_length": 61.5,
+            "params": {
+                "M": 10, "K": 25, "sampler": "sde", "tau": 1.0,
+                "eta": 0.05, "steps": 200, "seed": 42,
+                "has_ground_truth": has_truth,
+            },
+            "accuracy": accuracy, "uncertainty": unc,
+            "collinearity": {
+                "across_protein_global": 0.2, "pooled_residue": 0.15,
+            },
+            "error_calibration": error_cal, "per_protein": per,
+        }
+    score_keys = (
+        "global_epistemic", "local_epistemic", "global_aleatoric",
+        "global_total", "epistemic_share",
+    )
+    pairs = []
+    for a_key, b_key, label in (
+        ("id", "near_ood", "ID vs. Near-OOD"),
+        ("id", "denovo", "ID vs. De Novo"),
+        ("id", "shuffled", "ID vs. Shuffled"),
+        ("near_ood", "denovo", "Near-OOD vs. De Novo"),
+        ("near_ood", "shuffled", "Near-OOD vs. Shuffled"),
+        ("denovo", "shuffled", "De Novo vs. Shuffled"),
+    ):
+        pairs.append({
+            "reference": a_key, "other": b_key, "label": label,
+            "scores": {
+                key: {"auroc": 0.85, "ci": [0.75, 0.95]}
+                for key in score_keys
+            },
+        })
+    subsets = {}
+    for key, label in (
+        ("near_ood_solved", "Near-OOD Solved (TM >= 0.70) vs. ID"),
+        ("near_ood_failed", "Near-OOD Failed (TM < 0.50) vs. ID"),
+    ):
+        subsets[key] = {
+            "label": label, "n_other": 2,
+            "scores": {
+                sk: {"auroc": 0.9, "ci": [0.8, 0.99]}
+                for sk in score_keys
+            },
+        }
+    summary = {
+        "format": "foldit-shift-ladder-summary-v1",
+        "params": {"M": 10, "K": 25, "tau": 1.0},
+        "rungs": rungs,
+        "ood_auroc": {"pairs": pairs, "near_ood_subsets": subsets},
+    }
+    (shift / "shift_ladder_summary.json").write_text(
+        json.dumps(summary), encoding="utf-8")
+
+    def cond(tau: float) -> dict:
+        return {
+            "tau": tau, "dir": f"sumo1_nmr/tau_{tau:g}",
+            "M": 10, "K": 25,
+            "accuracy": {
+                "tm_mean": 0.80, "tm_ens_medoid": 0.82,
+                "lddt_ca_hard_mean": 0.75,
+            },
+            "correlations": {
+                "nmr_local_var_vs_local_aleatoric": 0.5,
+                "nmr_local_var_vs_local_epistemic": 0.2,
+                "nmr_rmsf_vs_local_aleatoric": 0.45,
+                "nmr_rmsf_vs_local_epistemic": 0.15,
+                "nmr_rmsf_vs_within_model_rmsf": 0.3,
+                "nmr_local_var_vs_within_model_rmsf": 0.4,
+                "nmr_rmsf_vs_nmr_local_var": 0.6,
+            },
+            "flexible_tails": {
+                "n_residues": 3, "nmr_rmsf_mean": 1.27,
+                "nmr_local_var_mean": 0.85, "local_aleatoric_mean": 0.4,
+                "local_epistemic_mean": 0.2, "local_total_mean": 0.6,
+                "epistemic_share_pct": 33.0,
+                "epistemic_share_ratio_pct": 33.0,
+            },
+            "rigid_core": {
+                "n_residues": 5, "nmr_rmsf_mean": 0.3,
+                "nmr_local_var_mean": 0.15, "local_aleatoric_mean": 0.2,
+                "local_epistemic_mean": 0.1, "local_total_mean": 0.3,
+                "epistemic_share_pct": 33.0,
+                "epistemic_share_ratio_pct": 33.0,
+            },
+            "profiles": {
+                "local_aleatoric": [0.1] * 8,
+                "local_epistemic": [0.05] * 8,
+                "local_total": [0.15] * 8,
+                "within_model_rmsf": [0.1] * 8,
+                "epistemic_share_pct": [33.0] * 8,
+            },
+        }
+
+    sumo = {
+        "format": "foldit-sumo1-flexibility-v1",
+        "protein": {
+            "pdb_id": "1A5R", "chain": "A", "length": 8,
+            "n_models": 10, "nmr_medoid_index": 0,
+            "release_date": "1998-01-01", "exp_method": "SOLUTION NMR",
+            "sequence": "GSMSDQEA", "max_seq_id_to_train": 1.0,
+            "max_seq_id_to_train_id": "train:1tgz-1.pickle:B",
+        },
+        "residue_index": list(range(1, 9)),
+        "nmr_rmsf": [0.2, 0.25, 0.3, 0.35, 0.4, 0.6, 1.2, 2.0],
+        "nmr_local_variance": [0.1, 0.12, 0.15, 0.18, 0.2, 0.35, 0.8, 1.4],
+        "rigid_core_mask": [True] * 5 + [False] * 3,
+        "flexible_mask": [False] * 5 + [False, True, True],
+        "tau_conditions": {
+            "0.01": cond(0.01), "1": cond(1.0), "1.5": cond(1.5),
+        },
+    }
+    (shift / "sumo1_flexibility.json").write_text(
+        json.dumps(sumo), encoding="utf-8")
+    (shift / "sumo1_3d.html").write_text("<html>stub</html>")
+    return shift
+
+
+def test_study_report_renders_with_shift_dir(tmp_path: Path) -> None:
+    helpers = _study_helpers()
+    root = tmp_path / "study"
+    helpers._make_study_condition(root, "sde_tau0.01", "sde", 0.01, seed=2)
+    helpers._make_study_condition(root, "sde_tau1.5", "sde", 1.5, seed=4)
+    shift = _make_shift_dir(tmp_path)
+    out = tmp_path / "out"
+    build_study_report(
+        study_root=root, out_dir=out, cold_ref="sde:0.01",
+        conditions=["sde:0.01", "sde:1.5"], shift_dir=shift)
+    page = (out / "study_report.html").read_text(encoding="utf-8")
+    plain = html.unescape(page)
+    assert "4-Rung Distribution Shift Ladder" in plain
+    assert "Error Tracking Across Shift Regimes" in plain
+    assert "4-Rung Distribution-Shift Summary" in plain
+    assert "OOD Detection AUROC Matrix" in plain
+    assert "SUMO-1 (1A5R)" in plain
+    assert "sumo1_3d.html" in plain
+    assert 'id="shift-ladder"' in page
+    summary_doc = json.loads(
+        (out / "study_summary.json").read_text(encoding="utf-8"))
+    section_ids = [s["id"] for s in summary_doc["sections"]]
+    assert "distribution-shift-flexibility" in section_ids
+    section = build_shift_flexibility_section(shift, out_dir=out)
+    assert section.id == "distribution-shift-flexibility"
+    assert section.nav_label == "Distribution Shift & Flexibility"
+    assert section.used_terms
+    assert section.summary_data["rungs"]["denovo"]["n"] == 4
