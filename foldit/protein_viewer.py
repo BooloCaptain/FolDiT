@@ -1,0 +1,1465 @@
+"""Consolidated interactive per-protein case-study HTML viewer.
+
+The viewer accepts any subset of available method artifacts (Deep Ensemble,
+Single-Model Spread, Locked-Mask MC Dropout, frozen-trunk pLDDT SF1/SF2,
+and experimental NMR bundles) and renders a self-contained Plotly page with
+synchronized 3D and 1D per-residue diagnostics plus PNG/SVG export.
+
+This module belongs to the presentation layer: it reads canonical
+JSON/CSV/NPZ artifacts and never runs GPU evaluation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from .metrics import (
+    calculate_tm_score,
+    kabsch_align,
+    pairwise_tm,
+    spearman,
+)
+from .presentation import (
+    figure_card,
+    fmt,
+    render_html_page,
+    render_section,
+    render_summary_table,
+    resolve_plotlyjs,
+)
+from .schema import load_samples_archive, off_diagonal_upper_mean
+from .shift_ladder import nmr_local_variance, rigid_core_rmsf
+from .uncertainty import decompose_uncertainty
+from .utils import nanmean
+
+METHOD_ORDER: tuple[str, ...] = (
+    "deep_ensemble", "single_model", "mc_dropout", "nmr",
+)
+METHOD_LABELS = {
+    "deep_ensemble": "Deep Ensemble",
+    "single_model": "Single-Model Spread",
+    "mc_dropout": "Locked-Mask MC Dropout",
+    "nmr": "NMR Bundle",
+}
+METHOD_COLORS = {
+    "deep_ensemble": "#2b6cb0",
+    "single_model": "#c0392b",
+    "mc_dropout": "#dd6b20",
+    "nmr": "#718096",
+}
+METHOD_DARK = {
+    "deep_ensemble": "#1a4f8f",
+    "single_model": "#8e2a1f",
+    "mc_dropout": "#a85a1a",
+    "nmr": "#4a5568",
+}
+
+MAX_SAMPLE_BACKBONES = 22
+CUTOFF = 15.0
+
+COLOR_LABELS = {
+    "true_error": "True Error (1 − Hard lDDT)",
+    "nmr_local_var": "NMR Local Variance",
+    "local_epistemic": "Local Epistemic",
+    "local_aleatoric": "Local Aleatoric",
+    "epi_share": "Epistemic Share (%)",
+    "plddt_sf1": "pLDDT Unc (1 − SF1)",
+    "plddt_sf2": "pLDDT Unc (1 − SF2)",
+    "sequence": "N→C Sequence Index",
+}
+
+
+@dataclass
+class RawMethod:
+    key: str
+    label: str
+    residue_labels: np.ndarray
+    all_draws: np.ndarray
+    medoid: np.ndarray
+    true: np.ndarray | None = None
+    local_epi: np.ndarray | None = None
+    local_ale: np.ndarray | None = None
+    epi_share: np.ndarray | None = None
+    lddt_res: np.ndarray | None = None
+    tm_draws: np.ndarray | None = None
+    global_epi: float = float("nan")
+    global_ale: float = float("nan")
+    epi_share_pct: float = float("nan")
+
+
+@dataclass
+class MethodView:
+    key: str
+    label: str
+    residue_labels: np.ndarray
+    medoid: np.ndarray
+    samples: list[np.ndarray]
+    local_epi: np.ndarray | None
+    local_ale: np.ndarray | None
+    epi_share: np.ndarray | None
+    true_error: np.ndarray | None
+    ca_error: np.ndarray | None
+    summary: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CaseData:
+    protein: str
+    chain: str
+    length: int
+    residue_labels: np.ndarray
+    truth: np.ndarray | None
+    methods: dict[str, MethodView]
+    plddt_sf1: np.ndarray | None = None
+    plddt_sf2: np.ndarray | None = None
+    plddt_summary: dict[str, Any] = field(default_factory=dict)
+    nmr_local_var: np.ndarray | None = None
+    nmr_rmsf: np.ndarray | None = None
+    rigid_core_mask: np.ndarray | None = None
+    flexible_mask: np.ndarray | None = None
+    split: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Loading helpers
+# ---------------------------------------------------------------------------
+
+
+def _stem(value: Any) -> str:
+    return Path(str(value)).stem.lower()
+
+
+def _match_index(
+    ids: Sequence[str],
+    chains: Sequence[str],
+    protein: str,
+    chain: str | None = None,
+) -> int:
+    target = _stem(protein)
+    candidates: list[int] = []
+    for idx, ident in enumerate(ids):
+        if _stem(ident) != target:
+            continue
+        if chain is not None and str(chains[idx]).upper() != chain.upper():
+            continue
+        candidates.append(idx)
+    if not candidates:
+        raise ValueError(
+            f"Protein {protein!r} (chain={chain!r}) not found")
+    return candidates[0]
+
+
+def _find_plddt_npz(plddt_dir: Path | str) -> Path:
+    root = Path(plddt_dir)
+    if root.is_file():
+        return root
+    candidates = (
+        root / "eval_valid" / "plddt_valid.npz",
+        root / "plddt_valid.npz",
+        root / "single_model_k250_eval" / "plddt_valid.npz",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    found = sorted(root.rglob("plddt_valid.npz"))
+    if found:
+        return found[0]
+    raise FileNotFoundError(f"No plddt_valid.npz under {root}")
+
+
+def _uncertainty_fields(
+    scores: Mapping[str, np.ndarray],
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    float,
+    float,
+    float,
+]:
+    local_epi_arr = np.asarray(scores["local_between_unbiased"], float)
+    local_ale_arr = np.asarray(scores["local_within_unbiased"], float)
+    local_epi = (
+        local_epi_arr if np.isfinite(local_epi_arr).any()
+        else np.asarray(scores["local_between"], float)
+    )
+    local_ale = (
+        local_ale_arr if np.isfinite(local_ale_arr).any()
+        else np.asarray(scores["local_within"], float)
+    )
+    epi_mat = np.asarray(scores["between_unbiased"], float)
+    ale_mat = np.asarray(scores["within_unbiased"], float)
+    if not np.isfinite(epi_mat).any():
+        epi_mat = np.asarray(scores["between"], float)
+    if not np.isfinite(ale_mat).any():
+        ale_mat = np.asarray(scores["within"], float)
+    global_epi = off_diagonal_upper_mean(epi_mat)
+    global_ale = off_diagonal_upper_mean(ale_mat)
+    total = global_epi + global_ale
+    share_pct = (
+        100.0 * global_epi / total
+        if np.isfinite(total) and total > 0 else float("nan")
+    )
+    local_total = local_epi + local_ale
+    epi_share = np.divide(
+        local_epi * 100.0,
+        local_total,
+        out=np.full_like(local_epi, np.nan),
+        where=np.isfinite(local_total) & (local_total > 0),
+    )
+    return local_epi, local_ale, epi_share, global_epi, global_ale, share_pct
+
+
+def _single_model_uncertainty(
+    draws: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Within-model local/global distance variance across K draws."""
+    distances = np.linalg.norm(
+        draws[:, :, None, :] - draws[:, None, :, :], axis=-1)
+    within = distances.var(axis=0, ddof=1) if draws.shape[0] > 1 else (
+        np.zeros(distances.shape[1:], dtype=np.float64))
+    mean_distance = distances.mean(axis=0)
+    length = mean_distance.shape[0]
+    neighbours = (
+        (mean_distance <= CUTOFF) & ~np.eye(length, dtype=bool)
+    )
+    counts = neighbours.sum(axis=1)
+    local = np.divide(
+        (within * neighbours).sum(axis=1),
+        counts,
+        out=np.full(length, np.nan, dtype=np.float64),
+        where=counts > 0,
+    )
+    return local, off_diagonal_upper_mean(within)
+
+
+def _load_ensemble_like(
+    archive_dir: Path | str,
+    protein: str,
+    chain: str | None,
+    key: str,
+) -> RawMethod:
+    root = Path(archive_dir)
+    model_dirs = sorted(
+        path for path in root.glob("model_*")
+        if path.is_dir() and (path / "samples.npz").is_file()
+    )
+    if not model_dirs:
+        raise FileNotFoundError(f"No model_*/samples.npz under {root}")
+    idx: int | None = None
+    mask_ref: np.ndarray | None = None
+    ids: list[str] = []
+    chains: list[str] = []
+    true: np.ndarray | None = None
+    coords_models: list[np.ndarray] = []
+    medoid_indices: list[int] = []
+    lddt_models: list[np.ndarray] = []
+    tm_models: list[np.ndarray] = []
+    for mdir in model_dirs:
+        path = mdir / "samples.npz"
+        with np.load(path, allow_pickle=False) as data:
+            files = set(data.files)
+            if idx is None:
+                ids = [str(x) for x in data["ids"]]
+                chains = [str(x) for x in data["chains"]]
+                idx = _match_index(ids, chains, protein, chain)
+            valid = np.asarray(data["valid"]) > 0
+            mask = valid[idx]
+            if mask_ref is None:
+                mask_ref = mask
+            length = int(mask.sum())
+            coords = np.asarray(data["coords"], dtype=np.float64)[idx]
+            coords_models.append(coords[:, mask])
+            if "medoid" in files:
+                medoid_indices.append(int(data["medoid"][idx]))
+            else:
+                medoid_indices.append(0)
+            if "lddt_hard" in files:
+                lddt = np.asarray(data["lddt_hard"], dtype=np.float64)[idx]
+                lddt_models.append(lddt[:, mask])
+            elif "true" in files:
+                loaded = load_samples_archive(path, compute_lddt_hard=True)
+                lddt = np.asarray(loaded["lddt_hard"], dtype=np.float64)[idx]
+                lddt_models.append(lddt[:, mask])
+            if "tm_vs_true" in files:
+                tm_models.append(
+                    np.asarray(data["tm_vs_true"], dtype=np.float64)[idx])
+            elif "tm" in files:
+                tm_models.append(
+                    np.asarray(data["tm"], dtype=np.float64)[idx])
+            if true is None and "true" in files:
+                candidate = np.asarray(data["true"], dtype=np.float64)[idx]
+                candidate = candidate[mask]
+                if np.isfinite(candidate).any():
+                    true = candidate
+    assert idx is not None and mask_ref is not None
+    draws = np.stack(coords_models, axis=0)
+    member_medoids = np.stack([
+        draws[m, medoid_indices[m]] for m in range(draws.shape[0])
+    ], axis=0)
+    pair_tm = pairwise_tm([member_medoids[m] for m in range(len(member_medoids))])
+    best = int(np.argmax(pair_tm.sum(axis=1)))
+    medoid = member_medoids[best]
+    n_models, n_draws = draws.shape[:2]
+    n_res = draws.shape[2]
+    diag_path = root / f"protein_{idx:04d}.npz"
+    if diag_path.is_file():
+        with np.load(diag_path, allow_pickle=False) as data:
+            scores = {name: np.asarray(data[name]) for name in data.files}
+    else:
+        scores = decompose_uncertainty(draws, cutoff=CUTOFF)
+    local_epi, local_ale, epi_share, global_epi, global_ale, share_pct = (
+        _uncertainty_fields(scores)
+    )
+    lddt_res = (
+        np.stack(lddt_models, axis=0).reshape(-1, n_res)
+        if lddt_models else None
+    )
+    tm_draws = (
+        np.stack(tm_models, axis=0).reshape(-1)
+        if tm_models else None
+    )
+    labels = np.flatnonzero(mask_ref) + 1
+    return RawMethod(
+        key=key,
+        label=METHOD_LABELS[key],
+        residue_labels=labels.astype(np.int64),
+        all_draws=draws.reshape(n_models * n_draws, n_res, 3),
+        medoid=medoid,
+        true=true,
+        local_epi=local_epi,
+        local_ale=local_ale,
+        epi_share=epi_share,
+        lddt_res=lddt_res,
+        tm_draws=tm_draws,
+        global_epi=float(global_epi),
+        global_ale=float(global_ale),
+        epi_share_pct=float(share_pct),
+    )
+
+
+def _load_single_model(
+    path_or_dir: Path | str,
+    protein: str,
+    chain: str | None,
+) -> RawMethod:
+    root = Path(path_or_dir)
+    path = root if root.is_file() else root / "samples.npz"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing single-model archive: {path}")
+    with np.load(path, allow_pickle=False) as data:
+        files = set(data.files)
+        ids = [str(x) for x in data["ids"]]
+        chains = [str(x) for x in data["chains"]]
+        idx = _match_index(ids, chains, protein, chain)
+        valid = np.asarray(data["valid"]) > 0
+        mask = valid[idx]
+        coords = np.asarray(data["coords"], dtype=np.float64)[idx]
+        draws = coords[:, mask]
+        medoid_idx = int(data["medoid"][idx]) if "medoid" in files else 0
+        medoid = draws[medoid_idx]
+        true: np.ndarray | None = None
+        if "true" in files:
+            candidate = np.asarray(data["true"], dtype=np.float64)[idx]
+            candidate = candidate[mask]
+            if np.isfinite(candidate).any():
+                true = candidate
+        lddt_res: np.ndarray | None = None
+        if "lddt_hard" in files:
+            lddt_res = np.asarray(
+                data["lddt_hard"], dtype=np.float64)[idx][:, mask]
+        elif true is not None:
+            loaded = load_samples_archive(path, compute_lddt_hard=True)
+            lddt_res = np.asarray(loaded["lddt_hard"], dtype=np.float64)[
+                idx][:, mask]
+        tm_draws: np.ndarray | None = None
+        if "tm_vs_true" in files:
+            tm_draws = np.asarray(data["tm_vs_true"], dtype=np.float64)[idx]
+        elif "tm" in files:
+            tm_draws = np.asarray(data["tm"], dtype=np.float64)[idx]
+    local_ale, global_ale = _single_model_uncertainty(draws)
+    labels = np.flatnonzero(mask) + 1
+    return RawMethod(
+        key="single_model",
+        label=METHOD_LABELS["single_model"],
+        residue_labels=labels.astype(np.int64),
+        all_draws=draws,
+        medoid=medoid,
+        true=true,
+        local_epi=None,
+        local_ale=local_ale,
+        epi_share=None,
+        lddt_res=lddt_res,
+        tm_draws=tm_draws,
+        global_epi=float("nan"),
+        global_ale=float(global_ale),
+        epi_share_pct=float("nan"),
+    )
+
+
+def _load_nmr(
+    nmr_path: Path | str,
+) -> tuple[RawMethod, dict[str, Any]]:
+    root = Path(nmr_path)
+    path = root if root.is_file() else root / "nmr_models.npz"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing NMR models archive: {path}")
+    with np.load(path, allow_pickle=False) as data:
+        models = np.asarray(data["models"], dtype=np.float64)
+        residue_ids = (
+            np.asarray(data["residue_ids"], dtype=np.int64).reshape(-1)
+            if "residue_ids" in data.files
+            else np.arange(1, models.shape[1] + 1, dtype=np.int64)
+        )
+        if "nmr_medoid_index" in data.files:
+            medoid_idx = int(
+                np.asarray(data["nmr_medoid_index"]).reshape(-1)[0])
+        else:
+            tms = pairwise_tm([models[i] for i in range(models.shape[0])])
+            medoid_idx = int(np.argmax(tms.sum(axis=1)))
+    var_scores = nmr_local_variance(models, cutoff=CUTOFF)
+    nmr_var = np.asarray(var_scores["local_variance"], dtype=np.float64)
+    rmsf, core_mask, _aligned = rigid_core_rmsf(
+        models, ref_index=medoid_idx)
+    flex_mask = rmsf >= float(np.quantile(rmsf, 0.75))
+    raw = RawMethod(
+        key="nmr",
+        label=METHOD_LABELS["nmr"],
+        residue_labels=residue_ids,
+        all_draws=models,
+        medoid=models[medoid_idx],
+        true=None,
+        lddt_res=None,
+        tm_draws=None,
+        global_epi=float("nan"),
+        global_ale=float("nan"),
+        epi_share_pct=float("nan"),
+    )
+    extra = {
+        "nmr_local_var": nmr_var,
+        "nmr_rmsf": np.asarray(rmsf, dtype=np.float64),
+        "rigid_core_mask": np.asarray(core_mask, dtype=bool),
+        "flexible_mask": np.asarray(flex_mask, dtype=bool),
+        "n_models": int(models.shape[0]),
+        "medoid_index": medoid_idx,
+    }
+    return raw, extra
+
+
+def _load_plddt(
+    plddt_dir: Path | str,
+    protein: str,
+    chain: str | None,
+) -> dict[str, Any]:
+    path = _find_plddt_npz(plddt_dir)
+    with np.load(path, allow_pickle=False) as data:
+        files = set(data.files)
+        ids = [str(x) for x in data["ids"]]
+        chains = [str(x) for x in data["chains"]]
+        idx = _match_index(ids, chains, protein, chain)
+        valid = np.asarray(data["valid"]) > 0
+        mask = valid[idx]
+        length = int(mask.sum())
+        residue_labels = (np.flatnonzero(mask) + 1).astype(np.int64)
+
+        def _select_res(arr: np.ndarray) -> np.ndarray:
+            values = np.asarray(arr, dtype=np.float64)
+            if values.ndim == 2:
+                values = values.mean(axis=0)
+            return values[: mask.shape[0]][mask]
+
+        def _res(prefix: str) -> np.ndarray | None:
+            for suffix in ("_k25", "_k1"):
+                key = f"{prefix}_plddt_res{suffix}"
+                if key in files:
+                    return _select_res(data[key][idx])
+            return None
+
+        def _prot(prefix: str) -> float:
+            for suffix in ("_k25", "_k1"):
+                key = f"{prefix}_plddt_prot{suffix}"
+                if key in files:
+                    return float(np.asarray(data[key])[idx])
+            return float("nan")
+
+        sf1 = _res("sf1")
+        sf2 = _res("sf2")
+        out: dict[str, Any] = {
+            "residue_labels": residue_labels,
+            "sf1_res": sf1,
+            "sf2_res": sf2,
+            "sf1_mean": _prot("sf1"),
+            "sf2_mean": _prot("sf2"),
+            "length": length,
+            "path": str(path),
+        }
+        if "hard_lddt_res_k25" in files and sf1 is not None:
+            hard = _select_res(data["hard_lddt_res_k25"][idx])
+            keep = np.isfinite(hard) & np.isfinite(sf1)
+            out["sf1_mae"] = (
+                float(np.mean(np.abs(sf1[keep] - hard[keep])))
+                if keep.any() else float("nan")
+            )
+            out["hard_res"] = hard
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Assembly and alignment
+# ---------------------------------------------------------------------------
+
+
+def _subsample_indices(total: int, limit: int) -> np.ndarray:
+    count = min(int(total), int(limit))
+    if count <= 0:
+        return np.zeros(0, dtype=int)
+    return np.unique(
+        np.linspace(0, total - 1, count).astype(int)
+    )
+
+
+def _residue_error(
+    lddt_res: np.ndarray | None,
+) -> np.ndarray | None:
+    if lddt_res is None or lddt_res.size == 0:
+        return None
+    mean_lddt = np.nanmean(lddt_res, axis=0)
+    return 1.0 - mean_lddt
+
+
+def _geometry_rg_over_l13(coords: np.ndarray | None) -> float:
+    if coords is None or coords.shape[0] < 1:
+        return float("nan")
+    centered = coords - coords.mean(axis=0, keepdims=True)
+    rg = float(np.sqrt(np.mean(np.sum(centered ** 2, axis=1))))
+    return rg / float(np.cbrt(coords.shape[0]))
+
+
+def _safe_spearman(
+    x: np.ndarray | None, y: np.ndarray | None
+) -> float:
+    if x is None or y is None or x.size != y.size:
+        return float("nan")
+    keep = np.isfinite(x) & np.isfinite(y)
+    if int(keep.sum()) < 3:
+        return float("nan")
+    return float(spearman(x[keep], y[keep]))
+
+
+def load_case_data(
+    protein: str,
+    *,
+    chain: str | None = None,
+    deep_ensemble: Path | str | None = None,
+    single_model: Path | str | None = None,
+    mc_dropout: Path | str | None = None,
+    plddt: Path | str | None = None,
+    nmr: Path | str | None = None,
+    split: str | None = None,
+) -> CaseData:
+    """Load and align every requested method for one protein."""
+    raw_methods: dict[str, RawMethod] = {}
+    if deep_ensemble is not None:
+        raw_methods["deep_ensemble"] = _load_ensemble_like(
+            deep_ensemble, protein, chain, "deep_ensemble")
+    if single_model is not None:
+        raw_methods["single_model"] = _load_single_model(
+            single_model, protein, chain)
+    if mc_dropout is not None:
+        raw_methods["mc_dropout"] = _load_ensemble_like(
+            mc_dropout, protein, chain, "mc_dropout")
+    nmr_extra: dict[str, Any] | None = None
+    if nmr is not None:
+        nmr_raw, nmr_extra = _load_nmr(nmr)
+        raw_methods["nmr"] = nmr_raw
+    plddt_data = (
+        _load_plddt(plddt, protein, chain) if plddt is not None else None
+    )
+    if not raw_methods:
+        raise ValueError(
+            "Provide at least one of --deep-ensemble, --single-model, "
+            "--mc-dropout, --plddt or --nmr")
+    primary_key = next(
+        key for key in METHOD_ORDER if key in raw_methods)
+    primary = raw_methods[primary_key]
+    residue_labels = primary.residue_labels
+    length = int(len(residue_labels))
+    truth: np.ndarray | None = None
+    for key in METHOD_ORDER:
+        raw = raw_methods.get(key)
+        if raw is not None and raw.true is not None:
+            truth = raw.true
+            break
+    if truth is None and nmr_extra is not None:
+        truth = raw_methods["nmr"].medoid
+    reference = truth
+    if reference is None:
+        reference = primary.medoid
+    views: dict[str, MethodView] = {}
+    nmr_var: np.ndarray | None = None
+    nmr_rmsf: np.ndarray | None = None
+    if nmr_extra is not None:
+        nmr_var = np.asarray(nmr_extra["nmr_local_var"], dtype=np.float64)
+        nmr_rmsf = np.asarray(nmr_extra["nmr_rmsf"], dtype=np.float64)
+    for key in METHOD_ORDER:
+        raw = raw_methods.get(key)
+        if raw is None:
+            continue
+        if raw.residue_labels.size != length:
+            raise ValueError(
+                f"Residue mismatch for {key}: {raw.residue_labels.size} "
+                f"vs {length}")
+        medoid_aligned = kabsch_align(reference, raw.medoid)
+        sample_idx = _subsample_indices(
+            raw.all_draws.shape[0], MAX_SAMPLE_BACKBONES)
+        samples = [
+            kabsch_align(reference, raw.all_draws[i])
+            for i in sample_idx
+        ]
+        true_error = _residue_error(raw.lddt_res)
+        ca_error = (
+            np.linalg.norm(medoid_aligned - reference, axis=1)
+            if truth is not None else None
+        )
+        tm_mean = float("nan")
+        tm_oracle = float("nan")
+        tm_medoid = float("nan")
+        if truth is not None:
+            if raw.tm_draws is not None and raw.tm_draws.size:
+                tm_mean = float(np.nanmean(raw.tm_draws))
+                tm_oracle = float(np.nanmax(raw.tm_draws))
+            tm_medoid = float(calculate_tm_score(
+                medoid_aligned, reference))
+        hard_lddt = (
+            float(np.nanmean(raw.lddt_res))
+            if raw.lddt_res is not None else float("nan")
+        )
+        local_epi_mean = (
+            nanmean(raw.local_epi) if raw.local_epi is not None
+            else float("nan")
+        )
+        local_ale_mean = (
+            nanmean(raw.local_ale) if raw.local_ale is not None
+            else float("nan")
+        )
+        if true_error is not None:
+            predictor = (
+                raw.local_epi
+                if raw.local_epi is not None
+                and np.isfinite(raw.local_epi).any()
+                else raw.local_ale
+            )
+            within_rho = _safe_spearman(predictor, true_error)
+        else:
+            predictor = (
+                raw.local_epi
+                if raw.local_epi is not None
+                and np.isfinite(raw.local_epi).any()
+                else raw.local_ale
+            )
+            within_rho = _safe_spearman(predictor, nmr_var)
+        summary = {
+            "tm_mean": tm_mean,
+            "tm_medoid": tm_medoid,
+            "tm_oracle": tm_oracle,
+            "hard_lddt": hard_lddt,
+            "global_epi": raw.global_epi,
+            "global_ale": raw.global_ale,
+            "epi_share_pct": raw.epi_share_pct,
+            "local_epi": local_epi_mean,
+            "local_ale": local_ale_mean,
+            "within_rho": within_rho,
+        }
+        views[key] = MethodView(
+            key=key,
+            label=raw.label,
+            residue_labels=residue_labels,
+            medoid=medoid_aligned,
+            samples=samples,
+            local_epi=raw.local_epi,
+            local_ale=raw.local_ale,
+            epi_share=raw.epi_share,
+            true_error=true_error,
+            ca_error=ca_error,
+            summary=summary,
+        )
+    plddt_raw = None
+    if plddt_data is not None:
+        plddt_raw = {
+            "sf1_res": plddt_data.get("sf1_res"),
+            "sf2_res": plddt_data.get("sf2_res"),
+            "sf1_mean": plddt_data.get("sf1_mean"),
+            "sf2_mean": plddt_data.get("sf2_mean"),
+            "sf1_mae": plddt_data.get("sf1_mae"),
+        }
+    plddt_summary: dict[str, Any] = {}
+    if plddt_raw is not None:
+        primary_true_error = next(
+            (view.true_error for view in views.values()
+             if view.true_error is not None), None)
+        for head in ("sf1", "sf2"):
+            pred = plddt_raw.get(f"{head}_res")
+            if pred is None:
+                continue
+            unc = 1.0 - np.asarray(pred, dtype=np.float64)
+            plddt_summary[f"{head}_mean"] = plddt_raw.get(f"{head}_mean")
+            plddt_summary[f"{head}_rho"] = _safe_spearman(
+                unc, primary_true_error)
+            plddt_summary[f"{head}_mae"] = plddt_raw.get(
+                f"{head}_mae")
+    chain_value = chain or _protein_chain_from_archive(
+        protein, deep_ensemble, single_model, mc_dropout)
+    if not chain_value and nmr is not None:
+        chain_value = "A"
+    return CaseData(
+        protein=_display_protein(protein),
+        chain=chain_value,
+        length=length,
+        residue_labels=residue_labels,
+        truth=truth,
+        methods=views,
+        plddt_sf1=plddt_raw.get("sf1_res") if plddt_raw else None,
+        plddt_sf2=plddt_raw.get("sf2_res") if plddt_raw else None,
+        plddt_summary=plddt_summary,
+        nmr_local_var=nmr_var,
+        nmr_rmsf=nmr_rmsf,
+        rigid_core_mask=(
+            np.asarray(nmr_extra["rigid_core_mask"], dtype=bool)
+            if nmr_extra is not None else None),
+        flexible_mask=(
+            np.asarray(nmr_extra["flexible_mask"], dtype=bool)
+            if nmr_extra is not None else None),
+        split=split,
+    )
+
+
+def _display_protein(protein: str) -> str:
+    raw = str(protein)
+    stem = Path(raw).stem
+    return stem.upper() if "-" not in stem else stem
+
+
+def _protein_chain_from_archive(
+    protein: str,
+    deep_ensemble: Path | str | None,
+    single_model: Path | str | None,
+    mc_dropout: Path | str | None,
+) -> str:
+    for source in (deep_ensemble, single_model, mc_dropout):
+        if source is None:
+            continue
+        root = Path(source)
+        if root.is_file():
+            sample = root
+        else:
+            model_dirs = sorted(
+                path for path in root.glob("model_*")
+                if (path / "samples.npz").is_file()
+            )
+            sample = (
+                model_dirs[0] / "samples.npz" if model_dirs
+                else root / "samples.npz"
+            )
+        if not sample.is_file():
+            continue
+        with np.load(sample, allow_pickle=False) as data:
+            chains = [str(x) for x in data["chains"]]
+            ids = [str(x) for x in data["ids"]]
+        try:
+            idx = _match_index(ids, chains, protein)
+        except ValueError:
+            continue
+        return str(chains[idx])
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 3D and 1D Plotly figures
+# ---------------------------------------------------------------------------
+
+
+def _color_profile(
+    case: CaseData,
+    view: MethodView,
+    key: str,
+) -> tuple[np.ndarray, str, float | None, float | None] | None:
+    """Return ``(values, colorbar title, cmin, cmax)`` for one color key."""
+    title = COLOR_LABELS[key]
+    values: np.ndarray | None = None
+    cmin: float | None = None
+    cmax: float | None = None
+    if key == "true_error":
+        values = view.true_error
+        cmin, cmax = 0.0, 1.0
+    elif key == "nmr_local_var":
+        if (
+            case.nmr_local_var is not None
+            and case.nmr_local_var.size == view.medoid.shape[0]
+        ):
+            values = case.nmr_local_var
+    elif key == "local_epistemic":
+        values = view.local_epi
+    elif key == "local_aleatoric":
+        values = view.local_ale
+    elif key == "epi_share":
+        values = view.epi_share
+        cmin, cmax = 0.0, 100.0
+    elif key == "plddt_sf1":
+        if (
+            case.plddt_sf1 is not None
+            and case.plddt_sf1.size == view.medoid.shape[0]
+        ):
+            values = 1.0 - np.asarray(case.plddt_sf1, dtype=np.float64)
+            cmin, cmax = 0.0, 1.0
+    elif key == "plddt_sf2":
+        if (
+            case.plddt_sf2 is not None
+            and case.plddt_sf2.size == view.medoid.shape[0]
+        ):
+            values = 1.0 - np.asarray(case.plddt_sf2, dtype=np.float64)
+            cmin, cmax = 0.0, 1.0
+    elif key == "sequence":
+        values = view.residue_labels.astype(np.float64)
+    if values is None:
+        return None
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return None
+    if cmin is None:
+        cmin = float(finite.min())
+    if cmax is None:
+        cmax = float(finite.max())
+    if cmax <= cmin:
+        cmax = cmin + 1e-6
+    return np.asarray(values, dtype=np.float64), title, cmin, cmax
+
+
+def _method_color_keys(case: CaseData, view: MethodView) -> list[str]:
+    keys = [
+        "true_error", "nmr_local_var", "local_epistemic",
+        "local_aleatoric", "epi_share", "plddt_sf1", "plddt_sf2",
+        "sequence",
+    ]
+    return [key for key in keys if _color_profile(case, view, key) is not None]
+
+
+def _render_3d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    state_methods: dict[str, Any] = {}
+    trace_index = 0
+    for key in METHOD_ORDER:
+        view = case.methods.get(key)
+        if view is None:
+            continue
+        color = METHOD_COLORS[key]
+        dark = METHOD_DARK[key]
+        backbone_indices: list[int] = []
+        for coords in view.samples:
+            fig.add_trace(go.Scatter3d(
+                x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
+                mode="lines",
+                line=dict(color=color, width=1.6),
+                opacity=0.32, showlegend=False, hoverinfo="skip",
+                visible=False,
+            ))
+            backbone_indices.append(trace_index)
+            trace_index += 1
+        fig.add_trace(go.Scatter3d(
+            x=view.medoid[:, 0], y=view.medoid[:, 1],
+            z=view.medoid[:, 2],
+            mode="lines",
+            line=dict(color=dark, width=6),
+            name=view.label, legendgroup=key,
+            showlegend=True, visible=False, hoverinfo="skip",
+        ))
+        backbone_indices.append(trace_index)
+        trace_index += 1
+        color_traces: dict[str, int] = {}
+        color_labels: dict[str, str] = {}
+        for color_key in _method_color_keys(case, view):
+            profile = _color_profile(case, view, color_key)
+            if profile is None:
+                continue
+            values, title, cmin, cmax = profile
+            fig.add_trace(go.Scatter3d(
+                x=view.medoid[:, 0], y=view.medoid[:, 1],
+                z=view.medoid[:, 2],
+                mode="markers",
+                marker=dict(
+                    size=4.5, color=values, colorscale="Viridis",
+                    cmin=cmin, cmax=cmax, showscale=True,
+                    colorbar=dict(
+                        title=dict(text=title, side="top"),
+                        thickness=12, len=0.62,
+                    ),
+                    line=dict(color="white", width=0.4),
+                ),
+                text=[str(int(label)) for label in view.residue_labels],
+                hovertemplate=(
+                    f"{view.label}<br>residue %{{text}}"
+                    f"<br>{title}=%{{marker.color:.4f}}<extra></extra>"),
+                name=f"{view.label} · {title}",
+                legendgroup=key, showlegend=False, visible=False,
+            ))
+            color_traces[color_key] = trace_index
+            color_labels[color_key] = title
+            trace_index += 1
+        default_color = (
+            "true_error" if "true_error" in color_traces
+            else "local_epistemic" if "local_epistemic" in color_traces
+            else "local_aleatoric" if "local_aleatoric" in color_traces
+            else "nmr_local_var" if "nmr_local_var" in color_traces
+            else next(iter(color_traces))
+        )
+        state_methods[key] = {
+            "label": view.label,
+            "backbone_traces": backbone_indices,
+            "color_traces": color_traces,
+            "colors": [
+                [color_key, COLOR_LABELS[color_key]]
+                for color_key in color_traces
+            ],
+            "default_color": default_color,
+        }
+    gt_trace = -1
+    if case.truth is not None:
+        fig.add_trace(go.Scatter3d(
+            x=case.truth[:, 0], y=case.truth[:, 1],
+            z=case.truth[:, 2],
+            mode="lines",
+            line=dict(color="#2d3748", width=5, dash="dash"),
+            name="Ground Truth", legendgroup="ground_truth",
+            showlegend=True, visible=False, hoverinfo="skip",
+        ))
+        gt_trace = trace_index
+        trace_index += 1
+    fig.update_layout(
+        height=560,
+        margin=dict(l=8, r=8, t=28, b=48),
+        paper_bgcolor="white",
+        scene=dict(
+            xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
+            aspectmode="data",
+            camera=dict(eye=dict(x=1.0, y=0.95, z=0.9)),
+        ),
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.04),
+        uirevision="case-viewer",
+    )
+    method_order = [key for key in METHOD_ORDER if key in state_methods]
+    state = {
+        "trace_count": trace_index,
+        "methods": state_methods,
+        "method_order": method_order,
+        "gt_trace": gt_trace,
+    }
+    return fig, state
+
+
+def _build_1d_traces(case: CaseData) -> tuple[list[dict[str, Any]], list]:
+    traces: list[dict[str, Any]] = []
+    meta: list[dict[str, Any]] = []
+    labels = case.residue_labels
+
+    def add(
+        name: str,
+        values: np.ndarray | None,
+        color: str,
+        *,
+        group: str,
+        yaxis: str | None = None,
+        dash: str | None = None,
+        width: float = 2.0,
+    ) -> None:
+        if values is None or len(values) != len(labels):
+            return
+        arr = np.asarray(values, dtype=np.float64)
+        if not np.isfinite(arr).any():
+            return
+        entry: dict[str, Any] = {
+            "name": name, "x": labels, "y": arr,
+            "color": color, "dash": dash, "width": width,
+            "yaxis": yaxis, "group": group,
+        }
+        traces.append(entry)
+        meta.append({"name": name, "group": group})
+
+    primary_true: np.ndarray | None = None
+    primary_ca: np.ndarray | None = None
+    for key in METHOD_ORDER:
+        view = case.methods.get(key)
+        if view is None:
+            continue
+        if primary_true is None and view.true_error is not None:
+            primary_true = view.true_error
+        if primary_ca is None and view.ca_error is not None:
+            primary_ca = view.ca_error
+    add("True Error (1 − Hard lDDT)", primary_true, "#1c2430",
+        group="truth", width=2.3)
+    add("Aligned Cα Error (Å)", primary_ca, "#718096",
+        group="truth_secondary", yaxis="y2", dash="dot", width=1.6)
+    add("NMR Local Variance", case.nmr_local_var, "#2b6cb0",
+        group="nmr", dash="dot", width=1.8)
+    add("NMR RMSF (Å)", case.nmr_rmsf, "#1b5fbe",
+        group="nmr_secondary", yaxis="y2", dash="dot", width=1.4)
+    for key in METHOD_ORDER:
+        view = case.methods.get(key)
+        if view is None or key == "nmr":
+            continue
+        prefix = {
+            "deep_ensemble": "Deep",
+            "single_model": "Single",
+            "mc_dropout": "MC",
+        }[key]
+        if view.local_epi is not None:
+            add(f"{prefix} Local Epi", view.local_epi,
+                METHOD_COLORS[key], group=f"pred_{key}", width=2.0)
+        if view.local_ale is not None:
+            add(f"{prefix} Local Ale", view.local_ale,
+                METHOD_DARK[key], group=f"pred_{key}", dash="dash",
+                width=1.6)
+    if case.plddt_sf1 is not None:
+        add("1 − pLDDT SF1", 1.0 - np.asarray(case.plddt_sf1, float),
+            "#805ad5", group="plddt", dash="dot", width=1.8)
+    if case.plddt_sf2 is not None:
+        add("1 − pLDDT SF2", 1.0 - np.asarray(case.plddt_sf2, float),
+            "#2f855a", group="plddt", dash="dot", width=1.8)
+    return traces, meta
+
+
+def _render_1d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
+    import plotly.graph_objects as go
+
+    traces, meta = _build_1d_traces(case)
+    fig = go.Figure()
+    for trace in traces:
+        line: dict[str, Any] = {
+            "color": trace["color"],
+            "width": trace["width"],
+        }
+        if trace["dash"] is not None:
+            line["dash"] = trace["dash"]
+        trace_kwargs: dict[str, Any] = {
+            "x": trace["x"], "y": trace["y"], "mode": "lines",
+            "line": line, "name": trace["name"],
+            "legendgroup": f"1d_{trace['group']}",
+            "hovertemplate": (
+                f"{trace['name']}<br>residue %{{x}}"
+                "<br>%{y:.4f}<extra></extra>"),
+        }
+        if trace["yaxis"] == "y2":
+            trace_kwargs["yaxis"] = "y2"
+        fig.add_trace(go.Scatter(**trace_kwargs))
+    fig.update_layout(
+        height=380,
+        margin=dict(l=62, r=64, t=24, b=48),
+        paper_bgcolor="white", plot_bgcolor="white",
+        xaxis=dict(title="Residue index", automargin=True),
+        yaxis=dict(title="Error (1 − lDDT) / local variance",
+                   automargin=True),
+        yaxis2=dict(
+            title="Cα error / RMSF (Å)", overlaying="y", side="right",
+            showgrid=False, automargin=True,
+        ),
+        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.22),
+    )
+    presets: dict[str, list[int]] = {}
+    truth_groups = {"truth", "truth_secondary"}
+    present = {item["group"] for item in meta}
+    groups: list[tuple[str, set[str], str | None]] = [
+        ("Truth + Deep Ensemble",
+         truth_groups | {"pred_deep_ensemble"}, "pred_deep_ensemble"),
+        ("Truth + Single-Model",
+         truth_groups | {"pred_single_model"}, "pred_single_model"),
+        ("Truth + MC Dropout",
+         truth_groups | {"pred_mc_dropout"}, "pred_mc_dropout"),
+        ("pLDDT Calibration", truth_groups | {"plddt"}, "plddt"),
+        ("NMR Flexibility",
+         truth_groups | {"nmr", "nmr_secondary", "pred_deep_ensemble"},
+         "nmr"),
+        ("All methods", present, None),
+    ]
+    for label, wanted, required in groups:
+        if required is not None and required not in present:
+            continue
+        indices = [
+            idx for idx, item in enumerate(meta)
+            if item["group"] in wanted
+        ]
+        if indices:
+            presets[label] = indices
+    state = {
+        "trace_count": len(traces),
+        "presets": presets,
+        "preset_order": list(presets),
+        "all_groups": [item["group"] for item in meta],
+    }
+    return fig, state
+
+
+# ---------------------------------------------------------------------------
+# HTML assembly
+# ---------------------------------------------------------------------------
+
+
+def _summary_rows(case: CaseData) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for key in METHOD_ORDER:
+        view = case.methods.get(key)
+        if view is None:
+            continue
+        summary = view.summary
+        rows.append([
+            view.label,
+            f"{fmt(summary.get('tm_mean'), 3)} / "
+            f"{fmt(summary.get('tm_medoid'), 3)} / "
+            f"{fmt(summary.get('tm_oracle'), 3)}",
+            fmt(summary.get("hard_lddt"), 3),
+            f"{fmt(summary.get('global_epi'), 3)} / "
+            f"{fmt(summary.get('global_ale'), 3)} / "
+            f"{fmt(summary.get('epi_share_pct'), 1)}%",
+            f"{fmt(summary.get('local_epi'), 3)} / "
+            f"{fmt(summary.get('local_ale'), 3)}",
+            "—",
+            fmt(summary.get("within_rho"), 3),
+        ])
+    if case.plddt_summary:
+        for head, label in (("sf1", "pLDDT SF1"), ("sf2", "pLDDT SF2")):
+            if f"{head}_mean" not in case.plddt_summary:
+                continue
+            rows.append([
+                label,
+                "— / — / —",
+                "—",
+                "— / — / —",
+                "— / —",
+                fmt(case.plddt_summary.get(f"{head}_mean"), 3),
+                fmt(case.plddt_summary.get(f"{head}_rho"), 3),
+            ])
+    return rows
+
+
+def _metadata_html(case: CaseData) -> str:
+    main_view = next(
+        (case.methods[key] for key in METHOD_ORDER
+         if key in case.methods), None)
+    tm_mean = (
+        main_view.summary.get("tm_mean") if main_view is not None
+        else float("nan")
+    )
+    hard_lddt = (
+        main_view.summary.get("hard_lddt") if main_view is not None
+        else float("nan")
+    )
+    rg_over = _geometry_rg_over_l13(case.truth)
+    badges = [
+        f"ID <b>{case.protein}</b>",
+        f"Chain <b>{case.chain or '—'}</b>",
+        f"L = <b>{case.length}</b>",
+    ]
+    if case.split:
+        badges.append(f"Split/rung <b>{case.split}</b>")
+    if np.isfinite(rg_over):
+        badges.append(f"Rg/L^(1/3) = <b>{rg_over:.2f} Å</b>")
+    if np.isfinite(hard_lddt):
+        badges.append(f"True Hard lDDT = <b>{hard_lddt:.3f}</b>")
+    if np.isfinite(tm_mean):
+        badges.append(f"TM Mean = <b>{tm_mean:.3f}</b>")
+    return (
+        '<p style="margin:4px 0 12px">'
+        + "".join(f'<span class="badge">{item}</span>' for item in badges)
+        + "</p>"
+    )
+
+
+def _viewer_script(
+    three_d_state: Mapping[str, Any],
+    one_d_state: Mapping[str, Any],
+) -> str:
+    safe_state = json.dumps(
+        {"threeD": three_d_state, "oneD": one_d_state}
+    ).replace("</", "<\\/")
+    return (
+        "<script>\n"
+        f"const CASE_STATE = {safe_state};\n"
+        "(function () {\n"
+        "  function apply3d() {\n"
+        "    var gd = document.getElementById('fig-case-3d');\n"
+        "    if (!gd || !window.Plotly) { return; }\n"
+        "    var methodSelect = document.getElementById('method-select');\n"
+        "    var colorSelect = document.getElementById('color-select');\n"
+        "    var truthBox = document.getElementById('truth-toggle');\n"
+        "    var method = methodSelect ? methodSelect.value :\n"
+        "      CASE_STATE.threeD.method_order[0];\n"
+        "    var info = CASE_STATE.threeD.methods[method];\n"
+        "    if (!info) { return; }\n"
+        "    var color = colorSelect ? colorSelect.value : info.default_color;\n"
+        "    if (!(color in info.color_traces)) { color = info.default_color; }\n"
+        "    var visible = new Array(CASE_STATE.threeD.trace_count).fill(false);\n"
+        "    info.backbone_traces.forEach(function (idx) { visible[idx] = true; });\n"
+        "    if (info.color_traces[color] !== undefined) {\n"
+        "      visible[info.color_traces[color]] = true;\n"
+        "    }\n"
+        "    if (truthBox && truthBox.checked &&\n"
+        "        CASE_STATE.threeD.gt_trace >= 0) {\n"
+        "      visible[CASE_STATE.threeD.gt_trace] = true;\n"
+        "    }\n"
+        "    window.Plotly.restyle(gd, {visible: visible});\n"
+        "  }\n"
+        "  function syncColorOptions() {\n"
+        "    var methodSelect = document.getElementById('method-select');\n"
+        "    var colorSelect = document.getElementById('color-select');\n"
+        "    if (!methodSelect || !colorSelect) { return; }\n"
+        "    var method = methodSelect.value;\n"
+        "    var info = CASE_STATE.threeD.methods[method];\n"
+        "    if (!info) { return; }\n"
+        "    var previous = colorSelect.value;\n"
+        "    colorSelect.innerHTML = '';\n"
+        "    info.colors.forEach(function (pair) {\n"
+        "      var opt = document.createElement('option');\n"
+        "      opt.value = pair[0];\n"
+        "      opt.textContent = pair[1];\n"
+        "      colorSelect.appendChild(opt);\n"
+        "    });\n"
+        "    if (info.color_traces[previous] !== undefined) {\n"
+        "      colorSelect.value = previous;\n"
+        "    } else {\n"
+        "      colorSelect.value = info.default_color;\n"
+        "    }\n"
+        "  }\n"
+        "  function apply1d() {\n"
+        "    var gd = document.getElementById('fig-case-1d');\n"
+        "    if (!gd || !window.Plotly) { return; }\n"
+        "    var presetSelect = document.getElementById('preset-select');\n"
+        "    if (!presetSelect) { return; }\n"
+        "    var indices = CASE_STATE.oneD.presets[presetSelect.value] || [];\n"
+        "    var visible = new Array(CASE_STATE.oneD.trace_count).fill(false);\n"
+        "    indices.forEach(function (idx) { visible[idx] = true; });\n"
+        "    window.Plotly.restyle(gd, {visible: visible});\n"
+        "  }\n"
+        "  function init() {\n"
+        "    var methodSelect = document.getElementById('method-select');\n"
+        "    var colorSelect = document.getElementById('color-select');\n"
+        "    var truthBox = document.getElementById('truth-toggle');\n"
+        "    var presetSelect = document.getElementById('preset-select');\n"
+        "    if (presetSelect && CASE_STATE.oneD.preset_order.length) {\n"
+        "      presetSelect.innerHTML = '';\n"
+        "      CASE_STATE.oneD.preset_order.forEach(function (name) {\n"
+        "        var opt = document.createElement('option');\n"
+        "        opt.value = name; opt.textContent = name;\n"
+        "        presetSelect.appendChild(opt);\n"
+        "      });\n"
+        "      presetSelect.value = CASE_STATE.oneD.preset_order[0];\n"
+        "    }\n"
+        "    if (methodSelect) {\n"
+        "      methodSelect.addEventListener('change', function () {\n"
+        "        syncColorOptions(); apply3d();\n"
+        "      });\n"
+        "    }\n"
+        "    if (colorSelect) {\n"
+        "      colorSelect.addEventListener('change', apply3d);\n"
+        "    }\n"
+        "    if (truthBox) { truthBox.addEventListener('change', apply3d); }\n"
+        "    if (presetSelect) {\n"
+        "      presetSelect.addEventListener('change', apply1d);\n"
+        "    }\n"
+        "    syncColorOptions();\n"
+        "    apply3d();\n"
+        "    apply1d();\n"
+        "  }\n"
+        "  window.addEventListener('load', init);\n"
+        "})();\n"
+        "</script>"
+    )
+
+
+def render_case_html(
+    case: CaseData,
+    *,
+    plotly_js_src: str | bool | None = None,
+    title: str | None = None,
+    back_link: tuple[str, str] | None = None,
+) -> str:
+    """Render the standalone case-study HTML page."""
+    fig3d, state3d = _render_3d_figure(case)
+    fig1d, state1d = _render_1d_figure(case)
+    summary_table = render_summary_table(
+        "Per-Method Case Summary",
+        [
+            "Method",
+            "TM Mean / Medoid / Oracle",
+            "Hard lDDT",
+            "Global Epi / Ale / Share (%)",
+            "Local Epi / Ale",
+            "Mean pLDDT",
+            "Within-Chain ρ",
+        ],
+        _summary_rows(case),
+        note=(
+            "ρ is the within-chain Spearman correlation between the "
+            "primary uncertainty predictor (local epistemic; local "
+            "aleatoric for Single-Model) and per-residue 1 − Hard lDDT "
+            "(or experimental NMR local variance when no ground truth "
+            "exists).  pLDDT rows use 1 − pLDDT."),
+    )
+    method_options = "".join(
+        f'<option value="{key}">{state3d["methods"][key]["label"]}'
+        "</option>"
+        for key in state3d["method_order"]
+    )
+    default_method = state3d["method_order"][0]
+    color_options = "".join(
+        f'<option value="{key}">{label}</option>'
+        for key, label in state3d["methods"][default_method]["colors"]
+    )
+    truth_checked = " checked" if state3d["gt_trace"] >= 0 else ""
+    truth_disabled = "" if state3d["gt_trace"] >= 0 else " disabled"
+    preset_options = "".join(
+        f'<option value="{name}">{name}</option>'
+        for name in state1d["preset_order"]
+    )
+    controls_3d = (
+        '<div class="card"><h3>Interactive 3D Ensemble Superposition</h3>'
+        '<div class="controls">'
+        '<div class="control"><label for="method-select">Ensemble source'
+        f'</label><select id="method-select">{method_options}</select></div>'
+        '<div class="control"><label for="color-select">Backbone coloring'
+        f'</label><select id="color-select">{color_options}</select></div>'
+        '<div class="control"><label><input type="checkbox" '
+        f'id="truth-toggle"{truth_checked}{truth_disabled}> '
+        "Show ground truth</label></div>"
+        "</div></div>"
+    )
+    controls_1d = (
+        '<div class="card"><h3>Synchronized 1D Per-Residue Diagnostic</h3>'
+        '<div class="controls">'
+        '<div class="control"><label for="preset-select">Trace preset'
+        f'</label><select id="preset-select">{preset_options}</select>'
+        "</div></div></div>"
+    )
+    card_3d = figure_card(
+        fig3d, div_id="fig-case-3d",
+        note=(
+            "Overlay of Kabsch-aligned medoid backbones and a "
+            "deterministic subsample of trajectory backbones.  Use the "
+            "controls above to switch method, per-residue coloring, or "
+            "ground-truth visibility.  Modebar PNG export is 3× scale; "
+            "use the SVG button for vector export."),
+    )
+    card_1d = figure_card(
+        fig1d, div_id="fig-case-1d",
+        note=(
+            "Residue-index synchronized ground-truth error or "
+            "experimental NMR flexibility versus predicted local "
+            "uncertainties."),
+    )
+    title_text = title or f"{case.protein} · Chain {case.chain}"
+    method_names = ", ".join(
+        str(state3d["methods"][key]["label"])
+        for key in state3d["method_order"]
+    )
+    subtitle = (
+        f"Case study · L = {case.length}"
+        + (f" · split = {case.split}" if case.split else "")
+        + f" · methods: {method_names}"
+    )
+    body = [
+        _metadata_html(case),
+        summary_table,
+        controls_3d,
+        card_3d,
+        controls_1d,
+        card_1d,
+        _viewer_script(state3d, state1d),
+    ]
+    return render_html_page(
+        title_text,
+        subtitle,
+        body,
+        plotly_js_src=plotly_js_src,
+        back_link=back_link,
+    )
+
+
+def build_protein_case(
+    protein: str,
+    *,
+    out_path: Path | str,
+    deep_ensemble: Path | str | None = None,
+    single_model: Path | str | None = None,
+    mc_dropout: Path | str | None = None,
+    plddt: Path | str | None = None,
+    nmr: Path | str | None = None,
+    chain: str | None = None,
+    split: str | None = None,
+    title: str | None = None,
+    plotly_js: str = "directory",
+    back_link: tuple[str, str] | None = None,
+) -> Path:
+    """Load case data, render the HTML page and write it to ``out_path``."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    case = load_case_data(
+        protein,
+        chain=chain,
+        deep_ensemble=deep_ensemble,
+        single_model=single_model,
+        mc_dropout=mc_dropout,
+        plddt=plddt,
+        nmr=nmr,
+        split=split,
+    )
+    js_src = resolve_plotlyjs(out_path.parent, plotly_js, depth=0)
+    page = render_case_html(
+        case, plotly_js_src=js_src, title=title, back_link=back_link)
+    out_path.write_text(page, encoding="utf-8")
+    return out_path
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protein", required=True)
+    parser.add_argument("--chain", default=None)
+    parser.add_argument("--split", default=None)
+    parser.add_argument("--deep-ensemble", type=Path, default=None)
+    parser.add_argument("--single-model", type=Path, default=None)
+    parser.add_argument("--mc-dropout", type=Path, default=None)
+    parser.add_argument("--plddt", type=Path, default=None)
+    parser.add_argument("--nmr", type=Path, default=None)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--title", default=None)
+    parser.add_argument(
+        "--plotly-js", default="directory",
+        choices=["directory", "cdn", "inline"])
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _build_parser().parse_args(
+        list(argv) if argv is not None else None)
+    path = build_protein_case(
+        args.protein,
+        out_path=args.out,
+        deep_ensemble=args.deep_ensemble,
+        single_model=args.single_model,
+        mc_dropout=args.mc_dropout,
+        plddt=args.plddt,
+        nmr=args.nmr,
+        chain=args.chain,
+        split=args.split,
+        title=args.title,
+        plotly_js=args.plotly_js,
+    )
+    print(f"[VIEWER] wrote {path}")
+
+
+if __name__ == "__main__":
+    main()

@@ -43,6 +43,13 @@ from .schema import (
     read_summary_json,
 )
 from .uncertainty import decompose_uncertainty
+from .utils import compact_curve as _compact_curve
+from .utils import discover_archives as _discover_archives
+from .utils import json_safe as _json_safe
+from .utils import local_neighbor_mean as _local_neighbor_mean
+from .utils import pairwise_distances as _pairwise_distances
+from .utils import rank_ascending as _rank_ascending
+from .utils import utcnow as _utcnow
 
 METHOD_KEYS: tuple[str, ...] = (
     "deep_ensemble",
@@ -64,24 +71,6 @@ BOOTSTRAP_METRICS: tuple[str, ...] = (
     "auroc_res_lddt60",
     "local_nll",
 )
-
-
-def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, (np.floating, np.integer)):
-        return value.item()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
 
 
 @dataclass
@@ -110,45 +99,6 @@ class MethodEval:
 # ---------------------------------------------------------------------------
 # Archive discovery and loading
 # ---------------------------------------------------------------------------
-
-
-def _discover_archives(directory: Path) -> list[Path]:
-    directory = Path(directory)
-    found = sorted(
-        directory.glob("model_*/samples.npz"),
-        key=lambda p: p.parent.name)
-    if found:
-        return found
-    single = directory / "samples.npz"
-    return [single] if single.is_file() else []
-
-
-def _pairwise_distances(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float64)
-    if x.ndim == 2:
-        x = x[None]
-    sq = np.einsum("...i,...i->...", x, x)
-    d2 = sq[..., :, None] + sq[..., None, :] - 2.0 * np.einsum(
-        "...ij,...kj->...ik", x, x)
-    d2 = np.maximum(d2, 0.0)
-    d = np.sqrt(d2)
-    return d
-
-
-def _local_neighbor_mean(
-    matrix: np.ndarray, mean_distance: np.ndarray, cutoff: float
-) -> np.ndarray:
-    length = matrix.shape[0]
-    neighbours = (mean_distance <= float(cutoff)) & ~np.eye(
-        length, dtype=bool)
-    counts = neighbours.sum(axis=1)
-    sums = (matrix * neighbours).sum(axis=1)
-    return np.divide(
-        sums,
-        counts,
-        out=np.full(length, np.nan, dtype=np.float64),
-        where=counts > 0,
-    )
 
 
 def _load_archive_set(
@@ -535,21 +485,6 @@ def load_plddt_methods(
 # ---------------------------------------------------------------------------
 
 
-def _compact_curve(
-    coverage: np.ndarray, risk: np.ndarray, *, max_points: int = 80
-) -> dict[str, list[float]]:
-    cov = np.asarray(coverage, dtype=np.float64)
-    val = np.asarray(risk, dtype=np.float64)
-    if cov.size == 0 or val.size == 0:
-        return {"coverage": [], "risk": []}
-    count = min(int(cov.size), int(max_points), 2)
-    idx = np.unique(np.linspace(0, cov.size - 1, count).astype(int))
-    return {
-        "coverage": cov[idx].tolist(),
-        "risk": val[idx].tolist(),
-    }
-
-
 def _roc_curve(
     scores: Any, labels: Any, *, max_points: int = 100
 ) -> dict[str, Any]:
@@ -928,18 +863,6 @@ def paired_bootstrap(
 # ---------------------------------------------------------------------------
 # Extended-chain failure rows
 # ---------------------------------------------------------------------------
-
-
-def _rank_ascending(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
-    finite = np.isfinite(arr)
-    ranks = np.full(arr.shape, np.nan, dtype=np.float64)
-    if finite.any():
-        order = np.argsort(arr[finite], kind="mergesort")
-        r = np.empty(int(finite.sum()), dtype=np.float64)
-        r[order] = np.arange(int(finite.sum()), dtype=np.float64)
-        ranks[finite] = r
-    return ranks
 
 
 def build_failure_rows(
@@ -1425,8 +1348,7 @@ def run_single_model_baseline(
             num_samples=int(num_samples), sampler=sampler, tau=float(tau),
             eta=float(eta), sample_steps=int(sample_steps),
             max_proteins=max_proteins, output_dir=str(out_dir),
-            save_samples=True, visualize_proteins=0, seed=int(seed),
-            report=False, batch_size=int(batch_size))
+            save_samples=True, seed=int(seed), batch_size=int(batch_size))
     finally:
         np.random.set_state(np_state)
         torch.random.set_rng_state(torch_state)

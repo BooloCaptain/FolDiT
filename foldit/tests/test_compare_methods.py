@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import html
 import json
-import re
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +15,6 @@ from foldit.compare_methods import (
     load_plddt_diagnostics_summary,
     paired_bootstrap,
 )
-from foldit.study_report import build_baselines_section, build_study_report
 
 IDS = [
     "3g2b-1.pickle", "7vz2-1.pickle", "prot2-1.pickle",
@@ -335,11 +332,6 @@ def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
         sf1["protein_e_aurc"] - sf2["protein_e_aurc"], atol=1e-9)
 
 
-def _visible_text(page: str) -> str:
-    return re.sub(
-        r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", page)))
-
-
 def _write_plddt_diag_sources(diag: Path) -> None:
     diag.mkdir(parents=True, exist_ok=True)
     (diag / "inquiry1_shift_ladder_plddt.json").write_text(json.dumps({
@@ -447,64 +439,6 @@ def test_build_plddt_diagnostics_summary_artifact(
     assert summary["sf2_ablations"]["valid_k25_metrics"][
         "sf2_flow_only"]["protein_rho"] == 0.333
     assert load_plddt_diagnostics_summary(baselines) == summary
-
-
-def test_study_report_renders_baselines_section(tmp_path: Path) -> None:
-    deep, single, mc, plddt = _write_all(tmp_path)
-    out = tmp_path / "baselines"
-    compare_methods(deep, single, mc, plddt, out, n_boot=20, seed=42)
-    _write_plddt_diag_sources(out / "plddt_diagnostics")
-    build_plddt_diagnostics_summary(out / "plddt_diagnostics")
-    section = build_baselines_section(out)
-    assert "Four-Way UQ Baselines" in section.headline_html
-    assert section.headline_html.count("Plotly.newPlot") == 3
-    assert "pLDDT SF1" in section.headline_html
-    assert "pLDDT SF2" in section.headline_html
-    assert "3g2b-1" in section.headline_html
-    assert "7vz2-1" in section.headline_html
-    assert "clamp" not in section.headline_html.lower()
-    section_visible = _visible_text(section.headline_html)
-    assert "pLDDT Diagnostics" in section_visible
-    assert "cross-member latent mismatch" in section_visible
-    assert "sf2_flow_only" in section_visible
-    # Render the full study page with --shift-dir and --baselines-dir.
-    from test_shift_ladder import _make_shift_dir
-    from test_study_report import _make_study_condition
-
-    study_root = tmp_path / "study"
-    _make_study_condition(
-        study_root, "sde_tau0.01", "sde", 0.01, seed=2)
-    shift = _make_shift_dir(tmp_path)
-    report_out = tmp_path / "report"
-    outputs = build_study_report(
-        study_root=study_root, out_dir=report_out,
-        cold_ref="sde:0.01", conditions=["sde:0.01"],
-        shift_dir=shift, baselines_dir=out)
-    text = outputs["report"].read_text(encoding="utf-8")
-    visible = _visible_text(text)
-    assert "Four-Way UQ Baselines" in text
-    assert "Baselines — Selective Prediction" in text
-    assert "Baselines — Failure Detection" in text
-    assert "Baselines — Deep Ensemble Reranking" in text
-    assert "fig-baselines-selective" in text
-    assert "fig-baselines-failure" in text
-    assert "fig-baselines-rerank" in text
-    assert "pLDDT SF1" in visible
-    assert "pLDDT SF2" in visible
-    assert "pLDDT Shift Calibration" in visible
-    assert "pLDDT Diagnostics" in visible
-    assert "cross-member latent mismatch" in visible
-    assert "sf2_flow_only" in visible
-    assert "0.998" in visible and "0.615" in visible
-    assert "+0.008 / 0.009" in visible
-    assert "+0.111 / 0.111" in visible
-    assert text.count("Plotly.newPlot") >= 9
-    # Deterministic regeneration.
-    outputs2 = build_study_report(
-        study_root=study_root, out_dir=tmp_path / "report2",
-        cold_ref="sde:0.01", conditions=["sde:0.01"],
-        shift_dir=shift, baselines_dir=out)
-    assert outputs["report"].read_text() == outputs2["report"].read_text()
 
 
 def test_load_distance_method_computes_nll_and_unbiased_fields(

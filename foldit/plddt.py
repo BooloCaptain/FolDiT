@@ -26,7 +26,6 @@ import json
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +35,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .metrics import per_residue_lddt_hard, spearman
+from .utils import read_json as _read_json
+from .utils import utcnow as _utcnow
+from .utils import write_json as _write_json
 
 N_PLDDT_BINS = 50
 N_DIST_BINS = 39
@@ -57,10 +59,6 @@ INTERNAL_VAL_SIZE = 400
 MIN_LEN = 30
 MAX_LEN = 128
 MAX_MISSING_FRAC = 0.10
-
-
-def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -711,16 +709,6 @@ def select_cohort_records(
 # ---------------------------------------------------------------------------
 # Rollout cache (train-only, K=1 rollouts + t=1 trunk latents)
 # ---------------------------------------------------------------------------
-
-
-def _read_json(path: Path | str) -> dict[str, Any]:
-    with open(path) as fh:
-        return json.load(fh)
-
-
-def _write_json(path: Path | str, payload: Mapping[str, Any]) -> None:
-    with open(path, "w") as fh:
-        json.dump(payload, fh, indent=2)
 
 
 def _sidecar_coords_mask(

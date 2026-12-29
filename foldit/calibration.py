@@ -1,12 +1,10 @@
-"""Ground-truth-paired UQ calibration report and M-scaling ablation.
+"""Ground-truth-paired UQ calibration and M-scaling ablation (JSON/CSV only).
 
 Method-agnostic by construction: it consumes ``model_XX/samples.npz``
 archives (legacy or canonical keys, see :mod:`foldit.schema`), computes the
 uncertainty decomposition with :func:`foldit.uncertainty.decompose_uncertainty`
-and pairs it with ground-truth errors.  A method-agnostic intermediate
-schema (:class:`CalibrationDataset` / :class:`ProteinCalibrationRecord`)
-means future MC-Dropout, frozen-trunk pLDDT or tau-sweep archives plug in
-without touching any statistic below.
+and pairs it with ground-truth errors.  This module belongs to the compute
+layer and never writes HTML.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import csv
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +36,12 @@ from .metrics import (
 )
 from .schema import load_samples_archive, off_diagonal_upper_mean, read_summary_json
 from .uncertainty import decompose_uncertainty
+from .utils import compact_curve as _compact_curve
+from .utils import discover_archives as _discover_archives
+from .utils import local_neighbor_mean as _local_neighbor_mean
+from .utils import nanmean as _nanmean
+from .utils import utcnow as _utcnow
+from .utils import write_json
 
 PROTEIN_PREDICTORS = (
     "global_epistemic",
@@ -114,12 +117,6 @@ class CalibrationDataset:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _nanmean(values: Any) -> float:
-    arr = np.asarray(values, dtype=np.float64)
-    finite = arr[np.isfinite(arr)]
-    return float(finite.mean()) if finite.size else float("nan")
-
-
 def _ci(values: Sequence[float], alpha: float = 0.05) -> list[float]:
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -129,37 +126,6 @@ def _ci(values: Sequence[float], alpha: float = 0.05) -> list[float]:
         float(np.percentile(arr, 100.0 * alpha / 2.0)),
         float(np.percentile(arr, 100.0 * (1.0 - alpha / 2.0))),
     ]
-
-
-def _rank_fraction(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
-    out = np.full(arr.shape, np.nan, dtype=np.float64)
-    keep = np.isfinite(arr)
-    n = int(keep.sum())
-    if n == 0:
-        return out
-    order = np.argsort(arr[keep], kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = np.arange(n, dtype=np.float64)
-    out[keep] = ranks / max(n - 1, 1)
-    return out
-
-
-def _local_neighbor_mean(
-    matrix: np.ndarray, mean_distance: np.ndarray, cutoff: float
-) -> np.ndarray:
-    """Row-average ``matrix`` over same-model neighbours within cutoff."""
-    length = matrix.shape[0]
-    neighbours = (mean_distance <= float(cutoff)) & ~np.eye(
-        length, dtype=bool)
-    counts = neighbours.sum(axis=1)
-    sums = (matrix * neighbours).sum(axis=1)
-    return np.divide(
-        sums,
-        counts,
-        out=np.full(length, np.nan, dtype=np.float64),
-        where=counts > 0,
-    )
 
 
 def _mean_ci(
@@ -458,22 +424,6 @@ def _protein_corr_stats(
     return out
 
 
-def _compact_curve(
-    coverage: np.ndarray, risk: np.ndarray, *, max_points: int = 80
-) -> dict[str, list[float]]:
-    """Downsample a risk-coverage curve for compact JSON storage."""
-    cov = np.asarray(coverage, dtype=np.float64)
-    val = np.asarray(risk, dtype=np.float64)
-    if cov.size == 0 or val.size == 0:
-        return {"coverage": [], "risk": []}
-    count = min(int(cov.size), max(int(max_points), 2))
-    idx = np.unique(np.linspace(0, cov.size - 1, count).astype(int))
-    return {
-        "coverage": cov[idx].tolist(),
-        "risk": val[idx].tolist(),
-    }
-
-
 def _selective_core(uncertainties: np.ndarray, risks: np.ndarray) -> dict[str, Any]:
     curve = risk_coverage_curve(uncertainties, risks)
     at = dict(curve["risk_at_coverage"])
@@ -606,75 +556,6 @@ def _auroc_block(
     return out
 
 
-def _select_examples(
-    records: Sequence[ProteinCalibrationRecord],
-    examples: int,
-    seed: int,
-) -> list[tuple[str, int]]:
-    if examples <= 0 or not records:
-        return []
-    n = len(records)
-    tm = np.array([r.scalars["tm_mean"] for r in records])
-    mir = np.array([r.scalars["tm_mirror_inv_mean"] for r in records])
-    epi = np.array([r.scalars["global_epistemic"] for r in records])
-    ale_local = np.array(
-        [r.scalars["local_aleatoric_mean"] for r in records])
-    flips = np.array(
-        [r.scalars["prot_mirror_flip_rate"] for r in records])
-    r_err = _rank_fraction(1.0 - tm)
-    r_epi = _rank_fraction(epi)
-    r_err_mir = _rank_fraction(1.0 - mir)
-    r_ale = _rank_fraction(ale_local)
-    r_flips = _rank_fraction(flips)
-
-    def clean(values: np.ndarray) -> np.ndarray:
-        return np.where(np.isfinite(values), values, 0.0)
-
-    archetypes = (
-        ("well_calibrated_confident", clean((1.0 - r_err) + (1.0 - r_epi))),
-        ("well_calibrated_uncertain", clean(r_err + r_epi)),
-        ("overconfident_failure",
-         clean(r_err_mir + (1.0 - r_epi))),
-        ("underconfident_conservative",
-         clean((1.0 - r_err) + r_epi)),
-        ("high_aleatoric_flexible", clean(r_ale)),
-        ("mirror_flip_case", clean(r_flips)),
-    )
-    chosen: list[tuple[str, int]] = []
-    used: set[int] = set()
-    for archetype, score in archetypes:
-        if len(chosen) >= examples:
-            break
-        order = np.argsort(-score)
-        pick = None
-        for idx in order:
-            if int(idx) not in used:
-                pick = int(idx)
-                break
-        if pick is None:
-            pick = int(order[0])
-        used.add(pick)
-        chosen.append((archetype, pick))
-    if len(chosen) < examples:
-        from .visualize import select_indices
-
-        for idx in select_indices(n, examples):
-            if len(chosen) >= examples:
-                break
-            if int(idx) not in used:
-                used.add(int(idx))
-                chosen.append(("evenly_spaced", int(idx)))
-    return chosen
-
-
-def _json_default(value: Any):
-    if isinstance(value, (np.floating, np.integer)):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON")
-
-
 def run_calibration(
     archives: Sequence[Path | str],
     out_dir: Path | str,
@@ -686,12 +567,9 @@ def run_calibration(
     m_repeats: int = 20,
     n_boot: int = 1000,
     seed: int = 42,
-    examples: int = 6,
-    plotly_js: str = "directory",
     manifest_meta: Sequence[Mapping[str, Any]] | None = None,
-    include_full_tables: bool = False,
 ) -> Path:
-    """Run the full calibration analysis and write all report artifacts."""
+    """Run calibration analysis and write JSON/CSV artifacts only."""
     archives = [Path(path) for path in archives]
     loaded = [
         load_samples_archive(
@@ -1555,108 +1433,6 @@ def run_calibration(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    examples_dir = out_dir / "examples"
-    selected = _select_examples(records, int(examples), seed)
-    example_records: list[dict[str, Any]] = []
-    links: dict[int, str] = {}
-    from .visualize import write_calibration_protein_html
-    from .reporting import archetype_label
-
-    for e_idx, (archetype, pos) in enumerate(selected):
-        record = records[pos]
-        original = int(record.index)
-        valid = reference["valid"][original]
-        coords_stack = np.stack([
-            loaded[m]["coords"][original][:, valid].astype(np.float64)
-            for m in range(M)
-        ])
-        medoids = [
-            int(loaded[m]["medoid"][original]) for m in range(M)
-        ]
-        candidates = np.stack([
-            coords_stack[m][medoids[m]] for m in range(M)
-        ])
-        pair_tm = pairwise_tm(candidates)
-        best = int(np.argmax(pair_tm.sum(axis=1)))
-        true_valid = reference["true"][original][valid]
-        per_residue = {
-            "indices": record.residue_indices,
-            "xyz": record.xyz,
-            "error_lddt": record.residue_errors["res_err_lddt_hard"],
-            "error_ca": record.residue_errors["res_err_ca_angstrom"],
-            "local_epistemic": record.residue_predictors["local_epistemic"],
-            "local_aleatoric": record.residue_predictors["local_aleatoric"],
-            "local_total": record.residue_predictors["local_total"],
-            "member_medoids": candidates,
-            "all_draws": coords_stack.reshape(
-                -1, int(valid.sum()), 3),
-            "ens_medoid_index": best,
-            "true_coords": true_valid,
-        }
-        protein_scalars = dict(record.scalars)
-        protein_scalars.update({
-            "archetype": archetype,
-            "id": record.protein_id,
-            "chain": record.chain,
-            "length": float(record.length),
-            "estimator": estimator,
-        })
-        stem = Path(record.protein_id).stem
-        name = f"{e_idx:02d}_{archetype}_{stem}_{record.chain}.html"
-        estimator_label = (
-            "Unbiased" if estimator == "unbiased" else "Plug-in")
-        write_calibration_protein_html(
-            examples_dir / name,
-            protein=protein_scalars,
-            per_residue=per_residue,
-            title=(f"{stem} · Chain {record.chain} "
-                   f"(L = {int(record.length)})"),
-            subtitle=(f"Archetype: {archetype_label(archetype)} · "
-                      f"M={M}, K={K} · {estimator_label} estimator"),
-            plotly_js=plotly_js,
-            js_dir=out_dir,
-            js_depth=1,
-            back_link=(
-                "../calibration_report.html", "Back to calibration report"),
-        )
-        links[pos] = f"examples/{name}"
-        entry: dict[str, Any] = {
-            "archetype": archetype,
-            "index": int(record.index),
-            "id": record.protein_id,
-            "chain": record.chain,
-            "length": int(record.length),
-            "href": f"examples/{name}",
-        }
-        for key in (
-            "tm_mean",
-            "tm_ens_medoid",
-            "tm_mirror_inv_mean",
-            "lddt_ca_hard_mean",
-            "lddt_ca_smooth_medoid",
-            "rmsd_angstrom",
-            "prot_mirror_flip_rate_pct",
-            "global_epistemic_unbiased",
-            "global_epistemic_plugin",
-            "global_aleatoric_unbiased",
-            "global_aleatoric_plugin",
-            "global_total_unbiased",
-            "global_total_plugin",
-            "local_epistemic_unbiased",
-            "local_epistemic_plugin",
-            "local_aleatoric_unbiased",
-            "local_aleatoric_plugin",
-            "local_total_unbiased",
-            "local_total_plugin",
-            "epistemic_fraction_global_unbiased_pct",
-            "within_spearman_epistemic_lddt",
-            "within_pearson_epistemic_lddt",
-            "within_spearman_epistemic_ca",
-            "within_pearson_epistemic_ca",
-        ):
-            entry[key] = record.scalars.get(key)
-        example_records.append(entry)
-
     per_protein_rows = []
     for pos, record in enumerate(records):
         row = dict(record.scalars)
@@ -1684,8 +1460,7 @@ def run_calibration(
         metadata_source = read_summary_json(summary_path)
     summary = {
         "format": "foldit-calibration-report-v1",
-        "created_at": datetime.now(timezone.utc).isoformat(
-            timespec="seconds"),
+        "created_at": _utcnow(),
         "M": M,
         "K": K,
         "N": len(records),
@@ -1709,7 +1484,6 @@ def run_calibration(
         "ablation": ablation_rows,
         "pairwise_nll": nll_block,
         "single_model_baseline": single_model_block,
-        "examples": example_records,
         "source_archives": [str(path) for path in archives],
         "metadata": {
             "member_summary": metadata_source,
@@ -1717,38 +1491,11 @@ def run_calibration(
         },
     }
     summary_path_out = out_dir / "calibration_summary.json"
-    with open(summary_path_out, "w") as fh:
-        json.dump(summary, fh, indent=2, default=_json_default)
-
-    from .visualize import write_calibration_report
-
-    report_path = write_calibration_report(
-        out_dir,
-        summary=summary,
-        per_protein=per_protein_rows,
-        links=links,
-        title="Calibration Report",
-        plotly_js=plotly_js,
-        include_full_tables=include_full_tables,
-    )
+    write_json(summary_path_out, summary)
     print(
-        f"Saved calibration report for {len(records)} proteins "
+        f"Saved calibration summary for {len(records)} proteins "
         f"(M={M}, K={K}) to {out_dir}")
-    return report_path
-
-
-def _discover_archives(directory: Path) -> list[Path]:
-    directory = Path(directory)
-    candidates = []
-    for model_dir in sorted(directory.glob("model_*")):
-        path = model_dir / "samples.npz"
-        if path.is_file():
-            candidates.append(path)
-    if not candidates:
-        single = directory / "samples.npz"
-        if single.is_file():
-            candidates.append(single)
-    return candidates
+    return summary_path_out
 
 
 def main() -> None:
@@ -1767,12 +1514,6 @@ def main() -> None:
     parser.add_argument("--m-repeats", type=int, default=20)
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--examples", type=int, default=6)
-    parser.add_argument("--plotly-js", default="directory",
-                        choices=["directory", "cdn", "inline"])
-    parser.add_argument(
-        "--include-full-tables", action="store_true", default=False,
-        help="include full 174-row HTML tables (default: raw-data links)")
     args = parser.parse_args()
     archives = args.archives
     if archives is None:
@@ -1796,10 +1537,7 @@ def main() -> None:
         m_repeats=args.m_repeats,
         n_boot=args.n_boot,
         seed=args.seed,
-        examples=args.examples,
-        plotly_js=args.plotly_js,
         manifest_meta=manifest_meta,
-        include_full_tables=args.include_full_tables,
     )
 
 

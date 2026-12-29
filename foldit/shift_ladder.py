@@ -29,7 +29,7 @@ Two CLI modes share the same helpers:
 * ``run``    - resumable GPU execution of rung construction, embeddings
                and evaluations (``foldit.ensemble`` + ``foldit.calibration``).
 * ``report`` - pure-CPU regeneration of ``shift_ladder_summary.json/.csv``,
-               ``sumo1_flexibility.json`` and ``sumo1_3d.html``.
+               ``sumo1_flexibility.json`` and summary CSV/JSON.
 
 The held-out ``test`` split is never read, embedded, cached or evaluated.
 """
@@ -48,7 +48,6 @@ import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +62,12 @@ from .metrics import (
     spearman,
 )
 from .uncertainty import decompose_uncertainty
+from .utils import json_safe as _json_safe
+from .utils import nanmean as _nanmean
+from .utils import nanmedian as _nanmedian
+from .utils import read_json as _read_json
+from .utils import utcnow as _utcnow
+from .utils import write_json as _write_json
 
 # ---------------------------------------------------------------------------
 # Locked operating parameters and constants
@@ -136,36 +141,6 @@ for _idx, _char in enumerate(STANDARD_AA.encode("ascii"), start=1):
 # ---------------------------------------------------------------------------
 
 
-def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist())
-    if isinstance(value, (np.floating, np.integer)):
-        value = value.item()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
-
-
-def _read_json(path: Path | str) -> dict[str, Any]:
-    with open(path) as fh:
-        return json.load(fh)
-
-
-def _write_json(path: Path | str, payload: Mapping[str, Any]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(_json_safe(payload), indent=2), encoding="utf-8")
-
-
 def _read_csv_rows(path: Path | str) -> list[dict[str, str]]:
     path = Path(path)
     if not path.is_file():
@@ -184,16 +159,6 @@ def _flt(value: Any, default: float = float("nan")) -> float:
 def _finite_values(values: Any) -> np.ndarray:
     arr = np.asarray(values, dtype=np.float64).reshape(-1)
     return arr[np.isfinite(arr)]
-
-
-def _nanmean(values: Any) -> float:
-    arr = _finite_values(values)
-    return float(arr.mean()) if arr.size else float("nan")
-
-
-def _nanmedian(values: Any) -> float:
-    arr = _finite_values(values)
-    return float(np.median(arr)) if arr.size else float("nan")
 
 
 def _nanquantile(values: Any, q: float) -> float:
@@ -1644,16 +1609,12 @@ def run_ensemble_analysis(
     *,
     manifest: Path | None,
     split: str,
-    plots: int = 0,
-    plotly_js: str = "directory",
 ) -> None:
     cmd = [
         sys.executable, "-m", "foldit.ensemble",
         "--archives", *[str(p) for p in archives],
         "--out", str(run_dir),
-        "--plots", str(int(plots)),
         "--cutoff", str(LADDER_CUTOFF),
-        "--plotly-js", str(plotly_js),
         "--split", str(split),
     ]
     if manifest is not None:
@@ -1667,9 +1628,7 @@ def run_calibration(
     manifest: Path | None,
     n_boot: int = LADDER_N_BOOT,
     m_ablation: int = 10,
-    examples: int = 6,
     seed: int = LADDER_SEED,
-    plotly_js: str = "directory",
 ) -> None:
     cmd = [
         sys.executable, "-m", "foldit.calibration",
@@ -1679,9 +1638,7 @@ def run_calibration(
         "--cutoff", str(LADDER_CUTOFF),
         "--n-boot", str(int(n_boot)),
         "--m-ablation", str(int(m_ablation)),
-        "--examples", str(int(examples)),
         "--seed", str(int(seed)),
-        "--plotly-js", str(plotly_js),
     ]
     if manifest is not None:
         cmd.extend(["--manifest", str(manifest)])
@@ -2353,173 +2310,7 @@ def analyze_sumo(
         "tau_conditions": tau_conditions,
     }
     _write_json(out_root / "sumo1_flexibility.json", doc)
-    write_sumo1_3d_html(out_root, doc, tau=1.0)
     return doc
-
-
-def _write_sumo_3d_figure(
-    nmr_models: np.ndarray,
-    pred_draws: np.ndarray,
-    pred_medoids: Sequence[int],
-    aleatoric: np.ndarray,
-    epistemic: np.ndarray,
-    *,
-    title: str,
-) -> Any:
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-
-    n_models = nmr_models.shape[0]
-    tms = pairwise_tm([nmr_models[i] for i in range(n_models)])
-    nmr_medoid_idx = int(np.argmax(tms.sum(axis=1)))
-    gt = nmr_models[nmr_medoid_idx]
-    aligned_nmr = np.stack([
-        kabsch_align(gt, nmr_models[i]) for i in range(n_models)], axis=0)
-    m_pred = pred_draws.shape[0]
-    member_medoids = np.stack([
-        pred_draws[mi, int(pred_medoids[mi])] for mi in range(m_pred)],
-        axis=0)
-    tm_pred = pairwise_tm([member_medoids[i] for i in range(m_pred)])
-    ens_idx = int(np.argmax(tm_pred.sum(axis=1)))
-    pred_med_aligned = kabsch_align(gt, member_medoids[ens_idx])
-    member_aligned = [
-        kabsch_align(gt, member_medoids[i]) for i in range(m_pred)]
-    shared_max = max(
-        float(np.nanmax(aleatoric)) if np.isfinite(aleatoric).any() else 0.0,
-        float(np.nanmax(epistemic)) if np.isfinite(epistemic).any() else 0.0,
-        1e-10,
-    )
-    fig = make_subplots(
-        rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
-        subplot_titles=(
-            "Local Aleatoric variance (Å²)",
-            "Local Epistemic variance (Å²)"),
-        horizontal_spacing=0.03,
-    )
-    labels = ("Experimental NMR bundle (10 models)",
-              "Predicted ensemble members",
-              "Predicted ensemble medoid")
-    for col, values, trace_name in (
-        (1, aleatoric, "Predicted medoid — local aleatoric"),
-        (2, epistemic, "Predicted medoid — local epistemic"),
-    ):
-        for k in range(aligned_nmr.shape[0]):
-            fig.add_trace(go.Scatter3d(
-                x=aligned_nmr[k, :, 0], y=aligned_nmr[k, :, 1],
-                z=aligned_nmr[k, :, 2], mode="lines",
-                line=dict(color="rgba(150,150,150,0.28)", width=2),
-                name=labels[0] if (col == 1 and k == 0) else None,
-                showlegend=(col == 1 and k == 0),
-                hoverinfo="skip"), row=1, col=col)
-        for mi in range(len(member_aligned)):
-            al = member_aligned[mi]
-            fig.add_trace(go.Scatter3d(
-                x=al[:, 0], y=al[:, 1], z=al[:, 2], mode="lines",
-                line=dict(color="rgba(60,60,60,0.20)", width=2),
-                name=labels[1] if (col == 1 and mi == 0) else None,
-                showlegend=(col == 1 and mi == 0),
-                hoverinfo="skip"), row=1, col=col)
-        fig.add_trace(go.Scatter3d(
-            x=pred_med_aligned[:, 0], y=pred_med_aligned[:, 1],
-            z=pred_med_aligned[:, 2], mode="markers",
-            marker=dict(
-                size=5.5, color=np.asarray(values, dtype=float),
-                colorscale="Magma", cmin=0.0, cmax=shared_max,
-                colorbar=dict(
-                    title=dict(text="Local variance (Å²)", side="top"),
-                    orientation="h", x=0.5, xanchor="center",
-                    y=-0.08, yanchor="top", len=0.55, thickness=11,
-                    thicknessmode="pixels"),
-                showscale=(col == 2)),
-            name=trace_name,
-            showlegend=(col == 1),
-            hovertemplate=(
-                f"{trace_name}<br>residue=%{{pointNumber}}"
-                "<br>variance=%{marker.color:.4f} Å²<extra></extra>"),
-        ), row=1, col=col)
-    fig.update_scenes(
-        xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
-        aspectmode="data", camera=dict(eye=dict(x=1.1, y=1.0, z=1.0)))
-    fig.update_layout(
-        title=dict(text=title, x=0.5, xanchor="center"),
-        height=640, margin=dict(l=10, r=10, t=80, b=145),
-        paper_bgcolor="white",
-        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.24),
-    )
-    return fig
-
-
-def write_sumo1_3d_html(
-    out_root: Path | str,
-    doc: Mapping[str, Any],
-    *,
-    tau: float = 1.0,
-) -> Path:
-    """Write a standalone 3D page comparing NMR bundle vs predicted ensemble."""
-    from .reporting import (
-        _decorate_text,
-        render_html_page,
-        resolve_plotlyjs,
-    )
-
-    out_root = Path(out_root)
-    sumo_dir = out_root / "sumo1_nmr"
-    with np.load(sumo_dir / "nmr_models.npz", allow_pickle=False) as data:
-        models = np.asarray(data["models"], dtype=np.float64)
-    tau_key = f"{float(tau):g}"
-    condition = (doc.get("tau_conditions") or {}).get(tau_key)
-    if condition is None:
-        raise ValueError(f"Missing SUMO-1 tau={tau:g} condition")
-    profiles = condition["profiles"]
-    draws, medoids = _load_tau_draws(sumo_dir / f"tau_{tau_key}")
-    fig = _write_sumo_3d_figure(
-        models, draws, medoids,
-        np.asarray(profiles["local_aleatoric"], dtype=np.float64),
-        np.asarray(profiles["local_epistemic"], dtype=np.float64),
-        title=(
-            f"SUMO-1 (1A5R) — Experimental NMR bundle vs predicted "
-            f"ensemble (τ = {float(tau):g})"),
-    )
-    note = (
-        "Light-gray traces: the 10 experimental NMR models rigidly aligned "
-        "to the NMR medoid. Dark thin traces: predicted ensemble member "
-        "medoids aligned to the same frame. Filled markers: predicted "
-        "ensemble medoid colored by per-residue local variance (Å², "
-        "shared 15 Å neighborhood scale).")
-    fig_html = fig.to_html(
-        include_plotlyjs=False, full_html=False,
-        div_id="fig-sumo1-3d", config={"displaylogo": False})
-    body = (
-        '<div class="card fig"><h3>'
-        + _decorate_text("NMR Bundle vs. Predicted Ensemble — 3D Superposition")
-        + f"</h3>{fig_html}"
-        + f'<div class="note">{_decorate_text(note)}</div></div>')
-    js_src = resolve_plotlyjs(out_root, "directory", depth=0)
-    prot = doc.get("protein") or {}
-    subtitle = (
-        f"1A5R chain {prot.get('chain', 'A')} · L={prot.get('length')} · "
-        f"{prot.get('n_models')} NMR models · τ={float(tau):g} · "
-        f"max seq-id to train={_fmt_num(prot.get('max_seq_id_to_train'))}")
-    page = render_html_page(
-        f"SUMO-1 (1A5R) — NMR vs Predicted Ensemble (τ = {float(tau):g})",
-        subtitle,
-        [],
-        [body],
-        plotly_js_src=js_src,
-    )
-    path = out_root / "sumo1_3d.html"
-    path.write_text(page, encoding="utf-8")
-    return path
-
-
-def _fmt_num(value: Any, digits: int = 3) -> str:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return "—"
-    if not math.isfinite(number):
-        return "—"
-    return f"{number:.{digits}f}"
 
 
 # ---------------------------------------------------------------------------
@@ -2976,8 +2767,6 @@ def run_shift_ladder(
     esm_cache_dir: Path | str | None = None,
     stages: Sequence[str] = ("id", "denovo", "shuffled", "sumo"),
     force: bool = False,
-    plots: int = 0,
-    plotly_js: str = "directory",
     build_report: bool = True,
     num_samples: int = LADDER_K,
     steps: int = LADDER_STEPS,
@@ -3048,11 +2837,10 @@ def run_shift_ladder(
                 tau=float(tau), eta=float(eta), steps=int(steps),
                 seed=int(seed), split="id_train")
             run_ensemble_analysis(
-                run_dir, archives, manifest=manifest, split="id_train",
-                plots=int(plots), plotly_js=plotly_js)
+                run_dir, archives, manifest=manifest, split="id_train")
             run_calibration(
                 run_dir, manifest=manifest, n_boot=int(n_boot),
-                seed=int(seed), plotly_js=plotly_js)
+                seed=int(seed))
             statuses["id"] = "ran"
 
     # ---- Rung 3: post-2023 de novo cohort ----------------------------
@@ -3096,11 +2884,10 @@ def run_shift_ladder(
                 tau=float(tau), eta=float(eta), steps=int(steps),
                 seed=int(seed), split="denovo")
             run_ensemble_analysis(
-                run_dir, archives, manifest=manifest, split="denovo",
-                plots=int(plots), plotly_js=plotly_js)
+                run_dir, archives, manifest=manifest, split="denovo")
             run_calibration(
                 run_dir, manifest=manifest, n_boot=int(n_boot),
-                seed=int(seed), plotly_js=plotly_js)
+                seed=int(seed))
             statuses["denovo"] = "ran"
 
     # ---- Rung 4: shuffled control ------------------------------------
@@ -3167,8 +2954,7 @@ def run_shift_ladder(
                 tau=float(tau), eta=float(eta), steps=int(steps),
                 seed=int(seed), split="shuffled")
             run_ensemble_analysis(
-                run_dir, archives, manifest=manifest, split="shuffled",
-                plots=int(plots), plotly_js=plotly_js)
+                run_dir, archives, manifest=manifest, split="shuffled")
             statuses["shuffled"] = "ran"
 
     # ---- SUMO-1 flexibility case study -------------------------------
@@ -3254,7 +3040,7 @@ def build_shift_ladder_report(
     n_boot: int = LADDER_N_BOOT,
     seed: int = LADDER_SEED,
 ) -> dict[str, Any]:
-    """``report`` mode: regenerate summary artifacts and SUMO 3D page."""
+    """``report`` mode: regenerate summary JSON/CSV artifacts on CPU."""
     out_root = Path(out_root)
     if valid_ref is None:
         valid_ref = (
@@ -3264,7 +3050,7 @@ def build_shift_ladder_report(
     else:
         print(
             "[SHIFT:report] warning: SUMO-1 NMR models missing; skipping "
-            "sumo1_flexibility.json and sumo1_3d.html")
+            "sumo1_flexibility.json")
     summary = summarize_shift_ladder(
         out_root=out_root, valid_ref=Path(valid_ref),
         n_boot=int(n_boot), seed=int(seed))
@@ -3292,10 +3078,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=["id", "denovo", "shuffled", "sumo"],
         choices=["id", "denovo", "shuffled", "sumo"])
     run_p.add_argument("--force", action="store_true")
-    run_p.add_argument("--plots", type=int, default=0)
-    run_p.add_argument(
-        "--plotly-js", default="directory",
-        choices=["directory", "cdn", "inline"])
     run_p.add_argument(
         "--no-report", action="store_true", default=False)
     run_p.add_argument("--num-samples", type=int, default=LADDER_K)
@@ -3332,8 +3114,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             esm_cache_dir=args.esm_cache_dir,
             stages=args.stages,
             force=args.force,
-            plots=args.plots,
-            plotly_js=args.plotly_js,
             build_report=not args.no_report,
             num_samples=args.num_samples,
             steps=args.steps,

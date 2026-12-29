@@ -1,10 +1,9 @@
-"""Tests for uncertainty decomposition, ensemble analysis, and plotting."""
+"""Tests for uncertainty decomposition and ensemble compute analysis."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from types import SimpleNamespace
 
@@ -13,20 +12,6 @@ import pytest
 
 from foldit.ensemble import analyze, run_checkpoints
 from foldit.uncertainty import decompose_uncertainty
-from foldit.visualize import (
-    uncertainty_backbone_figure,
-    uncertainty_matrix_figure,
-    uncertainty_profile_figure,
-    write_uncertainty_html,
-)
-from report_helpers import (
-    find_glossary,
-    glossary_groups_nonempty,
-    glossary_summary_count,
-    headline_aux_labels,
-    table_row_counts,
-    unused_glossary_terms,
-)
 
 
 def _random_rotation(seed: int) -> np.ndarray:
@@ -154,148 +139,6 @@ def test_small_m_or_k_returns_nan_unbiased_fields(shape: tuple[int, ...]) -> Non
         assert np.isnan(scores[key]).all()
 
 
-def test_uncertainty_backbone_prefers_unbiased_and_falls_back() -> None:
-    rng = np.random.default_rng(3)
-    x = rng.normal(size=(2, 2, 4, 3))
-    scores = decompose_uncertainty(x)
-    xyz = x[0, 0]
-    indices = np.arange(4)
-    fig = uncertainty_backbone_figure(
-        xyz, indices, scores, title="uncertainty")
-    assert fig.layout.height == 520
-    texts = [a.text for a in fig.layout.annotations]
-    assert any("Unbiased" in text for text in texts)
-    markers = [
-        trace
-        for trace in fig.data
-        if trace.type == "scatter3d" and trace.mode == "markers"
-    ]
-    assert len(markers) == 2
-    np.testing.assert_allclose(
-        markers[0].marker.color, scores["local_within_unbiased"]
-    )
-    np.testing.assert_allclose(
-        markers[1].marker.color, scores["local_between_unbiased"]
-    )
-    assert "Unbiased" in markers[1].marker.colorbar.title.text
-    assert markers[0].marker.showscale is False
-    assert markers[1].marker.showscale is True
-    assert len(set(np.round(markers[1].marker.size, 4))) > 1
-    assert np.isclose(
-        markers[0].marker.cmax, markers[1].marker.cmax)
-    plugin = {
-        key: value
-        for key, value in scores.items()
-        if not key.endswith("_unbiased")
-    }
-    fallback = uncertainty_backbone_figure(xyz, indices, plugin)
-    fallback_markers = [
-        trace
-        for trace in fallback.data
-        if trace.type == "scatter3d" and trace.mode == "markers"
-    ]
-    np.testing.assert_allclose(
-        fallback_markers[0].marker.color, scores["local_within"]
-    )
-    assert "Plug-in" in fallback_markers[1].marker.colorbar.title.text
-
-
-def test_uncertainty_matrix_and_profile_figures() -> None:
-    rng = np.random.default_rng(4)
-    x = rng.normal(size=(2, 2, 5, 3))
-    scores = decompose_uncertainty(x)
-    indices = np.arange(5)
-    matrix_fig = uncertainty_matrix_figure(scores, indices)
-    assert matrix_fig.layout.height == 470
-    heatmaps = [t for t in matrix_fig.data if t.type == "heatmap"]
-    assert len(heatmaps) == 2
-    assert all(t.showlegend is False for t in heatmaps)
-    assert heatmaps[0].showscale is False
-    assert heatmaps[1].showscale is True
-    assert not any(t.type == "scatter3d" for t in matrix_fig.data)
-    profile_fig = uncertainty_profile_figure(indices, scores)
-    assert profile_fig.layout.height == 350
-    scatter = [t for t in profile_fig.data if t.type == "scatter"]
-    assert len(scatter) == 3
-    assert all("Unbiased" in str(t.name) for t in scatter)
-    assert profile_fig.layout.legend.y == 1.02
-
-
-def test_write_uncertainty_html_split_cards(tmp_path) -> None:
-    rng = np.random.default_rng(6)
-    x = rng.normal(size=(2, 2, 4, 3))
-    scores = decompose_uncertainty(x)
-    path = write_uncertainty_html(
-        tmp_path / "u.html", x[0, 0], np.arange(4), scores,
-        title="3i35-1 · Chain A (L = 4)",
-        subtitle="Ensemble UQ · M=2, K=2 · Unbiased estimator",
-        metrics={"id": "3i35-1.pickle", "chain": "A", "length": 4},
-        member_medoids=x[:, 0], all_draws=x.reshape(-1, 4, 3),
-        ens_medoid_index=0, plotly_js="directory")
-    text = path.read_text(errors="ignore")
-    plain = re.sub(r"<[^>]+>", "", text)
-    assert "max-width: 1240px" in text
-    assert '<details class="aux"' in text
-    assert "Ensemble Structure Spread" in plain
-    assert "Residue Index" in plain
-    assert "3D Local Variance Backbones" in plain
-    assert "Pairwise Distance Variance Matrices" in plain
-    assert "Per-Residue Uncertainty Profile" in plain
-    assert "Headline Summary" in plain
-    assert "Additional Metrics (not shown above)" in plain
-    assert 'class="tip"' in text
-    assert 'id="glossary"' not in text
-    assert 'href="../ensemble_report.html#glossary"' in text
-    headline_labels, aux_labels = headline_aux_labels(text)
-    assert headline_labels and aux_labels
-    assert not (set(headline_labels) & set(aux_labels))
-    assert text.count("Plotly.newPlot") == 4
-    assert '<h1>3i35-1 · Chain A (L = 4)</h1>' in text
-    assert '<p class="sub">Ensemble UQ' in text
-    assert "plotly.min.js" in text
-
-
-def test_uncertainty_backbone_handles_offsets_and_nonfinite() -> None:
-    rng = np.random.default_rng(5)
-    x = rng.normal(size=(2, 2, 5, 3))
-    scores = decompose_uncertainty(x)
-    xyz = x[0, 0]
-    offset = uncertainty_backbone_figure(
-        xyz, np.arange(1, 6), scores)
-    lines = [
-        trace for trace in offset.data
-        if trace.type == "scatter3d" and trace.mode == "lines"
-    ]
-    assert lines
-    for trace in lines:
-        np.testing.assert_allclose(trace.x, xyz[:, 0])
-    z = np.zeros((2, 2, 3, 3))
-    z[:, :, 1, 0] = [[1, 3], [3, 5]]
-    z[:, :, 2, 0] = 100.0
-    z_scores = decompose_uncertainty(z)
-    assert np.isnan(z_scores["local_within_unbiased"][2])
-    fig = uncertainty_backbone_figure(z[0, 0], np.arange(3), z_scores)
-    markers = [
-        trace for trace in fig.data
-        if trace.type == "scatter3d" and trace.mode == "markers"
-    ]
-    assert len(markers) == 2
-    for marker_trace in markers:
-        assert list(marker_trace.x) == [0.0, 1.0]
-        assert np.isfinite(
-            np.asarray(marker_trace.marker.color, dtype=float)
-        ).all()
-    all_isolated = decompose_uncertainty(z, cutoff=0.5)
-    empty = uncertainty_backbone_figure(
-        z[0, 0], np.arange(3), all_isolated)
-    empty_markers = [
-        trace for trace in empty.data
-        if trace.type == "scatter3d" and trace.mode == "markers"
-    ]
-    assert len(empty_markers) == 2
-    assert list(empty_markers[0].x) == []
-
-
 def test_analyze_archives(tmp_path) -> None:
     paths = [tmp_path / "a.npz", tmp_path / "b.npz"]
     x = np.zeros((2, 2, 3, 3))
@@ -318,40 +161,17 @@ def test_analyze_archives(tmp_path) -> None:
         valid=mask,
         true=x[::-1, 0],
     )
-    analyze(paths, tmp_path, plots=1)
+    analyze(paths, tmp_path)
     with np.load(tmp_path / "protein_0000.npz") as result:
         np.testing.assert_allclose(result["between"], 0)
         assert result["within"].shape == (2, 2)
         assert "within_unbiased" in result
         assert "between_unbiased" in result
-    html_files = list((tmp_path / "proteins").glob("*.html"))
-    assert len(html_files) == 1
-    page_text = html_files[0].read_text(errors="ignore")
-    assert "Unbiased" in page_text
-    assert "<table" in page_text
-    assert "Additional Metrics (not shown above)" in re.sub(
-        r"<[^>]+>", "", page_text)
-    assert 'id="glossary"' not in page_text
-    assert 'href="../ensemble_report.html#glossary"' in page_text
-    headline_labels, aux_labels = headline_aux_labels(page_text)
-    assert headline_labels and aux_labels
-    assert not (set(headline_labels) & set(aux_labels))
-    assert (tmp_path / "ensemble_report.html").exists()
-    assert (tmp_path / "ensemble_summary.json").exists()
+    assert json.loads(
+        (tmp_path / "ensemble_summary.json").read_text())["M"] == 2
     assert (tmp_path / "ensemble_per_protein.csv").exists()
-    report_text = (tmp_path / "ensemble_report.html").read_text(
-        errors="ignore")
-    report_plain = re.sub(r"<[^>]+>", "", report_text)
-    assert "Raw Data Files" in report_plain
-    assert "Full Per-Protein UQ Table" not in report_plain
-    assert 'href="ensemble_per_protein.csv"' in report_text
-    assert 'href="ensemble_summary.json"' in report_text
-    assert max(table_row_counts(report_text)) < 174
-    glossary = find_glossary(report_text)
-    count = glossary_summary_count(glossary)
-    assert count is not None and 0 < count < 146
-    assert glossary_groups_nonempty(glossary)
-    assert not unused_glossary_terms(report_text)
+    assert not list(tmp_path.glob("*.html"))
+    assert not (tmp_path / "proteins").exists()
     np.savez(
         paths[1],
         ids=["p", "p"],
@@ -361,7 +181,7 @@ def test_analyze_archives(tmp_path) -> None:
         true=x[:, 0],
     )
     with pytest.raises(ValueError, match="Chain IDs"):
-        analyze(paths, tmp_path, plots=1)
+        analyze(paths, tmp_path)
 
 
 def test_analyze_rejects_mismatched_k(tmp_path) -> None:
@@ -432,7 +252,7 @@ def test_run_checkpoints_restores_rng_states(tmp_path, monkeypatch) -> None:
     assert torch.equal(torch.random.get_rng_state(), torch_state)
 
 
-def test_analyze_writes_unbiased_npz_and_plotly_only(
+def test_analyze_writes_unbiased_npz_without_plotting(
     tmp_path, monkeypatch
 ) -> None:
     paths = [tmp_path / "a.npz", tmp_path / "b.npz"]
@@ -449,26 +269,20 @@ def test_analyze_writes_unbiased_npz_and_plotly_only(
             valid=mask,
             true=true,
         )
-
-    blocked_backend = "mat" + "plotlib"
+    blocked = ("plotly", "matplotlib")
 
     class _BlockBackend:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname == blocked_backend or fullname.startswith(
-                blocked_backend + "."
-            ):
-                raise AssertionError("blocked plotting backend was imported")
+            if any(fullname == name or fullname.startswith(name + ".")
+                   for name in blocked):
+                raise AssertionError(
+                    f"blocked plotting import: {fullname}")
             return None
 
     monkeypatch.setattr(sys, "meta_path", [_BlockBackend(), *sys.meta_path])
-    analyze(paths, tmp_path, plots=1)
+    analyze(paths, tmp_path)
     npz_path = tmp_path / "protein_0000.npz"
-    html_files = sorted((tmp_path / "proteins").glob("*.html"))
     assert npz_path.exists()
-    assert html_files
-    html_text = html_files[0].read_text(errors="ignore").lower()
-    assert "plotly" in html_text
-    assert "<table" in html_text
     with np.load(npz_path) as result:
         for key in (
             "within_unbiased",
@@ -480,11 +294,9 @@ def test_analyze_writes_unbiased_npz_and_plotly_only(
         ):
             assert key in result.files
             assert result[key].shape in ((4, 4), (4,))
-    assert not (tmp_path / "protein_0000.png").exists()
-    assert list((tmp_path / "proteins").glob("*.html"))
-    report = (tmp_path / "ensemble_report.html").read_text(errors="ignore")
-    assert "Unbiased" in report
-    assert "Plug-in" in report
+    assert not list(tmp_path.glob("*.html"))
+    assert (tmp_path / "ensemble_summary.json").exists()
+    assert (tmp_path / "ensemble_per_protein.csv").exists()
 
 
 @pytest.mark.parametrize("mode", ["missing", "all_nan"])
@@ -505,28 +317,15 @@ def test_analyze_ground_truth_free(tmp_path, mode) -> None:
             payload["true"] = np.full((2, 4, 3), np.nan)
         np.savez(path, **payload)
     out = tmp_path / "out"
-    analyze(paths, out, plots=2)
+    analyze(paths, out)
     assert (out / "ensemble_summary.json").exists()
     assert (out / "ensemble_per_protein.csv").exists()
-    assert (out / "ensemble_report.html").exists()
-    html = list((out / "proteins").glob("*.html"))
-    assert html
-    for path in html:
-        text = path.read_text(errors="ignore")
-        assert "<table" in text
-        assert "Unbiased" in text
-        assert 'id="glossary"' not in text
-        assert 'href="../ensemble_report.html#glossary"' in text
     summary = json.loads((out / "ensemble_summary.json").read_text())
     assert summary["has_ground_truth"] is False
     assert summary["consensus"] is None
     assert summary["M"] == 2 and summary["K"] == 3 and summary["N"] == 2
-    report_text = (out / "ensemble_report.html").read_text(errors="ignore")
-    assert "max-width: 1240px" in report_text
-    assert '<details class="aux"' in report_text
-    assert "Raw Data Files" in re.sub(r"<[^>]+>", "", report_text)
-    assert 'href="ensemble_per_protein.csv"' in report_text
-    assert 'href="ensemble_summary.json"' in report_text
+    assert not list(out.glob("*.html"))
+    assert not (out / "proteins").exists()
 
 
 def test_analyze_report_only_reuses_source_npz(tmp_path) -> None:
@@ -559,16 +358,14 @@ def test_analyze_report_only_reuses_source_npz(tmp_path) -> None:
         example=coords[0],
         **scores,
     )
-    out = tmp_path / "ensemble_report"
+    out = tmp_path / "ensemble_summary"
     analyze(
         [source / "model_00" / "samples.npz",
          source / "model_01" / "samples.npz"],
-        out, plots=1, report_only=True)
+        out, report_only=True)
     assert (source / "protein_0000.npz").exists()
     assert not (out / "protein_0000.npz").exists()
-    assert (out / "ensemble_report.html").exists()
-    pages = list((out / "proteins").glob("*.html"))
-    assert pages
-    text = pages[0].read_text(errors="ignore")
-    assert "Unbiased" in text
-    assert "<details" in text
+    assert (out / "ensemble_summary.json").exists()
+    assert (out / "ensemble_per_protein.csv").exists()
+    assert not list(out.glob("*.html"))
+    assert not (out / "proteins").exists()

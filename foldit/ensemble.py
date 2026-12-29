@@ -1,10 +1,9 @@
-"""Ensemble uncertainty analysis, reports, and comparison CLI.
+"""Ensemble uncertainty analysis and comparison CLI (JSON/CSV/NPZ only).
 
 Run ``--checkpoints`` to evaluate several trained checkpoints and compare
 their sample sets, ``--archives`` to compare existing ``samples.npz`` files,
 or ``--manifest`` to consume a completed ``foldit.train_ensemble`` run.
-``--manifest`` may also accompany ``--archives``/``--checkpoints`` to attach
-member metadata (seeds, checkpoint steps) to the ensemble report.
+This module belongs to the compute layer and never writes HTML.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import argparse
 import csv
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +29,9 @@ from .schema import (
     read_summary_json,
 )
 from .uncertainty import decompose_uncertainty
+from .utils import nanmean as _nanmean
+from .utils import utcnow as _utcnow
+from .utils import write_json
 
 ChainKey = tuple[str, str]
 Prediction = tuple[np.ndarray, np.ndarray | None, np.ndarray]
@@ -93,12 +94,6 @@ _AGGREGATE_FIELDS = (
     "epistemic_fraction_global_plugin_pct",
     "epistemic_fraction_global_unbiased_pct",
 )
-
-
-def _nanmean(values: Any) -> float:
-    arr = np.asarray(values, dtype=np.float64)
-    finite = arr[np.isfinite(arr)]
-    return float(finite.mean()) if finite.size else float("nan")
 
 
 def _decomposition_record(
@@ -350,79 +345,16 @@ def _member_record(
     return record
 
 
-def _select_plot_indices(
-    records: Sequence[Mapping[str, Any]], plots: int
-) -> list[int]:
-    n = len(records)
-    if plots <= 0 or n == 0:
-        return []
-    if plots >= n:
-        return list(range(n))
-
-    from .visualize import select_indices
-
-    chosen: list[int] = []
-    per_group = max(1, int(plots) // 3)
-
-    def add_by_key(key: str, largest: bool, count: int) -> None:
-        values = np.array([
-            float(record.get(key, np.nan)) for record in records
-        ], dtype=np.float64)
-        finite = np.isfinite(values)
-        if not finite.any():
-            return
-        masked = np.where(
-            finite, values, -np.inf if largest else np.inf)
-        order = (
-            np.argsort(-masked) if largest else np.argsort(masked)
-        )
-        added = 0
-        for idx in order:
-            idx_int = int(idx)
-            if idx_int in chosen:
-                continue
-            chosen.append(idx_int)
-            added += 1
-            if added >= count:
-                break
-
-    add_by_key("epistemic_global_unbiased", True, per_group)
-    add_by_key("aleatoric_global_unbiased", True, per_group)
-    add_by_key("total_global_unbiased", False, per_group)
-    for idx in select_indices(n, plots):
-        if len(chosen) >= plots:
-            break
-        if idx not in chosen:
-            chosen.append(int(idx))
-    for idx in range(n):
-        if len(chosen) >= plots:
-            break
-        if idx not in chosen:
-            chosen.append(idx)
-    return chosen[:plots]
-
-
-def _json_default(value: Any):
-    if isinstance(value, (np.floating, np.integer)):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON")
-
-
 def analyze(
     paths: Sequence[Path | str],
     out: Path | str,
     cutoff: float = 15.0,
-    plots: int = 3,
     *,
     report_only: bool = False,
-    plotly_js: str = "directory",
     manifest_meta: Sequence[Mapping[str, Any]] | None = None,
     split: str = "valid",
-    include_full_tables: bool = False,
 ) -> Path:
-    """Compare archives and write per-chain and ensemble-level reports."""
+    """Compare archives and write canonical per-chain and ensemble JSON/CSV."""
     path_list = [Path(path) for path in paths]
     archives = [
         load_samples_archive(path, cutoff=cutoff, compute_lddt_hard=True)
@@ -441,7 +373,6 @@ def analyze(
     ]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    proteins_dir = out / "proteins"
     has_gt = all(archive["true"] is not None for archive in archives)
     if any(a["true"] is not None for a in archives) and not has_gt:
         raise ValueError(
@@ -452,7 +383,6 @@ def analyze(
     source_root = path_list[0].parent.parent
     per_protein: list[dict[str, Any]] = []
     consensus_rows: list[dict[str, float]] = []
-    payloads: dict[int, dict[str, Any]] = {}
     for i, key in enumerate(keys):
         per_model = [model[key] for model in models]
         draws = [samples for _, _, samples in per_model]
@@ -517,66 +447,7 @@ def analyze(
             consensus = _consensus_record(archives, rows)
             if consensus is not None:
                 consensus_rows.append(consensus)
-        member_medoids = np.stack([
-            draws[model_idx][
-                int(archives[model_idx]["medoid"][rows[model_idx]])]
-            for model_idx in range(n_models)
-        ])
         per_protein.append(record)
-        payloads[i] = {
-            "xyz": draws[0][0],
-            "indices": indices,
-            "scores": scores,
-            "record": record,
-            "key": key,
-            "member_medoids": member_medoids,
-            "true_coords": reference,
-        }
-
-    selected = _select_plot_indices(per_protein, int(plots))
-    links: dict[int, str] = {}
-    if selected:
-        from .visualize import write_uncertainty_html
-
-        for i in selected:
-            payload = payloads[i]
-            record = payload["record"]
-            name = f"protein_{i:04d}_uncertainty.html"
-            identity = (
-                f"{Path(str(record['id'])).stem} · Chain "
-                f"{record['chain']} (L = {int(record['length'])})"
-            )
-            selected_draws = np.stack([
-                model[payload["key"]][2] for model in models
-            ]).reshape(-1, len(payload["indices"]), 3)
-            member_medoids = payload["member_medoids"]
-            pair_tm = pairwise_tm(member_medoids)
-            ens_medoid_index = int(np.argmax(pair_tm.sum(axis=1)))
-            write_uncertainty_html(
-                proteins_dir / name,
-                member_medoids[ens_medoid_index],
-                payload["indices"],
-                payload["scores"],
-                title=identity,
-                subtitle=(
-                    f"Ensemble UQ · M={n_models}, K={K} · "
-                    "Unbiased estimator"
-                ),
-                estimator="auto",
-                metrics=record,
-                cutoff=cutoff,
-                member_medoids=member_medoids,
-                all_draws=selected_draws,
-                ens_medoid_index=ens_medoid_index,
-                true_coords=payload.get("true_coords"),
-                plotly_js=plotly_js,
-                js_dir=out,
-                js_depth=1,
-                back_link=(
-                    "../ensemble_report.html",
-                    "Back to ensemble report"),
-            )
-            links[i] = f"proteins/{name}"
 
     aggregates: dict[str, dict[str, float | None]] = {}
     for field in (
@@ -631,8 +502,7 @@ def analyze(
                 np.mean(values))
     summary = {
         "format": "foldit-ensemble-report-v1",
-        "created_at": datetime.now(timezone.utc).isoformat(
-            timespec="seconds"),
+        "created_at": _utcnow(),
         "M": n_models,
         "K": K,
         "N": len(per_protein),
@@ -651,8 +521,7 @@ def analyze(
         "members": member_records,
     }
     summary_path_out = out / "ensemble_summary.json"
-    with open(summary_path_out, "w") as fh:
-        json.dump(summary, fh, indent=2, default=_json_default)
+    write_json(summary_path_out, summary)
 
     csv_path = out / "ensemble_per_protein.csv"
     fieldnames = list(per_protein[0].keys())
@@ -661,21 +530,10 @@ def analyze(
         writer.writeheader()
         writer.writerows(per_protein)
 
-    from .visualize import write_ensemble_report
-
-    report_path = write_ensemble_report(
-        out,
-        summary=summary,
-        per_protein=per_protein,
-        links=links,
-        title="Ensemble UQ Report",
-        plotly_js=plotly_js,
-        include_full_tables=include_full_tables,
-    )
     print(
-        f"Saved {len(per_protein)} chain reports ({n_models} models, "
+        f"Saved {len(per_protein)} chain summaries ({n_models} models, "
         f"K={K}) to {out}")
-    return report_path
+    return summary_path_out
 
 
 def resolve_manifest_checkpoints(
@@ -749,14 +607,11 @@ def run_checkpoints(args: argparse.Namespace) -> list[Path]:
                 max_proteins=args.max_proteins,
                 output_dir=str(folder),
                 save_samples=True,
-                visualize_proteins=0,
                 sampler=getattr(args, "sampler", None),
                 tau=getattr(args, "tau", None),
                 eta=getattr(args, "eta", None),
                 sample_steps=getattr(args, "sample_steps", None),
                 seed=args.seed + i,
-                report=False,
-                plotly_js=getattr(args, "plotly_js", "directory"),
             )
             paths.append(folder / "samples.npz")
         return paths
@@ -787,7 +642,6 @@ def main() -> None:
     parser.add_argument("--max-proteins", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("runs/ensemble"))
-    parser.add_argument("--plots", type=int, default=3)
     parser.add_argument("--cutoff", type=float, default=15.0)
     parser.add_argument("--split", default=None)
     parser.add_argument("--sampler", default=None, choices=["sde", "ode"])
@@ -797,11 +651,6 @@ def main() -> None:
     parser.add_argument(
         "--report-only", action="store_true",
         help="analyze existing archives into --out without evaluating")
-    parser.add_argument(
-        "--include-full-tables", action="store_true", default=False,
-        help="include full 174-row HTML tables (default: raw-data links)")
-    parser.add_argument("--plotly-js", default="directory",
-                        choices=["directory", "cdn", "inline"])
     args = parser.parse_args()
     if args.checkpoints and args.archives:
         parser.error("--checkpoints and --archives are mutually exclusive")
@@ -849,12 +698,9 @@ def main() -> None:
         source_paths,
         args.out,
         args.cutoff,
-        args.plots,
         report_only=bool(args.report_only),
-        plotly_js=args.plotly_js,
         manifest_meta=manifest_meta,
         split=args.split or "valid",
-        include_full_tables=args.include_full_tables,
     )
 
 

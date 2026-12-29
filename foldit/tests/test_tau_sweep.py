@@ -1,4 +1,4 @@
-"""Tests for the multi-tau sweep analysis and HTML report."""
+"""Tests for the multi-tau compute analysis (study_analysis)."""
 
 from __future__ import annotations
 
@@ -10,25 +10,14 @@ from pathlib import Path
 import numpy as np
 
 from foldit.schema import off_diagonal_upper_mean
-from foldit.tau_sweep import (
+from foldit.study_analysis import (
     compute_failure_autopsy,
     compute_finite_k_bias,
     discover_conditions,
     load_condition,
     parse_condition_spec,
-    run_sweep_conditions,
-    run_tau_sweep,
 )
 from foldit.uncertainty import decompose_uncertainty
-from report_helpers import (
-    find_aux_details,
-    find_glossary,
-    glossary_groups_nonempty,
-    glossary_summary_count,
-    norm_text,
-    table_row_counts,
-    unused_glossary_terms,
-)
 
 
 def test_finite_k_bias_matches_full_decomposition(tmp_path: Path) -> None:
@@ -320,7 +309,7 @@ def _make_condition(
     return run_dir
 
 
-def test_tau_sweep_end_to_end_report(tmp_path: Path) -> None:
+def test_discover_and_load_conditions(tmp_path: Path) -> None:
     root = tmp_path / "sweep"
     _make_condition(root, "sde_tau0.3", "sde", 0.3, seed=1)
     _make_condition(root, "ode_tau0.0", "ode", 0.0, seed=2)
@@ -328,71 +317,10 @@ def test_tau_sweep_end_to_end_report(tmp_path: Path) -> None:
     assert {p.name for p in paths} == {"ode_tau0.0", "sde_tau0.3"}
     cond = load_condition(root / "ode_tau0.0")
     assert cond["sampler"] == "ode" and cond["tau"] == 0.0
-    out = tmp_path / "report"
-    (tmp_path / "sweep_manifest.json").write_text(
-        json.dumps({"format": "test"}))
-    report = run_tau_sweep(
-        [root], out, k_values=[2, 4], k_repeats=2, seed=1,
-        plotly_js="directory")
-    assert report.exists()
-    summary = json.loads((out / "tau_sweep_summary.json").read_text())
-    assert summary["format"] == "foldit-tau-sweep-v1"
-    assert summary["failure_autopsy"]["n_proteins"] == 2
-    assert summary["failure_autopsy"]["medians"]["median_rg"] > 0
-    conditions = summary["conditions"]
-    assert [c["run"] for c in conditions] == ["ode_tau0.0", "sde_tau0.3"]
-    first = conditions[0]
-    for key in (
-        "quality", "anova", "collinearity", "ranking", "finite_k",
-        "single_model_baseline",
-    ):
-        assert key in first
-    assert first["quality"]["tm_mean"] > 0
-    assert "tm_member_medoid_mean" in first["quality"]
-    assert first["anova"]["global"]["epistemic_unbiased"] >= 0
-    assert 0.0 <= first["anova"]["global"]["zero_clipped_pairs_pct"] <= 100
-    assert "protein_spearman_vs_tm" in first["ranking"]
-    assert "nll" in first["ranking"]
-    assert "nll_floor_sensitivity" in first["ranking"]
-    assert (out / "tau_sweep_summary.csv").exists()
-    assert (out / "failure_autopsy.json").exists()
-    assert (out / "failure_autopsy.csv").exists()
-    assert (out / "plotly.min.js").exists()
-    text = report.read_text(errors="ignore")
-    plain = norm_text(text)
-    assert "max-width: 1240px" in text
-    assert '<details class="aux"' in text
-    assert "Core Temperature Dynamics" in plain
-    assert "Structural Quality vs. τ" in plain
-    assert "ANOVA Variance Decomposition vs. τ" in plain
-    assert "Probabilistic Calibration vs. τ" in plain
-    assert "Disentanglement & Error Ranking vs. τ" in plain
-    assert "Headline Tables" in plain
-    assert "Multi-τ Headline Summary" in plain
-    assert "Deep Ensemble vs. Single-Model Spread (Baseline 1)" in plain
-    assert "Overconfident Failure Autopsy" in plain
-    assert "Top Overconfident Failures" in plain
-    assert text.count('<div class="kpi">') == 5
-    assert "Sweep Scope" in plain
-    assert "Peak Fold Quality" in plain
-    assert "Best Local NLL Calibration" in plain
-    assert "Disentanglement Shift" in plain
-    assert "Deep Ensemble vs. Single-Model (" in plain
-    headline_html = text.split('<details class="aux"', 1)[0]
-    assert headline_html.count("Plotly.newPlot") == 5
-    assert "Finite-K" not in norm_text(headline_html)
-    aux = find_aux_details(text)
-    assert "Finite-K Estimator Sanity Check" in norm_text(aux)
-    assert aux.count("Plotly.newPlot") == 1
-    assert text.count("Plotly.newPlot") == 6
-    assert "failure_autopsy.json" in text
-    assert "failure_autopsy.csv" in text
-    assert "sweep_manifest.json" in text
-    assert max(table_row_counts(text)) < 174
-    glossary = find_glossary(text)
-    assert glossary and glossary_groups_nonempty(glossary)
-    assert glossary_summary_count(glossary) is not None
-    assert not unused_glossary_terms(text)
+    cond_sde = load_condition(root / "sde_tau0.3")
+    assert cond_sde["sampler"] == "sde"
+    assert cond_sde["tau"] == 0.3
+    assert cond_sde["M"] == 2 and cond_sde["K"] == 4
 
 
 def _make_autopsy_condition(tmp_path: Path) -> Path:
@@ -498,44 +426,6 @@ def test_compute_failure_autopsy_geometry(tmp_path: Path) -> None:
     assert compute_failure_autopsy(run_dir) == autopsy
 
 
-def test_run_sweep_conditions_skip_and_force(tmp_path: Path) -> None:
+def test_parse_condition_spec() -> None:
     assert parse_condition_spec("sde:0.7") == ("sde", "0.7", 0.7)
     assert parse_condition_spec("ode:0.0") == ("ode", "0.0", 0.0)
-    root = tmp_path / "sweep"
-    existing = root / "sde_tau0.01"
-    cal_dir = existing / "calibration_report"
-    cal_dir.mkdir(parents=True)
-    ens_path = existing / "ensemble_summary.json"
-    cal_path = cal_dir / "calibration_summary.json"
-    ens_path.write_text('{"keep": "ensemble"}')
-    cal_path.write_text('{"keep": "calibration"}')
-    calls: list[tuple[str, str, float]] = []
-
-    def stub(manifest, run_dir, sampler, tau, params):
-        calls.append((Path(run_dir).name, sampler, tau))
-        run_dir = Path(run_dir)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "ensemble_summary.json").write_text("{}")
-        out_cal = run_dir / "calibration_report"
-        out_cal.mkdir(exist_ok=True)
-        (out_cal / "calibration_summary.json").write_text("{}")
-
-    manifest = run_sweep_conditions(
-        None, root, ["sde:0.01", "sde:0.7"],
-        execute_condition=stub, build_report=False)
-    assert ens_path.read_text() == '{"keep": "ensemble"}'
-    assert cal_path.read_text() == '{"keep": "calibration"}'
-    assert calls == [("sde_tau0.7", "sde", 0.7)]
-    statuses = [c["status"] for c in manifest["conditions"]]
-    assert statuses == ["skipped", "ran"]
-    assert [c["condition"] for c in manifest["conditions"]] == [
-        "sde:0.01", "sde:0.7"]
-    assert manifest["format"] == "foldit-tau-sweep-run-manifest-v1"
-    assert "git_commit" in manifest and "args" in manifest
-    assert manifest["args"]["num_samples"] == 25
-    assert (root / "sweep_manifest.json").exists()
-    forced = run_sweep_conditions(
-        None, root, ["sde:0.01"], force=True,
-        execute_condition=stub, build_report=False)
-    assert forced["conditions"][0]["status"] == "ran"
-    assert calls[-1] == ("sde_tau0.01", "sde", 0.01)

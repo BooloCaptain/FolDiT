@@ -95,32 +95,23 @@ python -m foldit.evaluate
 Uses `training.output_dir/best.pt` unless `evaluation.checkpoint_path` or
 `--checkpoint` is provided. Results (`summary.json`, `per_protein.json`,
 `samples.npz`) are written under `training.output_dir/eval_*` using the
-canonical metric identifiers (see glossary below). By default the command
-also writes `evaluation_report.html` plus per-protein pages under
-`proteins/` (each with a 3D viewer and a structured HTML summary table).
-`--no-report` disables the report; `--plotly-js {directory,cdn,inline}`
-controls Plotly JS embedding (`directory` writes `plotly.min.js` once).
-`--seed` records the sampling seed in `summary.json` and `samples.npz`.
+canonical metric identifiers (see glossary below). The compute CLI emits
+JSON/CSV/NPZ only and never writes HTML. `--seed` records the sampling seed
+in `summary.json` and `samples.npz`.
 
-Post-hoc CPU report from an existing evaluation directory (no GPU, source
-directory is only read):
+### 5. Per-protein case-study viewer and condensed study report
 
 ```bash
-python -m foldit.evaluate \
-  --from-dir run/model_00 \
-  --output-dir run/eval_report_m00 \
-  --viz-proteins 9 --plotly-js directory
+# Interactive per-protein case-study page (pure CPU)
+python -m foldit.protein_viewer --protein 3g2b-1 \
+  --deep-ensemble <tau_dir> --single-model <single_dir> \
+  --mc-dropout <mc_dir> --plddt <plddt_dir> \
+  --out cases/3g2b-1.html
+
+# Condensed five-section paper report (pure CPU)
+python -m foldit.study_report report \
+  --study-root <tau_sweep_dir> --out <study_report_dir>
 ```
-
-### 5. Visualize saved samples
-
-```bash
-python -m foldit.visualize
-```
-
-Finds the newest `eval_*/samples.npz` under `training.output_dir`, or uses
-`evaluation.samples_path`. Set `evaluation.visualize_proteins` to control how
-many proteins are rendered.
 
 ### 6. Ensemble Report (uncertainty decomposition)
 
@@ -136,21 +127,20 @@ python -m foldit.ensemble --checkpoints ckpt_a.pt ckpt_b.pt \
 # Or evaluate a completed train_ensemble manifest directly
 python -m foldit.ensemble --manifest runs/ensemble/manifest.json
 
-# Post-hoc CPU report from existing archives (+ manifest metadata)
+# Summarize existing archives (+ manifest metadata)
 python -m foldit.ensemble \
   --archives run/uq/model_*/samples.npz \
   --manifest runs/sf2_ensemble/manifest.json \
-  --out run/uq/ensemble_report --plots 9 --report-only \
-  --plotly-js directory
+  --out run/uq/ensemble_summary --report-only
 ```
 
 `--archives` compares existing `samples.npz` files, `--checkpoints` runs
 `foldit.evaluate` for each checkpoint under `<out>/model_XX/` and then
 compares them, and `--manifest` resolves the completed `best.pt` paths from
 a `train_ensemble` manifest. `--manifest` may also accompany `--archives`
-to attach member metadata (seeds, checkpoint steps) to the report;
-`--manifest-meta` is the explicit equivalent. `--report-only` skips nothing
-but reuses existing `protein_XXXX.npz` files when present.
+to attach member metadata (seeds, checkpoint steps); `--manifest-meta` is
+the explicit equivalent. `--report-only` skips nothing but reuses existing
+`protein_XXXX.npz` files when present.
 
 For each matched `(id, chain)` the command writes `protein_XXXX.npz` with the
 plug-in ANOVA fields (`within`, `between`, `total`, `local_within`,
@@ -158,12 +148,8 @@ plug-in ANOVA fields (`within`, `between`, `total`, `local_within`,
 (`within_unbiased`, `between_unbiased`, `total_unbiased`,
 `local_within_unbiased`, `local_between_unbiased`, `local_total_unbiased`),
 plus `neighbor_count` and `mean_distance`. It also writes
-`ensemble_summary.json`, `ensemble_per_protein.csv`,
-`ensemble_report.html`, and per-protein 3D/2D/1D pages at
-`proteins/protein_XXXX_uncertainty.html` (each with a summary table that
-shows both Plug-in and Unbiased values; the active estimator is named in
-the figure title, subplot titles and colorbars). Ground truth (`true`) is
-optional: archives without it still produce the full report.
+`ensemble_summary.json` and `ensemble_per_protein.csv`. Ground truth
+(`true`) is optional: archives without it still produce the full summary.
 
 ### 7. Calibration Report (ground-truth-paired verification)
 
@@ -172,13 +158,11 @@ python -m foldit.calibration \
   --ensemble-dir run/uq_valid_k10_sde_tau0.01 \
   --manifest runs/sf2_ensemble/manifest.json \
   --out run/uq_valid_k10_sde_tau0.01/calibration_report \
-  --m-ablation 2 3 5 8 10 --m-repeats 20 --n-boot 1000 \
-  --examples 6 --plotly-js directory
+  --m-ablation 2 3 5 8 10 --m-repeats 20 --n-boot 1000
 ```
 
-Writes `calibration_summary.json`, `calibration_per_protein.csv`,
-`m_ablation.csv`, `calibration_report.html`, and diagnostic per-protein
-pages under `examples/`. Analyses: pooled residue-level Spearman/Pearson
+Writes `calibration_summary.json`, `calibration_per_protein.csv`, and
+`m_ablation.csv`. Analyses: pooled residue-level Spearman/Pearson
 with protein-clustered bootstrap 95% CIs, within-protein localization,
 per-protein correlations, selective-prediction risk-coverage curves
 (AURC / E-AURC with clustered CIs), high-error AUROC with CIs, decile
@@ -264,15 +248,16 @@ python -m foldit.evaluate --max-proteins 8 --num-samples 1 --sample-steps 20
 python -m foldit.evaluate --save-samples
 python -m foldit.evaluate --no-save-samples
 
-# Post-hoc CPU evaluation report (no GPU)
-python -m foldit.evaluate --from-dir <eval_dir> --output-dir <report_dir>
-
-# Rebuild only the ensemble report from existing archives
+# Rebuild only the ensemble summary from existing archives
 python -m foldit.ensemble --archives <uq>/model_*/samples.npz \
-  --out <report_dir> --report-only
+  --out <summary_dir> --report-only
 
-# Calibration report with M-scaling ablation
+# Calibration summary with M-scaling ablation
 python -m foldit.calibration --ensemble-dir <uq_dir> --out <cal_dir>
+
+# Condensed five-section study report
+python -m foldit.study_report report \
+  --study-root <tau_sweep_dir> --out <study_report_dir>
 ```
 
 ## Tests

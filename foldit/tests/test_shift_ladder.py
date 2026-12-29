@@ -13,10 +13,6 @@ import numpy as np
 import pytest
 
 from foldit import shift_ladder as sh
-from foldit.study_report import (
-    build_shift_flexibility_section,
-    build_study_report,
-)
 
 
 def _record(
@@ -398,32 +394,3 @@ def _make_shift_dir(tmp_path: Path) -> Path:
     (shift / "sumo1_3d.html").write_text("<html>stub</html>")
     return shift
 
-
-def test_study_report_renders_with_shift_dir(tmp_path: Path) -> None:
-    helpers = _study_helpers()
-    root = tmp_path / "study"
-    helpers._make_study_condition(root, "sde_tau0.01", "sde", 0.01, seed=2)
-    helpers._make_study_condition(root, "sde_tau1.5", "sde", 1.5, seed=4)
-    shift = _make_shift_dir(tmp_path)
-    out = tmp_path / "out"
-    build_study_report(
-        study_root=root, out_dir=out, cold_ref="sde:0.01",
-        conditions=["sde:0.01", "sde:1.5"], shift_dir=shift)
-    page = (out / "study_report.html").read_text(encoding="utf-8")
-    plain = html.unescape(page)
-    assert "4-Rung Distribution Shift Ladder" in plain
-    assert "Error Tracking Across Shift Regimes" in plain
-    assert "4-Rung Distribution-Shift Summary" in plain
-    assert "OOD Detection AUROC Matrix" in plain
-    assert "SUMO-1 (1A5R)" in plain
-    assert "sumo1_3d.html" in plain
-    assert 'id="shift-ladder"' in page
-    summary_doc = json.loads(
-        (out / "study_summary.json").read_text(encoding="utf-8"))
-    section_ids = [s["id"] for s in summary_doc["sections"]]
-    assert "distribution-shift-flexibility" in section_ids
-    section = build_shift_flexibility_section(shift, out_dir=out)
-    assert section.id == "distribution-shift-flexibility"
-    assert section.nav_label == "Distribution Shift & Flexibility"
-    assert section.used_terms
-    assert section.summary_data["rungs"]["denovo"]["n"] == 4
