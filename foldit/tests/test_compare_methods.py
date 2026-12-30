@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from foldit.calibration import run_calibration
 from foldit.compare_methods import (
     METHOD_KEYS,
     build_plddt_diagnostics_summary,
@@ -385,3 +386,32 @@ def test_load_distance_method_computes_nll_and_unbiased_fields(
     assert method.local_nll_protein is not None
     assert np.isfinite(method.protein_unc).any()
     assert np.isfinite(method.residue_unc[method.valid]).any()
+
+
+def test_local_nll_parity_with_calibration(tmp_path: Path) -> None:
+    """Regression: compare_methods NLL/PI95 must match calibration."""
+    deep = _make_archive_set(tmp_path, "deep", m=3, k=4, seed=9)
+    paths = sorted(deep.glob("model_*/samples.npz"))
+    floor = 1e-2
+    method = load_distance_method(
+        paths, key="deep_ensemble", label="Deep",
+        short_label="Deep", cutoff=15.0,
+        thresholds=(0.5, 1.0, 2.0, 4.0), var_floor=floor, seed=42)
+    cal_dir = tmp_path / "cal"
+    run_calibration(
+        paths, cal_dir, cutoff=15.0,
+        thresholds=(0.5, 1.0, 2.0, 4.0), m_ablation=(),
+        m_repeats=1, n_boot=10, seed=42)
+    cal = json.loads(
+        (cal_dir / "calibration_summary.json").read_text())
+    for region in ("global", "local"):
+        cmp_block = method.nll_summary["regions"][region]
+        cal_block = cal["pairwise_nll"]["regions"][region][
+            "ensemble_total_unbiased"]
+        assert np.isclose(cmp_block["nll"], cal_block["nll"], atol=1e-9)
+        assert np.isclose(
+            cmp_block["pi95_coverage"], cal_block["pi95_coverage"],
+            atol=1e-9)
+        assert np.isclose(
+            cmp_block["n_pairs_mean"], cal_block["n_pairs_mean"],
+            atol=1e-9)

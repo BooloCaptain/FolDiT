@@ -21,8 +21,10 @@ from foldit.plddt import (
     NDimRoPE,
     PlddtHeadSF1,
     RMSNorm,
+    ReplayBuffer,
     _StandardTransformerBlock,
     _apply_ndim_rope,
+    _lr_for_step,
     _rollout_batch_data,
     calibration_stats,
     evaluate_rollout_set,
@@ -32,8 +34,10 @@ from foldit.plddt import (
     load_rollout_cache,
     masked_bin_cross_entropy,
     plddt_bin_centers,
+    select_best_history_row,
     select_cohort_records,
     select_onthefly_records,
+    select_replay_records,
     swiglu_hidden_dim,
 )
 
@@ -440,3 +444,87 @@ def test_evaluate_rollout_set_excludes_nan_targets() -> None:
     assert res["n_residues"] == 11
     for key in ("ce_nats", "mae", "rmse", "ece", "spearman"):
         assert np.isfinite(res[key])
+    assert "protein_rho" in res
+
+
+def test_replay_buffer_fifo_eviction_and_sampling() -> None:
+    buf = ReplayBuffer(3, max_len=5, d_model=2)
+    assert len(buf) == 0
+    assert buf.memory_bytes > 0
+    first = np.ones((2, 5, 2), dtype=np.float32)
+    lddt1 = np.full((2, 5), 0.25, dtype=np.float32)
+    valid1 = np.ones((2, 5), dtype=np.uint8)
+    valid1[1, 3] = 0
+    buf.add_batch(first, lddt1, valid1, lengths=[3, 4])
+    assert len(buf) == 2
+    assert buf.residue_index[0].tolist() == [0, 1, 2, -1, -1]
+    assert buf.residue_index[1].tolist() == [0, 1, 2, 3, -1]
+    assert not bool(buf.valid[1, 3])
+    second = np.full((2, 5, 2), 7.0, dtype=np.float32)
+    buf.add_batch(
+        second, np.full((2, 5), 0.75, dtype=np.float32),
+        np.ones((2, 5), dtype=bool), lengths=[2, 2])
+    # FIFO: slot 0 held the oldest rollout and is overwritten first.
+    assert len(buf) == 3
+    assert torch.allclose(
+        buf.h_flow[0][:2].float(), torch.full((2, 2), 7.0))
+    assert buf.residue_index[0].tolist() == [0, 1, -1, -1, -1]
+    assert float(buf.lddt[0, 0]) == np.float16(0.75)
+    g1 = torch.Generator().manual_seed(3)
+    g2 = torch.Generator().manual_seed(3)
+    out_a = buf.sample_batch(4, generator=g1)
+    out_b = buf.sample_batch(4, generator=g2)
+    assert out_a["h_flow"].shape == (4, 5, 2)
+    assert out_a["lddt"].shape == (4, 5)
+    assert out_a["valid"].shape == (4, 5)
+    assert out_a["residue_index"].shape == (4, 5)
+    assert torch.equal(out_a["residue_index"], out_b["residue_index"])
+
+
+def test_select_replay_records_excludes_id_clusters() -> None:
+    train = _synthetic_train_records(12)
+    train[0]["cluster"] = "idc"
+    train[1]["cluster"] = "idc"
+    id_records = [dict(train[0]), dict(train[2])]
+    train_split, valid_split, id_split, stats = select_replay_records(
+        train, [], id_records, None, seed=1)
+    assert len(id_split) == 2
+    assert len(valid_split) == 0
+    kept = {r["file"] for r in train_split}
+    for rec in train[:3]:
+        assert rec["file"] not in kept
+    assert stats["n_train"] == len(train_split)
+    assert stats["n_train_excluded_by_id_cluster"] == 3
+    assert stats["id_id_overlap"] == 0
+    assert stats["id_sequence_overlap"] == 0
+    assert stats["id_cluster_overlap"] == 0
+    assert stats["test_split_read"] is False
+    train_clusters = {r["cluster"] for r in train_split}
+    id_clusters = {r["cluster"] for r in id_split}
+    assert not (train_clusters & id_clusters)
+    id_seqs = {r["seq"] for r in id_split}
+    assert not ({r["seq"] for r in train_split} & id_seqs)
+
+
+def test_post_warmup_checkpoint_selection_gating() -> None:
+    history = [
+        {"step": 250, "valid_ce": 0.5},
+        {"step": 500, "valid_ce": 2.0},
+        {"step": 750, "valid_ce": 1.8},
+        {"step": 1000, "valid_ce": 2.1},
+    ]
+    row = select_best_history_row(history, min_step=500)
+    assert row is not None and row["step"] == 750
+    early = select_best_history_row(history, min_step=250)
+    assert early is not None and early["step"] == 250
+
+
+def test_lr_schedule_warmup_and_cosine_endpoints() -> None:
+    base, total, warmup = 1e-4, 4500, 300
+    kwargs = {"warmup_steps": warmup, "min_lr_ratio": 0.01}
+    assert np.isclose(
+        _lr_for_step(0, total, base, **kwargs), 1e-6)
+    assert np.isclose(
+        _lr_for_step(warmup, total, base, **kwargs), base)
+    assert np.isclose(
+        _lr_for_step(total, total, base, **kwargs), 1e-6)

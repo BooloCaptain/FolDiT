@@ -21,7 +21,6 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +210,7 @@ def load_distance_method(
         coords_i = coords_stack[:, i].reshape(
             total_draws, lmax, 3)[:, idx, :].astype(np.float64)
         true_i = true_all[i][idx].astype(np.float64)
-        d_true = _pairwise_distances(true_i)[0]
+        d_true = _pairwise_distances(true_i)
         if M >= 2:
             x = coords_i.reshape(M, K, lv, 3)
             scores = decompose_uncertainty(x, cutoff=cutoff)

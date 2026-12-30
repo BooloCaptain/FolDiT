@@ -272,8 +272,20 @@ def _build_section_one(
     id_split = get_path(
         diag, "shift_ladder", "id_overlap_with_train_split") or {}
     n_held = number(id_split.get("n_internal_val"))
+    n_disjoint = number(id_split.get("n_disjoint"))
     n_train_overlap = number(id_split.get("n_plddt_train"))
+    if not np.isfinite(n_held) or n_held <= 0:
+        n_held = n_disjoint
+    if not np.isfinite(n_disjoint):
+        n_disjoint = n_held
+    n_total = number(id_split.get("n_total"))
+    if not np.isfinite(n_total):
+        n_total = n_disjoint + (
+            n_train_overlap if np.isfinite(n_train_overlap) else 0.0)
     n_held_text = str(int(n_held)) if np.isfinite(n_held) else "—"
+    n_disjoint_text = (
+        str(int(n_disjoint)) if np.isfinite(n_disjoint) else "—")
+    n_total_text = str(int(n_total)) if np.isfinite(n_total) else "—"
     n_train_text = (
         str(int(n_train_overlap))
         if np.isfinite(n_train_overlap) else "—")
@@ -319,7 +331,8 @@ def _build_section_one(
             "reranking use the matched single-model K = 250 evaluation. "
             "Clash excess (< 0.003 Å/res across both splits) is omitted "
             "from the table rows. ID held-out pLDDT SF1 calibration "
-            f"(n = {n_held_text}; {n_train_text} of 174 ID proteins in "
+            f"(n = {n_held_text}; {n_disjoint_text}/{n_total_text} "
+            f"disjoint ID chains, {n_train_text} of 174 ID proteins in "
             "pLDDT-train): "
             f"ECE {fmt(id_disjoint.get('ece10_residue'), 3)}, "
             f"bias {signed(id_disjoint.get('signed_bias_residue'), 3)}. "
@@ -1709,7 +1722,7 @@ def build_study_report(
         baselines_dir, study_root_path, "baselines_valid_k25_tau1.0")
     plddt_path = (
         Path(plddt_dir) if plddt_dir is not None
-        else study_root_path.parent / "plddt_sf1_onthefly_m00_tau1.0"
+        else study_root_path.parent / "plddt_sf1_replay_m00_tau1.0"
     )
     plddt_opt = plddt_path if plddt_path.is_dir() else None
     cases_path = (

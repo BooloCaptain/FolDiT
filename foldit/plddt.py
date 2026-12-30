@@ -9,9 +9,10 @@ bias, and a SwiGLU MLP (``w2`` with bias). Logits are produced by
 (centres 0.01, 0.03, ..., 0.99).
 
 Training supports both a fixed train-only rollout cache (``train``) and
-on-the-fly rollouts from the frozen trunk (``train-onthefly``). Both use pure
-per-protein mean 50-bin cross-entropy with the SimpleFold ``mask_no_match``
-validity filter (residues without a neighbour within 15 A are excluded through
+on-the-fly rollouts from the frozen trunk (``train-onthefly``) with a rolling
+FIFO replay buffer (``plddt_sf1_replay``). Both use pure per-protein mean
+50-bin cross-entropy with the SimpleFold ``mask_no_match`` validity filter
+(residues without a neighbour within 15 A are excluded through
 ``valid & isfinite(lddt_true)``). The ``test`` split is never read, cached or
 evaluated.
 """
@@ -63,6 +64,16 @@ ROLLOUT_STEPS = 200
 ROLLOUT_TAU = 1.0
 ROLLOUT_ETA = 0.05
 ROLLOUT_SAMPLER = "sde"
+REPLAY_BUFFER_CAPACITY = 2048
+REPLAY_PREFILL_BATCHES = 8
+REPLAY_ROLLOUT_BATCHES = 450
+REPLAY_STEPS_PER_BATCH = 10
+REPLAY_EVAL_EVERY = 250
+REPLAY_WARMUP_STEPS = 300
+REPLAY_MIN_SELECT_STEP = 500
+REPLAY_GRAD_CLIP = 2.0
+VALID_SPLIT_SIZE = 174
+ID_SUBSET_SIZE = 174
 
 
 def swiglu_hidden_dim(
@@ -639,6 +650,106 @@ def _candidate_train_pool(
     candidates.sort(key=lambda r: (
         str(r["file"]), str(r.get("chain", ""))))
     return candidates, valid_seqs
+
+
+def select_replay_records(
+    train_records: Sequence[Mapping[str, Any]],
+    valid_records: Sequence[Mapping[str, Any]],
+    id_records: Sequence[Mapping[str, Any]],
+    present_hashes: set[str] | None,
+    *,
+    seed: int = DEFAULT_SEED,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
+]:
+    """Build disjoint replay splits: train, valid and ``id_diag``.
+
+    ``plddt_train`` is every filtered train monomer except all train
+    monomers sharing an ID, sequence or cluster with ``id_records``
+    (``id_train_174``).  ``valid`` and ``id_diag`` are fixed evaluation
+    cohorts and never contribute gradient updates.
+    """
+    if not id_records:
+        raise ValueError("id_records must not be empty")
+    id_selected = [dict(r) for r in id_records]
+    candidates, valid_seqs = _candidate_train_pool(
+        train_records, valid_records, present_hashes)
+    valid_kept = [
+        dict(r) for r in valid_records if _passes_monomer_filters(r)]
+    valid_ids = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in valid_kept}
+    valid_clusters = {_cluster_key(r) for r in valid_kept}
+    id_keys = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in id_selected}
+    id_seqs = {str(r["seq"]) for r in id_selected}
+    id_clusters = {_cluster_key(r) for r in id_selected}
+    for rec in id_selected:
+        for field in ("file", "chain", "length", "seq", "offset"):
+            if field not in rec:
+                raise ValueError(
+                    f"id_diag record missing required field {field!r}")
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for rec in candidates:
+        groups.setdefault(_cluster_key(rec), []).append(rec)
+    excluded_cluster_members = sum(
+        len(groups[c]) for c in id_clusters if c in groups)
+    train_selected = sorted(
+        [
+            r for r in candidates
+            if _cluster_key(r) not in id_clusters
+            and (str(r["file"]), str(r.get("chain", ""))) not in id_keys
+            and str(r["seq"]) not in id_seqs
+        ],
+        key=lambda r: (str(r["file"]), str(r.get("chain", ""))),
+    )
+    train_keys = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in train_selected}
+    train_seqs = {str(r["seq"]) for r in train_selected}
+    train_clusters = {_cluster_key(r) for r in train_selected}
+    if train_keys & id_keys:
+        raise ValueError("plddt_train overlaps id_diag IDs")
+    if train_seqs & id_seqs:
+        raise ValueError("plddt_train overlaps id_diag sequences")
+    if train_clusters & id_clusters:
+        raise ValueError("plddt_train overlaps id_diag clusters")
+    if (train_keys | id_keys) & valid_ids:
+        raise ValueError("replay train/id splits overlap valid IDs")
+    if (train_seqs | id_seqs) & valid_seqs:
+        raise ValueError("replay train/id splits overlap valid sequences")
+    if (train_clusters | id_clusters) & valid_clusters:
+        raise ValueError("replay train/id splits overlap valid clusters")
+    stats = {
+        "n_train_candidates": len(candidates),
+        "n_train": len(train_selected),
+        "n_valid": len(valid_kept),
+        "n_id_diag": len(id_selected),
+        "n_id_excluded_ids": len(id_keys),
+        "n_id_excluded_clusters": len(id_clusters),
+        "n_train_excluded_by_id_cluster": int(excluded_cluster_members),
+        "n_train_excluded_total": (
+            len(candidates) - len(train_selected)),
+        "n_unique_clusters_train": len(train_clusters),
+        "n_unique_clusters_valid": len(valid_clusters),
+        "n_unique_clusters_id_diag": len(id_clusters),
+        "id_id_overlap": 0,
+        "id_sequence_overlap": 0,
+        "id_cluster_overlap": 0,
+        "valid_id_overlap": 0,
+        "valid_sequence_overlap": 0,
+        "valid_cluster_overlap": 0,
+        "test_split_read": False,
+        "seed": int(seed),
+        "length_histogram_train": dict(sorted(Counter(
+            int(r["length"]) for r in train_selected).items())),
+        "length_histogram_valid": dict(sorted(Counter(
+            int(r["length"]) for r in valid_kept).items())),
+        "length_histogram_id_diag": dict(sorted(Counter(
+            int(r["length"]) for r in id_selected).items())),
+    }
+    return train_selected, valid_kept, id_selected, stats
 
 
 def select_onthefly_records(
@@ -1387,10 +1498,12 @@ def _lr_for_step(
     warmup_steps: int,
     min_lr_ratio: float,
 ) -> float:
+    """Linear warmup ``min_lr -> base_lr`` then cosine decay to min_lr."""
     min_lr = float(base_lr) * float(min_lr_ratio)
     warmup = max(int(warmup_steps), 0)
     if warmup > 0 and step < warmup:
-        return float(base_lr) * float(step + 1) / float(warmup)
+        progress = min(max(float(step) / float(warmup), 0.0), 1.0)
+        return min_lr + (float(base_lr) - min_lr) * progress
     span = max(int(total_steps) - warmup, 1)
     progress = min(max(float(step - warmup) / float(span), 0.0), 1.0)
     return min_lr + 0.5 * (float(base_lr) - min_lr) * (
@@ -1408,13 +1521,14 @@ def _rollout_batch_data(
     generator: torch.Generator | None,
     device: torch.device,
     pad_to_len: int | None = None,
+    split: str = "train",
 ) -> dict[str, Any]:
     """Encode, sample SDE rollouts and return t=1 h_flow + hard lDDT."""
     from .data import collate_fn
     from .flow import sample, zero_com
 
     items = _build_cache_batch_items(
-        cfg, parsed_root, "train", records, reader)
+        cfg, parsed_root, split, records, reader)
     batch = collate_fn(
         items, int(cfg.data.pad_multiple), pad_to_len)
     esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
@@ -1486,6 +1600,7 @@ def _collect_rollout_set(
     pad_to_len: int,
     device: torch.device,
     label: str = "rollouts",
+    split: str = "train",
 ) -> dict[str, Any]:
     """Generate a fixed deterministic rollout set for ``records``."""
     N = len(records)
@@ -1508,7 +1623,7 @@ def _collect_rollout_set(
         out = _rollout_batch_data(
             cfg, model, chunk, parsed_root=parsed_root, reader=reader,
             num_samples=K, generator=gen, device=device,
-            pad_to_len=L)
+            pad_to_len=L, split=split)
         B = len(chunk)
         h_flow[start:end] = out["h_flow"]
         lddt[start:end] = out["lddt"]
@@ -1525,6 +1640,32 @@ def _collect_rollout_set(
     }
 
 
+def _protein_level_means(
+    row_pred: np.ndarray,
+    row_true: np.ndarray,
+    n_prot: int,
+    k_draws: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average per-row predictions/truths over K draws per protein."""
+    if n_prot <= 0 or k_draws <= 0 or row_pred.size != n_prot * k_draws:
+        return np.full(n_prot, np.nan), np.full(n_prot, np.nan)
+    p_mat = row_pred.reshape(n_prot, k_draws)
+    t_mat = row_true.reshape(n_prot, k_draws)
+    p_cnt = np.isfinite(p_mat).sum(axis=1)
+    t_cnt = np.isfinite(t_mat).sum(axis=1)
+    prot_pred = np.where(
+        p_cnt > 0,
+        np.nansum(p_mat, axis=1) / np.maximum(p_cnt, 1),
+        np.nan,
+    )
+    prot_true = np.where(
+        t_cnt > 0,
+        np.nansum(t_mat, axis=1) / np.maximum(t_cnt, 1),
+        np.nan,
+    )
+    return prot_pred, prot_true
+
+
 def evaluate_rollout_set(
     head: nn.Module,
     rollouts: Mapping[str, Any],
@@ -1534,14 +1675,22 @@ def evaluate_rollout_set(
 ) -> dict[str, Any]:
     """Evaluate ``head`` on fixed rollout arrays with mask_no_match."""
     head.eval()
-    h_flow = np.asarray(rollouts["h_flow"])
-    lddt = np.asarray(rollouts["lddt"])
-    valid = np.asarray(rollouts["valid"])
-    if h_flow.ndim == 4:
-        h_flow = h_flow.reshape(-1, h_flow.shape[-2], h_flow.shape[-1])
-        lddt = lddt.reshape(-1, lddt.shape[-1])
-        valid = valid.reshape(-1, valid.shape[-1])
+    h_raw = np.asarray(rollouts["h_flow"])
+    lddt_raw = np.asarray(rollouts["lddt"])
+    valid_raw = np.asarray(rollouts["valid"])
+    if h_raw.ndim == 4:
+        n_prot = int(h_raw.shape[0])
+        k_draws = int(h_raw.shape[1])
+        h_flow = h_raw.reshape(-1, h_raw.shape[-2], h_raw.shape[-1])
+        lddt = lddt_raw.reshape(-1, lddt_raw.shape[-1])
+        valid = valid_raw.reshape(-1, valid_raw.shape[-1])
+    else:
+        n_prot = int(h_raw.shape[0])
+        k_draws = 1
+        h_flow, lddt, valid = h_raw, lddt_raw, valid_raw
     N = h_flow.shape[0]
+    row_pred = np.full(N, np.nan, dtype=np.float64)
+    row_true = np.full(N, np.nan, dtype=np.float64)
     centers = head.bin_centers
     sum_abs = 0.0
     sum_sq = 0.0
@@ -1562,6 +1711,17 @@ def evaluate_rollout_set(
             logits = head(hf, vd)
             pred = expected_plddt(logits, centers)
             mask = finite_lddt_mask(vd, ld)
+            mask_p = mask.to(pred.dtype)
+            denom = mask_p.sum(dim=1)
+            has = denom > 0
+            row_pred_t = (
+                (pred * mask_p).sum(dim=1) / denom.clamp_min(1.0))
+            row_true_t = ((ld * mask_p).sum(dim=1) / denom.clamp_min(1.0))
+            rp = row_pred_t.cpu().numpy()
+            rt = row_true_t.cpu().numpy()
+            hh = has.cpu().numpy()
+            row_pred[start:end] = np.where(hh, rp, np.nan)
+            row_true[start:end] = np.where(hh, rt, np.nan)
             count = int(mask.sum().item())
             if count == 0:
                 continue
@@ -1572,7 +1732,6 @@ def evaluate_rollout_set(
             mask_f = mask.to(nll.dtype)
             per_row = (nll * mask_f).sum(dim=1) / mask_f.sum(
                 dim=1).clamp_min(1.0)
-            has = mask.any(dim=1)
             ce_sum += float(per_row[has].sum().item())
             ce_rows += int(has.sum().item())
             n_res += count
@@ -1582,18 +1741,26 @@ def evaluate_rollout_set(
         return {
             "ce_nats": float("nan"), "mae": float("nan"),
             "rmse": float("nan"), "ece": float("nan"),
-            "spearman": float("nan"), "n_residues": 0,
+            "spearman": float("nan"), "protein_rho": float("nan"),
+            "n_residues": 0,
         }
     pred_cat = np.concatenate(pred_all)
     true_cat = np.concatenate(true_all)
     ece = float(calibration_stats(
         pred_cat, true_cat, None, n_bins=10)["ece"])
+    prot_pred, prot_true = _protein_level_means(
+        row_pred, row_true, n_prot, k_draws)
+    keep = np.isfinite(prot_pred) & np.isfinite(prot_true)
+    protein_rho = (
+        spearman(prot_pred[keep], prot_true[keep])
+        if int(keep.sum()) >= 2 else float("nan"))
     return {
         "ce_nats": ce_sum / max(ce_rows, 1),
         "mae": sum_abs / n_res,
         "rmse": float(math.sqrt(sum_sq / n_res)),
         "ece": ece,
         "spearman": spearman(pred_cat, true_cat),
+        "protein_rho": float(protein_rho),
         "n_residues": int(n_res),
     }
 
@@ -1627,21 +1794,181 @@ def _load_val_rollouts(path: Path) -> dict[str, Any]:
         }
 
 
+def _default_id_subset_path(checkpoint_path: Path | str) -> Path:
+    return (
+        Path(checkpoint_path).parents[1]
+        / "shift_ladder_k25_tau1.0" / "id_subset_174.json"
+    )
+
+
+def _load_id_subset_records(
+    source: Path | str | None,
+    checkpoint_path: Path | str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if source is None:
+        path = _default_id_subset_path(checkpoint_path)
+    else:
+        path = Path(source)
+    if path.is_dir():
+        path = path / "id_subset_174.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"id_train_174 subset manifest not found: {path}")
+    doc = _read_json(path)
+    records = [dict(r) for r in (doc.get("records") or [])]
+    if not records:
+        raise ValueError(f"ID subset manifest has no records: {path}")
+    meta = {
+        "source": str(path),
+        "n": len(records),
+        "seed": doc.get("seed"),
+        "test_split_read": bool(doc.get("test_split_read", False)),
+    }
+    return records, meta
+
+
+class ReplayBuffer:
+    """CPU FIFO ring buffer of compact rollout tensors.
+
+    Each slot stores ``h_flow`` (fp16), ``lddt_true`` (fp16),
+    ``valid_mask`` (bool) and per-residue ``residue_index`` (int16).
+    """
+
+    def __init__(
+        self,
+        capacity: int,
+        *,
+        max_len: int,
+        d_model: int,
+        dtype: torch.dtype = torch.float16,
+    ) -> None:
+        if int(capacity) < 1 or int(max_len) < 1 or int(d_model) < 1:
+            raise ValueError("capacity, max_len and d_model must be > 0")
+        self.capacity = int(capacity)
+        self.max_len = int(max_len)
+        self.d_model = int(d_model)
+        self.dtype = dtype
+        self.h_flow = torch.zeros(
+            (self.capacity, self.max_len, self.d_model), dtype=dtype)
+        self.lddt = torch.zeros(
+            (self.capacity, self.max_len), dtype=torch.float16)
+        self.valid = torch.zeros(
+            (self.capacity, self.max_len), dtype=torch.bool)
+        self.residue_index = torch.full(
+            (self.capacity, self.max_len), -1, dtype=torch.int16)
+        self.write_pos = 0
+        self.size = 0
+
+    def __len__(self) -> int:
+        return int(self.size)
+
+    @property
+    def memory_bytes(self) -> int:
+        return int(
+            self.h_flow.numel() * self.h_flow.element_size()
+            + self.lddt.numel() * self.lddt.element_size()
+            + self.valid.numel() * self.valid.element_size()
+            + self.residue_index.numel()
+            * self.residue_index.element_size())
+
+    def add_batch(
+        self,
+        h_flow: np.ndarray | torch.Tensor,
+        lddt: np.ndarray | torch.Tensor,
+        valid: np.ndarray | torch.Tensor,
+        lengths: Sequence[int] | None = None,
+    ) -> None:
+        hf = torch.as_tensor(h_flow)
+        if hf.ndim == 4 and hf.shape[1] == 1:
+            hf = hf[:, 0]
+        ld = torch.as_tensor(lddt)
+        if ld.ndim == 3 and ld.shape[1] == 1:
+            ld = ld[:, 0]
+        vd = torch.as_tensor(valid)
+        if vd.ndim == 3 and vd.shape[1] == 1:
+            vd = vd[:, 0]
+        vd = vd.to(torch.bool)
+        batch_n = int(hf.shape[0])
+        if ld.shape[0] != batch_n or vd.shape[0] != batch_n:
+            raise ValueError("Mismatched replay batch dimensions")
+        if lengths is None:
+            lengths = [int(vd[b].sum().item()) for b in range(batch_n)]
+        for b in range(batch_n):
+            length = min(max(int(lengths[b]), 0), self.max_len)
+            slot = int(self.write_pos)
+            self.h_flow[slot].zero_()
+            self.lddt[slot].zero_()
+            self.valid[slot].zero_()
+            self.residue_index[slot].fill_(-1)
+            if length > 0:
+                self.h_flow[slot, :length] = hf[b, :length].to(
+                    self.dtype)
+                self.lddt[slot, :length] = ld[b, :length].to(
+                    torch.float16)
+                self.valid[slot, :length] = vd[b, :length]
+                self.residue_index[slot, :length] = torch.arange(
+                    length, dtype=torch.int16)
+            self.write_pos = (slot + 1) % self.capacity
+            self.size = min(self.size + 1, self.capacity)
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if self.size == 0:
+            raise ValueError("Cannot sample from an empty replay buffer")
+        idx = torch.randint(
+            0, self.size, (int(batch_size),), generator=generator)
+        return {
+            "h_flow": self.h_flow[idx].to(torch.float32),
+            "lddt": self.lddt[idx].to(torch.float32),
+            "valid": self.valid[idx].to(torch.float32),
+            "residue_index": self.residue_index[idx].clone(),
+        }
+
+
+def select_best_history_row(
+    history: Sequence[Mapping[str, Any]],
+    *,
+    min_step: int = REPLAY_MIN_SELECT_STEP,
+    metric: str = "valid_ce",
+) -> dict[str, Any] | None:
+    """Select lowest ``metric`` row whose step is >= ``min_step``."""
+    eligible = [
+        dict(row) for row in history
+        if int(row.get("step", -1)) >= int(min_step)
+        and np.isfinite(float(row.get(metric, float("nan"))))
+    ]
+    if eligible:
+        return min(
+            eligible, key=lambda row: (
+                float(row[metric]), int(row["step"])))
+    if history:
+        return dict(history[-1])
+    return None
+
+
 def train_plddt_head_onthefly(
     cfg: Any,
     checkpoint_path: Path | str,
     out_dir: Path | str,
     *,
-    prior_val_source: Path | str | None = None,
-    steps: int = 480,
-    batch_size: int = 64,
+    id_subset_source: Path | str | None = None,
+    rollout_batches: int = REPLAY_ROLLOUT_BATCHES,
+    steps_per_batch: int = REPLAY_STEPS_PER_BATCH,
+    prefill_batches: int = REPLAY_PREFILL_BATCHES,
+    batch_size: int = 32,
+    buffer_capacity: int = REPLAY_BUFFER_CAPACITY,
     lr: float = DEFAULT_LR,
-    weight_decay: float = DEFAULT_WEIGHT_DECAY,
-    warmup_steps: int = 48,
+    weight_decay: float = 0.0,
+    warmup_steps: int = REPLAY_WARMUP_STEPS,
     min_lr_ratio: float = 0.01,
-    grad_clip: float = 1.0,
+    grad_clip: float = REPLAY_GRAD_CLIP,
     val_k: int = 2,
-    eval_every: int | None = None,
+    id_k: int = 2,
+    eval_every: int = REPLAY_EVAL_EVERY,
+    min_select_step: int = REPLAY_MIN_SELECT_STEP,
     seed: int = DEFAULT_SEED,
     d_model: int = DEFAULT_D_MODEL,
     n_heads: int = DEFAULT_N_HEADS,
@@ -1650,13 +1977,15 @@ def train_plddt_head_onthefly(
     parsed_dir: Path | str | None = None,
     esm_cache_dir: Path | str | None = None,
     device: torch.device | None = None,
-    force_val_rollouts: bool = False,
+    force_eval_rollouts: bool = False,
     print_every: int = 1,
 ) -> dict[str, Any]:
-    """On-the-fly SF1 rollout training with fixed internal-val rollouts."""
+    """Converged on-the-fly SF1 rollout training with a replay buffer."""
     from .cache import cache_pool_name, open_cache_reader
     from .evaluate import load_model_from_checkpoint
 
+    if int(rollout_batches) < 1 or int(steps_per_batch) < 1:
+        raise ValueError("rollout_batches and steps_per_batch must be > 0")
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
@@ -1669,30 +1998,11 @@ def train_plddt_head_onthefly(
     present = set(reader.meta.get("entries", {}).keys())
     train_meta = _read_json(parsed_root / "train_meta.json")
     valid_meta = _read_json(parsed_root / "valid_meta.json")
-    prior_val_records: list[dict[str, Any]] | None = None
-    if prior_val_source is not None:
-        src = Path(prior_val_source)
-        manifest_path = (
-            src / "rollout_manifest.json"
-            if src.is_dir() else src)
-        if manifest_path.is_dir():
-            manifest_path = manifest_path / "rollout_manifest.json"
-        prior_manifest = _read_json(manifest_path)
-        prior_val_records = [
-            dict(r) for r in prior_manifest.get("records", [])
-            if str(r.get("split")) == "internal_val"
-        ]
-    if prior_val_records is None:
-        # Deterministic fallback: same seed/size as the original split.
-        if present is not None:
-            _tr, prior_val_records, _ = select_cohort_records(
-                train_meta["records"], valid_meta["records"], present,
-                seed=seed)
-        else:
-            raise ValueError("prior_val_source is required")
-    train_recs, val_recs, stats = select_onthefly_records(
-        train_meta["records"], valid_meta["records"], present,
-        prior_val_records, seed=seed)
+    id_records, id_meta = _load_id_subset_records(
+        id_subset_source, checkpoint_path)
+    train_recs, valid_recs, id_diag_recs, stats = select_replay_records(
+        train_meta["records"], valid_meta["records"], id_records,
+        present, seed=seed)
 
     model = load_model_from_checkpoint(
         cfg, str(checkpoint_path), device)
@@ -1700,30 +2010,51 @@ def train_plddt_head_onthefly(
     for p in model.parameters():
         p.requires_grad_(False)
 
-    val_rollout_path = out_dir / "val_rollouts.npz"
-    val_rollouts: dict[str, Any] | None = None
-    if (
-        not force_val_rollouts
-        and val_rollout_path.is_file()
-    ):
-        cached = _load_val_rollouts(val_rollout_path)
-        if (
-            cached["K"] == int(val_k)
-            and cached["h_flow"].shape[0] == len(val_recs)
-            and list(cached["files"]) == [str(r["file"]) for r in val_recs]
-        ):
-            val_rollouts = cached
-            print("[PLDDT:onthefly] reusing fixed val rollouts", flush=True)
-    if val_rollouts is None:
+    def _eval_rollouts(
+        name: str,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        split: str,
+        reader_obj: Any,
+        k: int,
+        rollout_seed: int,
+        label: str,
+    ) -> tuple[Path, dict[str, Any]]:
+        path = out_dir / f"{name}_rollouts.npz"
+        if not force_eval_rollouts and path.is_file():
+            cached = _load_val_rollouts(path)
+            if (
+                cached["K"] == int(k)
+                and cached["h_flow"].shape[0] == len(records)
+                and list(cached["files"]) == [
+                    str(r["file"]) for r in records]
+            ):
+                print(
+                    f"[PLDDT:onthefly] reusing fixed {name} rollouts",
+                    flush=True)
+                return path, cached
         print(
-            f"[PLDDT:onthefly] generating fixed internal-val rollouts "
-            f"(N={len(val_recs)}, K={val_k})", flush=True)
-        val_rollouts = _collect_rollout_set(
-            cfg, model, val_recs, parsed_root=parsed_root, reader=reader,
-            num_samples=int(val_k), seed=int(seed) + 1000,
-            batch_size=int(batch_size), pad_to_len=MAX_LEN,
-            device=device, label="val-rollouts")
-        _save_val_rollouts(val_rollout_path, val_rollouts)
+            f"[PLDDT:onthefly] generating fixed {name} rollouts "
+            f"(N={len(records)}, K={k})", flush=True)
+        rollouts = _collect_rollout_set(
+            cfg, model, records, parsed_root=parsed_root,
+            reader=reader_obj, num_samples=int(k),
+            seed=int(rollout_seed), batch_size=int(batch_size),
+            pad_to_len=MAX_LEN, device=device, label=label,
+            split=split)
+        _save_val_rollouts(path, rollouts)
+        return path, rollouts
+
+    valid_reader = open_cache_reader(
+        str(esm_root), cache_pool_name(cfg, "valid"), drop_pages=False)
+    valid_rollout_path, valid_rollouts = _eval_rollouts(
+        "valid", valid_recs, split="valid", reader_obj=valid_reader,
+        k=int(val_k), rollout_seed=int(seed) + 1000,
+        label="valid-rollouts")
+    id_rollout_path, id_rollouts = _eval_rollouts(
+        "id_diag", id_diag_recs, split="train", reader_obj=reader,
+        k=int(id_k), rollout_seed=int(seed) + 2000,
+        label="id-diag-rollouts")
 
     base_cfg = _head_config(
         int(cfg.model.d_model), d_model=d_model, n_heads=n_heads,
@@ -1733,145 +2064,197 @@ def train_plddt_head_onthefly(
     base_cfg["ffn_hidden"] = int(head.ffn_hidden)
     optimizer = torch.optim.AdamW(
         head.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-    if eval_every is None:
-        eval_every = max(1, int(steps) // 10)
     eval_every = max(1, int(eval_every))
+    total_steps = int(rollout_batches) * int(steps_per_batch)
+    buffer = ReplayBuffer(
+        int(buffer_capacity), max_len=MAX_LEN,
+        d_model=int(cfg.model.d_model))
 
     history: list[dict[str, Any]] = []
     best_ce = float("inf")
     best_step = -1
     best_row: dict[str, Any] | None = None
-    best_mae = float("inf")
-    best_mae_step = -1
-    best_mae_row: dict[str, Any] | None = None
     train_ce_sum = 0.0
-    train_rows = 0
+    train_ce_count = 0
     fresh_rollouts = 0
     train_nan_total = 0
-    t0 = time.time()
     order = np.random.default_rng(int(seed)).permutation(len(train_recs))
     order_pos = 0
     epoch = 0
-    for step in range(int(steps)):
-        if order_pos >= len(order):
-            epoch += 1
-            order = np.random.default_rng(
-                int(seed) + 7919 * epoch).permutation(len(train_recs))
-            order_pos = 0
-        take = min(int(batch_size), len(order) - order_pos)
-        idxs = order[order_pos:order_pos + take]
-        order_pos += take
-        batch_recs = [train_recs[int(i)] for i in idxs]
+    fresh_batch_seq = 0
+
+    def _next_fresh_batch() -> list[dict[str, Any]]:
+        nonlocal order, order_pos, epoch
+        if not train_recs:
+            raise ValueError("No plddt_train records available")
+        target = min(int(batch_size), len(train_recs))
+        picked: list[dict[str, Any]] = []
+        while len(picked) < target:
+            if order_pos >= len(order):
+                epoch += 1
+                order = np.random.default_rng(
+                    int(seed) + 7919 * epoch).permutation(
+                        len(train_recs))
+                order_pos = 0
+            take = min(target - len(picked), len(order) - order_pos)
+            idxs = order[order_pos:order_pos + take]
+            order_pos += take
+            picked.extend(train_recs[int(i)] for i in idxs)
+        return picked
+
+    def _generate_to_buffer(prefix: str) -> None:
+        nonlocal fresh_rollouts, train_nan_total, fresh_batch_seq
+        batch_recs = _next_fresh_batch()
         gen = torch.Generator(device=device)
-        gen.manual_seed(int(seed) * 1_000_003 + int(step) + 17)
+        gen.manual_seed(
+            int(seed) * 1_000_003 + fresh_batch_seq * 7919 + 17)
         batch = _rollout_batch_data(
             cfg, model, batch_recs, parsed_root=parsed_root,
-            reader=reader, num_samples=1, generator=gen, device=device)
+            reader=reader, num_samples=1, generator=gen,
+            device=device)
+        buffer.add_batch(
+            batch["h_flow"][:, 0], batch["lddt"][:, 0],
+            batch["valid"][:, 0], lengths=batch["lengths"])
         fresh_rollouts += len(batch_recs)
         train_nan_total += int(batch["mask_no_match_nan_count"])
-        h_flow = torch.from_numpy(
-            batch["h_flow"][:, 0].astype(np.float32)).to(device)
-        lddt = torch.from_numpy(
-            batch["lddt"][:, 0].astype(np.float32)).to(device)
-        valid = torch.from_numpy(
-            batch["valid"][:, 0].astype(np.float32)).to(device)
-        head.train()
-        logits = head(h_flow, valid)
-        loss = masked_bin_cross_entropy(logits, lddt, valid)
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(head.parameters(), grad_clip)
-        step_lr = _lr_for_step(
-            step, int(steps), float(lr),
-            warmup_steps=int(warmup_steps), min_lr_ratio=min_lr_ratio)
-        for group in optimizer.param_groups:
-            group["lr"] = step_lr
-        optimizer.step()
-        mask = finite_lddt_mask(valid, lddt)
-        n_rows = int(mask.any(dim=1).sum().item())
-        train_ce_sum += float(loss.item()) * max(n_rows, 1)
-        train_rows += max(n_rows, 1)
-        is_last = (step + 1) == int(steps)
-        if (step + 1) % eval_every == 0 or is_last:
-            val_metrics = evaluate_rollout_set(
-                head, val_rollouts, device=device)
-            train_ce = train_ce_sum / max(train_rows, 1)
-            row: dict[str, Any] = {
-                "step": int(step + 1),
-                "epoch": int(epoch + 1),
-                "lr": float(step_lr),
-                "train_ce_nats": float(train_ce),
-                "val_ce_nats": float(val_metrics["ce_nats"]),
-                "val_mae": float(val_metrics["mae"]),
-                "val_rmse": float(val_metrics["rmse"]),
-                "val_ece": float(val_metrics["ece"]),
-                "val_spearman": float(val_metrics["spearman"]),
-                "val_n_residues": int(val_metrics["n_residues"]),
-                "fresh_rollouts_seen": int(fresh_rollouts),
-                "val_rollouts_seen": int(
-                    len(val_recs) * int(val_k)),
-                "mask_no_match_nan_count": int(train_nan_total),
-                "wall_seconds": float(time.time() - t0),
-            }
-            history.append(row)
-            if (step + 1) % max(int(print_every) * eval_every, 1) == 0 \
-                    or is_last:
-                print(
-                    f"[PLDDT:onthefly] step {step + 1}/{steps} "
-                    f"train_ce={train_ce:.4f} "
-                    f"val_mae={val_metrics['mae']:.4f} "
-                    f"val_rho={val_metrics['spearman']:.4f} "
-                    f"val_ce={val_metrics['ce_nats']:.4f} "
-                    f"fresh={fresh_rollouts}", flush=True)
-            if (
-                np.isfinite(val_metrics["ce_nats"])
-                and val_metrics["ce_nats"] < best_ce - 1e-9
-            ):
-                best_ce = float(val_metrics["ce_nats"])
-                best_step = int(step + 1)
-                best_row = dict(row)
-                torch.save(
-                    {k: v.detach().cpu()
-                     for k, v in head.state_dict().items()},
-                    out_dir / "best.pt")
-            if (
-                np.isfinite(val_metrics["mae"])
-                and val_metrics["mae"] < best_mae - 1e-9
-            ):
-                best_mae = float(val_metrics["mae"])
-                best_mae_step = int(step + 1)
-                best_mae_row = dict(row)
-            train_ce_sum = 0.0
-            train_rows = 0
+        fresh_batch_seq += 1
+        if prefix:
+            print(
+                f"[PLDDT:replay] {prefix} fresh={fresh_rollouts} "
+                f"buffer={len(buffer)}", flush=True)
+
+    t0 = time.time()
+    for p_idx in range(int(prefill_batches)):
+        _generate_to_buffer(
+            f"prefill {p_idx + 1}/{int(prefill_batches)}")
+    sampler_gen = torch.Generator(device="cpu")
+    sampler_gen.manual_seed(int(seed) + 555)
+    step = 0
+    for _r_idx in range(int(rollout_batches)):
+        _generate_to_buffer("")
+        for _ in range(int(steps_per_batch)):
+            step += 1
+            sample = buffer.sample_batch(
+                int(batch_size), generator=sampler_gen)
+            hf = sample["h_flow"].to(device)
+            ld = sample["lddt"].to(device)
+            vd = sample["valid"].to(device)
+            head.train()
+            logits = head(hf, vd)
+            loss = masked_bin_cross_entropy(logits, ld, vd)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                head.parameters(), float(grad_clip))
+            step_lr = _lr_for_step(
+                step - 1, total_steps, float(lr),
+                warmup_steps=int(warmup_steps),
+                min_lr_ratio=float(min_lr_ratio))
+            for group in optimizer.param_groups:
+                group["lr"] = step_lr
+            optimizer.step()
+            train_ce_sum += float(loss.item())
+            train_ce_count += 1
+            is_last = step == total_steps
+            if step % eval_every == 0 or is_last:
+                val_metrics = evaluate_rollout_set(
+                    head, valid_rollouts, device=device)
+                id_metrics = evaluate_rollout_set(
+                    head, id_rollouts, device=device)
+                train_ce = train_ce_sum / max(train_ce_count, 1)
+                row: dict[str, Any] = {
+                    "step": int(step),
+                    "fresh_rollouts_seen": int(fresh_rollouts),
+                    "train_ce": float(train_ce),
+                    "valid_ce": float(val_metrics["ce_nats"]),
+                    "valid_mae": float(val_metrics["mae"]),
+                    "valid_ece": float(val_metrics["ece"]),
+                    "valid_pooled_rho": float(
+                        val_metrics["spearman"]),
+                    "valid_prot_rho": float(
+                        val_metrics["protein_rho"]),
+                    "id_ce": float(id_metrics["ce_nats"]),
+                    "id_mae": float(id_metrics["mae"]),
+                    "id_ece": float(id_metrics["ece"]),
+                    "id_pooled_rho": float(id_metrics["spearman"]),
+                    "id_prot_rho": float(id_metrics["protein_rho"]),
+                    "lr": float(step_lr),
+                    "wall_seconds": float(time.time() - t0),
+                    "buffer_size": int(len(buffer)),
+                    "mask_no_match_nan_count": int(train_nan_total),
+                }
+                history.append(row)
+                if (
+                    len(history) % max(int(print_every), 1) == 0
+                    or is_last
+                ):
+                    print(
+                        f"[PLDDT:replay] step {step}/{total_steps} "
+                        f"fresh={fresh_rollouts} "
+                        f"train_ce={train_ce:.4f} "
+                        f"valid_ce={val_metrics['ce_nats']:.4f} "
+                        f"valid_mae={val_metrics['mae']:.4f} "
+                        f"valid_rho={val_metrics['spearman']:.4f} "
+                        f"id_ce={id_metrics['ce_nats']:.4f} "
+                        f"id_mae={id_metrics['mae']:.4f}",
+                        flush=True)
+                if (
+                    step >= int(min_select_step)
+                    and np.isfinite(val_metrics["ce_nats"])
+                    and val_metrics["ce_nats"] < best_ce - 1e-9
+                ):
+                    best_ce = float(val_metrics["ce_nats"])
+                    best_step = int(step)
+                    best_row = dict(row)
+                    torch.save(
+                        {k: v.detach().cpu()
+                         for k, v in head.state_dict().items()},
+                        out_dir / "best.pt")
+                train_ce_sum = 0.0
+                train_ce_count = 0
     wall_seconds = float(time.time() - t0)
+    last_state = {
+        k: v.detach().cpu() for k, v in head.state_dict().items()}
+    torch.save(last_state, out_dir / "last.pt")
     if best_step < 0:
-        best_step = int(steps)
-        best_row = history[-1] if history else None
-        torch.save(
-            {k: v.detach().cpu() for k, v in head.state_dict().items()},
-            out_dir / "best.pt")
+        fallback_row = select_best_history_row(
+            history, min_step=int(min_select_step))
+        best_row = fallback_row
+        best_step = int(fallback_row["step"]) if fallback_row else total_steps
+        best_ce = (
+            float(fallback_row["valid_ce"])
+            if fallback_row and np.isfinite(
+                float(fallback_row.get("valid_ce", float("nan"))))
+            else float("inf"))
+        torch.save(last_state, out_dir / "best.pt")
     final_cfg = dict(base_cfg)
     final_cfg.update({
         "n_params": int(count_parameters(head)),
-        "selection_metric": "internal_val_ce50_nats",
+        "selection_metric": "valid_ce50_nats",
         "best_step": int(best_step),
         "history_best": best_row,
-        "best_val_mae_step": int(best_mae_step),
-        "best_val_mae": float(best_mae),
         "training": {
             "seed": int(seed),
-            "steps": int(steps),
+            "steps": int(total_steps),
+            "optimizer_steps": int(total_steps),
+            "rollout_batches": int(rollout_batches),
+            "steps_per_batch": int(steps_per_batch),
+            "prefill_batches": int(prefill_batches),
             "batch_size": int(batch_size),
+            "buffer_capacity": int(buffer_capacity),
             "lr": float(lr),
             "weight_decay": float(weight_decay),
             "warmup_steps": int(warmup_steps),
             "min_lr_ratio": float(min_lr_ratio),
             "grad_clip": float(grad_clip),
             "eval_every": int(eval_every),
+            "min_select_step": int(min_select_step),
             "loss": "per_protein_masked_50bin_cross_entropy",
             "n_train": len(train_recs),
-            "n_internal_val": len(val_recs),
+            "n_valid": len(valid_recs),
+            "n_id_diag": len(id_diag_recs),
             "val_k": int(val_k),
+            "id_k": int(id_k),
             "fresh_rollouts_seen": int(fresh_rollouts),
             "wall_seconds": wall_seconds,
             "checkpoint": str(checkpoint_path),
@@ -1883,24 +2266,33 @@ def train_plddt_head_onthefly(
             "steps": int(ROLLOUT_STEPS),
             "num_samples": 1,
         },
-        "val_rollouts": {
-            "path": val_rollout_path.name,
-            "K": int(val_k),
-            "seed": int(seed) + 1000,
-            "mask_no_match_nan_count": int(
-                val_rollouts["mask_no_match_nan_count"]),
+        "eval_rollouts": {
+            "valid": {
+                "path": valid_rollout_path.name,
+                "K": int(val_k),
+                "seed": int(seed) + 1000,
+                "mask_no_match_nan_count": int(
+                    valid_rollouts["mask_no_match_nan_count"]),
+            },
+            "id_diag": {
+                "path": id_rollout_path.name,
+                "K": int(id_k),
+                "seed": int(seed) + 2000,
+                "mask_no_match_nan_count": int(
+                    id_rollouts["mask_no_match_nan_count"]),
+            },
         },
     })
     _write_json(out_dir / "config.json", final_cfg)
     _write_json(out_dir / "train_history.json", {
-        "format": "foldit-plddt-onthefly-train-history-v1",
+        "format": "foldit-plddt-replay-train-history-v1",
         "head": "sf1",
         "created_at": _utcnow(),
         "history": history,
         "best_step": int(best_step),
         "best_row": best_row,
-        "best_val_mae_step": int(best_mae_step),
-        "best_val_mae_row": best_mae_row,
+        "last_step": int(total_steps),
+        "last_row": history[-1] if history else None,
     })
     csv_path = out_dir / "train_history.csv"
     if history:
@@ -1914,7 +2306,7 @@ def train_plddt_head_onthefly(
             writer.writeheader()
             writer.writerows(history)
     manifest = {
-        "format": "foldit-plddt-onthefly-train-manifest-v1",
+        "format": "foldit-plddt-replay-train-manifest-v1",
         "created_at": _utcnow(),
         "finished_at": _utcnow(),
         "head": "sf1",
@@ -1927,11 +2319,14 @@ def train_plddt_head_onthefly(
         "test_split_read": False,
         "seed": int(seed),
         "selection": {
-            "source": (
-                str(prior_val_source) if prior_val_source is not None
-                else "select_cohort_records(seed=42)"),
-            "internal_val_size": len(val_recs),
-            "reset_val_split": False,
+            "source": id_meta["source"],
+            "id_subset_seed": id_meta.get("seed"),
+            "id_subset_n": int(id_meta.get("n", len(id_records))),
+            "plddt_train_size": len(train_recs),
+            "valid_eval_size": len(valid_recs),
+            "id_diag_size": len(id_diag_recs),
+            "selection_metric": "valid_ce50_nats",
+            "min_select_step": int(min_select_step),
         },
         "stats": stats,
         "splits": {
@@ -1944,14 +2339,23 @@ def train_plddt_head_onthefly(
                 }
                 for r in train_recs
             ],
-            "plddt_internal_val": [
+            "valid": [
                 {
                     "file": str(r["file"]),
                     "chain": str(r.get("chain", "")),
                     "length": int(r["length"]),
                     "cluster": r.get("cluster"),
                 }
-                for r in val_recs
+                for r in valid_recs
+            ],
+            "id_diag": [
+                {
+                    "file": str(r["file"]),
+                    "chain": str(r.get("chain", "")),
+                    "length": int(r["length"]),
+                    "cluster": r.get("cluster"),
+                }
+                for r in id_diag_recs
             ],
         },
         "rollout": {
@@ -1961,8 +2365,39 @@ def train_plddt_head_onthefly(
             "steps": int(ROLLOUT_STEPS),
             "samples_per_protein": 1,
         },
+        "eval_rollouts": {
+            "valid": {
+                "path": valid_rollout_path.name,
+                "K": int(val_k),
+                "seed": int(seed) + 1000,
+                "n_rollouts": int(len(valid_recs) * int(val_k)),
+                "mask_no_match_nan_count": int(
+                    valid_rollouts["mask_no_match_nan_count"]),
+            },
+            "id_diag": {
+                "path": id_rollout_path.name,
+                "K": int(id_k),
+                "seed": int(seed) + 2000,
+                "n_rollouts": int(len(id_diag_recs) * int(id_k)),
+                "mask_no_match_nan_count": int(
+                    id_rollouts["mask_no_match_nan_count"]),
+            },
+        },
+        "replay_buffer": {
+            "capacity": int(buffer_capacity),
+            "max_len": int(MAX_LEN),
+            "d_model": int(cfg.model.d_model),
+            "dtype": "float16",
+            "memory_bytes": int(buffer.memory_bytes),
+            "prefill_batches": int(prefill_batches),
+            "rollout_batches": int(rollout_batches),
+            "steps_per_batch": int(steps_per_batch),
+            "total_optimizer_steps": int(total_steps),
+            "fresh_rollouts_seen": int(fresh_rollouts),
+        },
         "training": {
-            "steps": int(steps),
+            "steps": int(total_steps),
+            "optimizer_steps": int(total_steps),
             "batch_size": int(batch_size),
             "fresh_rollouts_seen": int(fresh_rollouts),
             "wall_seconds": wall_seconds,
@@ -1971,26 +2406,43 @@ def train_plddt_head_onthefly(
             "lr": float(lr),
             "weight_decay": float(weight_decay),
             "warmup_steps": int(warmup_steps),
+            "min_lr_ratio": float(min_lr_ratio),
+            "min_lr": float(lr) * float(min_lr_ratio),
             "grad_clip": float(grad_clip),
+            "eval_every": int(eval_every),
+            "min_select_step": int(min_select_step),
+            "loss": "per_protein_masked_50bin_cross_entropy",
+            "n_train": len(train_recs),
+            "n_valid": len(valid_recs),
+            "n_id_diag": len(id_diag_recs),
+            "val_k": int(val_k),
+            "id_k": int(id_k),
             "seed": int(seed),
         },
         "validation_rollouts": {
-            "path": val_rollout_path.name,
+            "path": valid_rollout_path.name,
             "K": int(val_k),
             "seed": int(seed) + 1000,
-            "n_rollouts": int(len(val_recs) * int(val_k)),
+            "n_rollouts": int(len(valid_recs) * int(val_k)),
             "mask_no_match_nan_count": int(
-                val_rollouts["mask_no_match_nan_count"]),
+                valid_rollouts["mask_no_match_nan_count"]),
         },
         "mask_no_match_nan_count": {
             "train_rollouts": int(train_nan_total),
-            "validation_rollouts": int(
-                val_rollouts["mask_no_match_nan_count"]),
+            "valid_rollouts": int(
+                valid_rollouts["mask_no_match_nan_count"]),
+            "id_diag_rollouts": int(
+                id_rollouts["mask_no_match_nan_count"]),
         },
         "best_step": int(best_step),
+        "best_valid_ce_nats": float(best_ce),
         "best_val_ce_nats": float(best_ce),
-        "best_val_mae_step": int(best_mae_step),
-        "best_val_mae": float(best_mae),
+        "best_valid_row": best_row,
+        "best_valid_mae": (
+            float(best_row["valid_mae"]) if best_row else float("nan")),
+        "best_val_mae_step": int(best_step),
+        "best_val_mae": (
+            float(best_row["valid_mae"]) if best_row else float("nan")),
     }
     _write_json(out_dir / "train_manifest.json", manifest)
     return {
@@ -1999,8 +2451,7 @@ def train_plddt_head_onthefly(
         "history": history,
         "best_step": int(best_step),
         "best_row": best_row,
-        "best_val_mae_step": int(best_mae_step),
-        "best_val_mae_row": best_mae_row,
+        "best_val_ce": float(best_ce),
         "n_params": int(count_parameters(head)),
     }
 
@@ -2492,21 +2943,32 @@ def _build_parser() -> argparse.ArgumentParser:
 
     otf_p = sub.add_parser(
         "train-onthefly",
-        help="Train SF1 with on-the-fly SDE rollouts from frozen trunk")
+        help="Train SF1 on-the-fly with a rolling replay buffer")
     otf_p.add_argument("--config", required=True)
     otf_p.add_argument("--checkpoint", required=True)
     otf_p.add_argument("--out-dir", type=Path, required=True)
-    otf_p.add_argument("--prior-val-source", type=Path, default=None)
-    otf_p.add_argument("--steps", type=int, default=480)
-    otf_p.add_argument("--batch-size", type=int, default=64)
+    otf_p.add_argument("--id-subset", type=Path, default=None)
+    otf_p.add_argument(
+        "--rollout-batches", type=int, default=REPLAY_ROLLOUT_BATCHES)
+    otf_p.add_argument(
+        "--steps-per-batch", type=int, default=REPLAY_STEPS_PER_BATCH)
+    otf_p.add_argument(
+        "--prefill-batches", type=int, default=REPLAY_PREFILL_BATCHES)
+    otf_p.add_argument("--batch-size", type=int, default=32)
+    otf_p.add_argument(
+        "--buffer-capacity", type=int, default=REPLAY_BUFFER_CAPACITY)
     otf_p.add_argument("--lr", type=float, default=DEFAULT_LR)
-    otf_p.add_argument("--weight-decay", type=float,
-                       default=DEFAULT_WEIGHT_DECAY)
-    otf_p.add_argument("--warmup-steps", type=int, default=48)
+    otf_p.add_argument("--weight-decay", type=float, default=0.0)
+    otf_p.add_argument(
+        "--warmup-steps", type=int, default=REPLAY_WARMUP_STEPS)
     otf_p.add_argument("--min-lr-ratio", type=float, default=0.01)
-    otf_p.add_argument("--grad-clip", type=float, default=1.0)
+    otf_p.add_argument("--grad-clip", type=float, default=REPLAY_GRAD_CLIP)
     otf_p.add_argument("--val-k", type=int, default=2)
-    otf_p.add_argument("--eval-every", type=int, default=None)
+    otf_p.add_argument("--id-k", type=int, default=2)
+    otf_p.add_argument(
+        "--eval-every", type=int, default=REPLAY_EVAL_EVERY)
+    otf_p.add_argument(
+        "--min-select-step", type=int, default=REPLAY_MIN_SELECT_STEP)
     otf_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     otf_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
     otf_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
@@ -2514,7 +2976,7 @@ def _build_parser() -> argparse.ArgumentParser:
     otf_p.add_argument("--ffn-hidden", type=int, default=None)
     otf_p.add_argument("--parsed-dir", type=Path, default=None)
     otf_p.add_argument("--esm-cache-dir", type=Path, default=None)
-    otf_p.add_argument("--force-val-rollouts", action="store_true")
+    otf_p.add_argument("--force-eval-rollouts", action="store_true")
     otf_p.add_argument("--print-every", type=int, default=1)
 
     eval_p = sub.add_parser(
@@ -2568,21 +3030,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         cfg = load_config(args.config)
         result = train_plddt_head_onthefly(
             cfg, args.checkpoint, args.out_dir,
-            prior_val_source=args.prior_val_source,
-            steps=args.steps, batch_size=args.batch_size,
+            id_subset_source=args.id_subset,
+            rollout_batches=args.rollout_batches,
+            steps_per_batch=args.steps_per_batch,
+            prefill_batches=args.prefill_batches,
+            batch_size=args.batch_size,
+            buffer_capacity=args.buffer_capacity,
             lr=args.lr, weight_decay=args.weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio, grad_clip=args.grad_clip,
-            val_k=args.val_k, eval_every=args.eval_every,
+            val_k=args.val_k, id_k=args.id_k,
+            eval_every=args.eval_every,
+            min_select_step=args.min_select_step,
             seed=args.seed, d_model=args.d_model,
             n_heads=args.n_heads, n_layers=args.n_layers,
             ffn_hidden=args.ffn_hidden, parsed_dir=args.parsed_dir,
             esm_cache_dir=args.esm_cache_dir,
-            force_val_rollouts=args.force_val_rollouts,
+            force_eval_rollouts=args.force_eval_rollouts,
             print_every=args.print_every)
         print(
             f"[PLDDT:onthefly] best_step={result['best_step']} "
-            f"fresh_rollouts={result['manifest']['training']['fresh_rollouts_seen']} "
+            f"fresh_rollouts="
+            f"{result['manifest']['training']['fresh_rollouts_seen']} "
             f"params={result['n_params']}")
         return
     if args.command == "eval":
