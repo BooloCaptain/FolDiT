@@ -1,4 +1,4 @@
-"""Tests for the paper-parity pLDDT heads and train-only cohort split."""
+"""Tests for the reference-parity SF1 pLDDT head and training utilities."""
 
 from __future__ import annotations
 
@@ -8,46 +8,41 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from foldit.cache import (
+    DedupESMCacheWriter,
+    cache_pool_name,
+    open_cache_reader,
+    sequence_checksum,
+)
 from foldit.metrics import per_residue_lddt_hard
 from foldit.model import MiniSimpleFoldDiT
 from foldit.plddt import (
-    DIST_BIN_MAX,
-    DIST_BIN_MIN,
-    DIST_BIN_STEP,
-    N_DIST_BINS,
-    N_DIST_CLASSES,
     N_PLDDT_BINS,
     NDimRoPE,
     PlddtHeadSF1,
-    PlddtHeadSF2,
     RMSNorm,
-    _PairTransition,
     _StandardTransformerBlock,
-    _TriangleMultiplication,
     _apply_ndim_rope,
+    _rollout_batch_data,
     calibration_stats,
+    evaluate_rollout_set,
     expected_plddt,
+    finite_lddt_mask,
     lddt_to_bin,
     load_rollout_cache,
     masked_bin_cross_entropy,
-    pair_distance_onehot,
     plddt_bin_centers,
     select_cohort_records,
+    select_onthefly_records,
     swiglu_hidden_dim,
 )
 
-from conftest import esm_dim_for, make_cfg
+from conftest import esm_dim_for, make_cfg, write_sidecar
 
 
 def _small_sf1() -> PlddtHeadSF1:
     return PlddtHeadSF1(
         flow_dim=32, d_model=64, n_heads=4, n_layers=4, ffn_hidden=128)
-
-
-def _small_sf2() -> PlddtHeadSF2:
-    return PlddtHeadSF2(
-        enc_dim=32, flow_dim=32, d_s=64, c_z=64, n_heads=4, n_layers=4,
-        ffn_hidden=128)
 
 
 def test_plddt_bin_centers_and_expected_value() -> None:
@@ -124,101 +119,6 @@ def test_default_ffn_width_matches_reference_swiglu() -> None:
     assert swiglu_hidden_dim(1536) == 4096
     sf1 = PlddtHeadSF1(flow_dim=32, d_model=64, n_heads=4, n_layers=1)
     assert sf1.ffn_hidden == 256
-    sf2 = PlddtHeadSF2(
-        enc_dim=32, flow_dim=32, d_s=64, c_z=64, n_heads=4, n_layers=1)
-    assert sf2.ffn_hidden == 256
-
-
-def test_pair_distance_onehot_bins_and_mask() -> None:
-    coords = torch.zeros(1, 4, 3)
-    coords[0, 1] = torch.tensor([5.0, 0.0, 0.0])
-    coords[0, 2] = torch.tensor([0.0, 60.0, 0.0])
-    valid = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
-    onehot, pair_mask = pair_distance_onehot(coords, valid)
-    assert onehot.shape == (1, 4, 4, N_DIST_CLASSES)
-    assert pair_mask.shape == (1, 4, 4)
-    assert not pair_mask[0, :, 3].any()
-    assert not pair_mask[0, 3, :].any()
-    thresholds = torch.arange(DIST_BIN_MIN, DIST_BIN_MAX, DIST_BIN_STEP)
-    assert thresholds.numel() == N_DIST_BINS
-    expected_bin = int((torch.tensor(5.0) > thresholds).sum())
-    assert onehot[0, 0, 1].argmax().item() == expected_bin
-    assert onehot[0, 0, 1].sum().item() == 1.0
-    # Distance above the upper edge lands in the final class.
-    assert onehot[0, 0, 2].argmax().item() == N_DIST_CLASSES - 1
-    assert (onehot[0, :, 3] == 0).all()
-
-
-def test_sf2_pair_track_outer_sum_triangle_and_invariance() -> None:
-    torch.manual_seed(0)
-    head = _small_sf2()
-    assert head.c_z == 64
-    assert head.dist_proj.in_features == N_DIST_CLASSES
-    assert head.n_layers == 4
-    assert len(head.blocks) == 4
-    for block in head.blocks:
-        assert hasattr(block, "tri_out")
-        assert hasattr(block, "tri_in")
-        assert hasattr(block.tri_out, "gate_a")
-        assert hasattr(block.tri_out, "gate_b")
-        assert hasattr(block.tri_out, "norm_out")
-        assert block.tri_out.gate_a.bias is None
-        assert block.tri_out.proj_a.bias is None
-        assert block.tri_out.proj_out.bias is None
-        assert block.q_norm.__class__ is RMSNorm
-        assert block.pair_bias.bias is None
-        assert block.s_norm1.elementwise_affine is False
-        assert isinstance(block.pair_transition, _PairTransition)
-    B, L, D = 2, 10, 32
-    h_enc = torch.randn(B, L, D)
-    h_flow = torch.randn(B, L, D)
-    coords = torch.randn(B, L, 3) * 4.0
-    valid = torch.ones(B, L)
-    valid[1, 8:] = 0.0
-
-    s = head.build_sequence_state(h_enc, h_flow, valid)
-    z = head.build_pair_representation(s, coords, valid)
-    assert z.shape == (B, L, L, 64)
-    pair_mask = valid[:, :, None] > 0
-    pair_mask = pair_mask & (valid[:, None, :] > 0)
-    assert (z[~pair_mask] == 0).all()
-    # Rotation / reflection invariance of the pair representation.
-    Q, _ = torch.linalg.qr(torch.randn(3, 3))
-    z_rot = head.build_pair_representation(s, coords @ Q.T, valid)
-    assert torch.allclose(z, z_rot, atol=1e-5)
-    # Rank-64 outer sum structure when the distance projection is zero.
-    with torch.no_grad():
-        head.dist_proj.weight.zero_()
-    z_rank = head.build_pair_representation(s, coords, valid)
-    expected_rank = (
-        head.pair_sum_a(s)[:, :, None, :]
-        + head.pair_sum_b(s)[:, None, :, :])
-    expected_rank = expected_rank * pair_mask[..., None].float()
-    assert torch.allclose(z_rank, expected_rank, atol=1e-6)
-    # Mask invariance: padding with junk residues leaves valid logits intact.
-    logits = head(h_enc, h_flow, coords, valid)
-    extra = 6
-    h_enc_pad = torch.cat(
-        [h_enc, torch.randn(B, extra, D)], dim=1)
-    h_flow_pad = torch.cat(
-        [h_flow, torch.randn(B, extra, D)], dim=1)
-    coords_pad = torch.cat(
-        [coords, torch.randn(B, extra, 3) * 6.0], dim=1)
-    valid_pad = torch.cat(
-        [valid, torch.zeros(B, extra)], dim=1)
-    logits_pad = head(h_enc_pad, h_flow_pad, coords_pad, valid_pad)
-    assert torch.allclose(logits, logits_pad[:, :L], atol=1e-5)
-    assert (logits_pad[1, 8:] == 0).all()
-    assert torch.isfinite(logits).all()
-    # Triangle update produces a finite masked delta.
-    z_before = z.clone()
-    zm = head.build_pair_representation(s, coords, valid)
-    m = pair_mask
-    delta = head.blocks[0].tri_out(zm, m)
-    assert delta.shape == zm.shape
-    assert torch.isfinite(delta).all()
-    assert (delta[~m] == 0).all()
-    assert z_before.shape == delta.shape
 
 
 def test_ndim_rope_matches_reference_complex_rotation() -> None:
@@ -245,42 +145,6 @@ def test_ndim_rope_matches_reference_complex_rotation() -> None:
     q_c = torch.view_as_complex(xq.reshape(N, H, L, D // 2, 2))
     expected = torch.view_as_real(q_c * fc).flatten(-2)
     assert torch.allclose(got, expected, atol=1e-6)
-
-
-def test_triangle_multiplication_matches_reference_formula() -> None:
-    torch.manual_seed(0)
-    c_z = 8
-    tri = _TriangleMultiplication(c_z, outgoing=True)
-    z = torch.randn(2, 5, 5, c_z)
-    mask = torch.ones(2, 5, 5, dtype=torch.bool)
-    got = tri(z, mask)
-    z_in = tri.norm_in(z)
-    a = torch.sigmoid(tri.gate_a(z_in)) * tri.proj_a(z_in)
-    b = torch.sigmoid(tri.gate_b(z_in)) * tri.proj_b(z_in)
-    out = torch.einsum("bikc,bjkc->bijc", a, b)
-    expected = torch.sigmoid(tri.gate_out(z_in)) * tri.proj_out(
-        tri.norm_out(out))
-    assert torch.allclose(got, expected, atol=1e-6)
-
-
-def test_sf2_block_order_is_sequence_then_pair_update_then_triangles() -> None:
-    torch.manual_seed(0)
-    head = _small_sf2()
-    block = head.blocks[0]
-    order: list[str] = []
-    block.s2z_proj.register_forward_hook(lambda *a: order.append("s2z"))
-    block.tri_out.register_forward_hook(lambda *a: order.append("tri_out"))
-    block.tri_in.register_forward_hook(lambda *a: order.append("tri_in"))
-    block.pair_transition.register_forward_hook(
-        lambda *a: order.append("pair_transition"))
-    B, L, D = 2, 8, 32
-    h_enc = torch.randn(B, L, D)
-    h_flow = torch.randn(B, L, D)
-    coords = torch.randn(B, L, 3) * 4.0
-    valid = torch.ones(B, L)
-    head(h_enc, h_flow, coords, valid)
-    assert order[:4] == [
-        "s2z", "tri_out", "tri_in", "pair_transition"]
 
 
 def test_calibration_stats_and_ece() -> None:
@@ -469,3 +333,110 @@ def test_local_lddt_truth_compat_helper() -> None:
     lddt = per_residue_lddt_hard(pred, true, valid)
     assert lddt.shape == (8,)
     assert np.isfinite(lddt).all()
+
+
+def test_masked_bin_cross_entropy_excludes_nonfinite_targets() -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(2, 5, N_PLDDT_BINS, requires_grad=True)
+    target = torch.rand(2, 5)
+    target[0, 2] = float("nan")
+    valid = torch.ones(2, 5)
+    mask = finite_lddt_mask(valid, target)
+    assert not bool(mask[0, 2])
+    assert int(mask.sum()) == 9
+    loss = masked_bin_cross_entropy(logits, target, valid)
+    safe = torch.nan_to_num(target, nan=0.0)
+    bins = lddt_to_bin(safe)
+    log_probs = torch.log_softmax(logits, dim=-1)
+    nll = -log_probs.gather(-1, bins[..., None]).squeeze(-1)
+    per_row = torch.stack([
+        nll[0][mask[0]].mean(), nll[1][mask[1]].mean()])
+    assert torch.isclose(loss, per_row.mean(), atol=1e-6)
+    loss.backward()
+    assert logits.grad is not None
+    assert (logits.grad[0, 2] == 0).all()
+
+
+def test_select_onthefly_records_reuses_prior_internal_val() -> None:
+    train = _synthetic_train_records(420)
+    prior = [
+        {"file": r["file"], "chain": r["chain"],
+         "length": r["length"]}
+        for r in train[:400]
+    ]
+    train_split, val_split, stats = select_onthefly_records(
+        train, [], None, prior, seed=42)
+    assert len(val_split) == 400
+    assert len(train_split) == 20
+    assert stats["n_train"] == 20
+    assert stats["n_internal_val"] == 400
+    assert stats["test_split_read"] is False
+    assert {r["file"] for r in val_split} == {
+        r["file"] for r in prior}
+    assert not (
+        {r["file"] for r in train_split}
+        & {r["file"] for r in val_split})
+
+
+def test_rollout_step_shapes_and_determinism(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import foldit.plddt as plddt_mod
+
+    cfg = make_cfg()
+    cfg.data.parsed_dir = str(tmp_path / "parsed")
+    cfg.data.min_len = 30
+    cfg.data.max_len = 48
+    cfg.cache.dir = str(tmp_path / "cache")
+    cfg.cache.min_free_gb = 0.0
+    cfg.training.amp = False
+    parsed = write_sidecar(tmp_path, "train", [40, 48])
+    meta = json.loads((parsed / "train_meta.json").read_text())
+    records = meta["records"]
+    embed_dim = esm_dim_for(cfg)
+    pool = cache_pool_name(cfg, "train")
+    writer = DedupESMCacheWriter(
+        str(tmp_path / "cache"), pool, embed_dim=embed_dim)
+    for rec in records:
+        writer.append(
+            sequence_checksum(rec["seq"]),
+            torch.zeros(int(rec["length"]), embed_dim))
+    writer.finalize()
+    reader = open_cache_reader(str(tmp_path / "cache"), pool)
+    torch.manual_seed(0)
+    model = MiniSimpleFoldDiT(cfg).eval()
+    device = torch.device("cpu")
+    monkeypatch.setattr(plddt_mod, "ROLLOUT_STEPS", 2)
+
+    def _run(seed: int) -> dict:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+        return _rollout_batch_data(
+            cfg, model, records, parsed_root=parsed, reader=reader,
+            num_samples=2, generator=gen, device=device)
+
+    out_a = _run(7)
+    out_b = _run(7)
+    assert out_a["h_flow"].shape == (2, 2, 48, cfg.model.d_model)
+    assert out_a["lddt"].shape == (2, 2, 48)
+    assert out_a["valid"].shape == (2, 2, 48)
+    assert np.array_equal(out_a["h_flow"], out_b["h_flow"])
+    assert np.array_equal(out_a["lddt"], out_b["lddt"])
+    assert out_a["valid"].sum() > 0
+    assert np.isfinite(out_a["h_flow"]).all()
+    assert out_a["mask_no_match_nan_count"] >= 0
+
+
+def test_evaluate_rollout_set_excludes_nan_targets() -> None:
+    head = _small_sf1()
+    h_flow = torch.randn(2, 6, 32).numpy()
+    lddt = torch.rand(2, 6).numpy()
+    valid = np.ones((2, 6), dtype=np.uint8)
+    lddt[0, 2] = np.nan
+    res = evaluate_rollout_set(
+        head,
+        {"h_flow": h_flow, "lddt": lddt, "valid": valid},
+        device=torch.device("cpu"))
+    assert res["n_residues"] == 11
+    for key in ("ce_nats", "mae", "rmse", "ece", "spearman"):
+        assert np.isfinite(res[key])

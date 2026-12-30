@@ -517,6 +517,7 @@ def _make_shift_fixture(shift_dir: Path) -> None:
         id_chains=np.array(["A"] * 4),
         id_sf1_plddt_prot=np.array([0.90, 0.86, 0.72, 0.81]),
         id_overlap_mask=np.array([True, True, False, False]),
+        id_internal_val_mask=np.array([True, True, False, False]),
         den_ids=den_ids,
         den_sf1_plddt_prot=np.array([0.75, 0.65]),
     )
@@ -537,7 +538,7 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
     baselines_dir.mkdir(parents=True, exist_ok=True)
     method_keys = (
         "deep_ensemble", "single_model", "mc_dropout",
-        "plddt_sf1_k1", "plddt_sf1_k25", "plddt_sf2_k25",
+        "plddt_sf1_k1", "plddt_sf1_k25",
     )
     methods: dict[str, object] = {}
     for idx, key in enumerate(method_keys):
@@ -583,7 +584,6 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
         ("deep_vs_single_model", "single_model"),
         ("deep_vs_mc_dropout", "mc_dropout"),
         ("deep_vs_plddt_sf1_k25", "plddt_sf1_k25"),
-        ("deep_vs_plddt_sf2_k25", "plddt_sf2_k25"),
     ):
         paired[comp] = {
             "reference": "deep_ensemble",
@@ -647,26 +647,21 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                         "mae_residue": 0.04,
                         "pooled_residue_rho_vs_1mLDdt": 0.80,
                     },
-                    "sf2": {
-                        "mean_plddt_protein": 0.88,
-                        "mean_true_lddt_protein": 0.87,
-                        "signed_bias_residue": 0.01,
-                        "ece10_residue": 0.013,
-                        "mae_residue": 0.04,
-                        "pooled_residue_rho_vs_1mLDdt": 0.77,
-                    },
                 }
                 for key in ("id", "near_ood", "denovo", "shuffled")
             },
-            "id_overlap_with_4000_cache": {
+            "id_overlap_with_train_split": {
                 "n_overlap": 2,
+                "n_internal_val": 2,
+                "n_plddt_train": 0,
                 "n_disjoint": 2,
                 "sf1": {
                     "all": {"ece10_residue": 0.0098},
+                    "internal_val": {"ece10_residue": 0.0086,
+                                     "signed_bias_residue": 0.0084},
                     "disjoint": {"ece10_residue": 0.0086,
                                  "signed_bias_residue": 0.0084},
                 },
-                "sf2": {"all": {"ece10_residue": 0.013}},
             },
             "ood_auroc": {
                 "id_all": {
@@ -683,26 +678,12 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "single_model_reranking": {
                 "sf1": {"tm_reranked": 0.691, "tm_medoid": 0.702,
                         "tm_oracle_250": 0.763},
-                "sf2": {"tm_reranked": 0.693, "tm_medoid": 0.702,
-                        "tm_oracle_250": 0.763},
             },
             "within_protein_rank_correlations": {
                 "sf1": {
                     "single_model_k250": {"rho_tm": {"mean": 0.05}},
                     "deep_ensemble_250": {"rho_tm": {"mean": 0.091}},
                 },
-                "sf2": {
-                    "single_model_k250": {"rho_tm": {"mean": 0.051}},
-                    "deep_ensemble_250": {"rho_tm": {"mean": 0.055}},
-                },
-            },
-        },
-        "sf2_ablations": {
-            "valid_k25_metrics": {
-                "sf2_pair": {"protein_rho": 0.251,
-                             "auroc_tm50": 0.682},
-                "sf2_flow_only": {"protein_rho": 0.333,
-                                  "auroc_tm50": 0.772},
             },
         },
     }
@@ -914,9 +895,13 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Clash Excess (Å/res)" not in plain
     assert "0.883 / 0.900" in plain
     assert "pLDDT SF2 — Mean" not in plain
+    assert "sf2" not in plain.lower()
     assert "Clash excess (" in plain
     assert "0.003 Å/res across both splits)" in plain
-    assert "SF1 0.691 / SF2 0.693" in plain
+    assert "pLDDT reranking on valid" in plain
+    assert "ID held-out pLDDT SF1 calibration" in plain
+    assert "0 of 174 ID proteins in pLDDT-train" in plain
+    assert "SF1 0.691 vs. Medoid 0.702 vs. Oracle-250 0.763" in plain
     # Slimmed Tables 2-4 schemas and captions.
     assert "Collinearity ρ (pooled res)" in plain
     assert "Residue ρ / Protein ρ / AUROC" not in plain

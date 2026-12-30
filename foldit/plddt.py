@@ -1,29 +1,19 @@
-"""Paper-parity pLDDT confidence heads (SimpleFold v1 & SimpleFold2 monomer).
+"""Reference-parity SimpleFold v1 pLDDT head (``ConfidenceModule``) and tools.
 
-Two 50-bin distributional lDDT heads are trained on the same frozen-trunk
-``model_00`` rollout cache (3,600 pLDDT-train / 400 internal-val monomers
-selected strictly from ``train``; the ``test`` split is never read). They
-follow the released SimpleFold reference implementations in ``ml-simplefold``
-(the ``simplefold1`` branch ``ConfidenceModule`` and the simplefold2 branch
-``simplefold2.confidence.head.ConfidenceHead``):
+The sole pLDDT head (``PlddtHeadSF1``) follows the released SimpleFold
+``simplefold1`` branch ``ConfidenceModule``: 4 pre-LN Transformer blocks over
+the frozen flow-trunk latent ``h_flow`` at ``t = 1`` with non-affine
+LayerNorm, RMSNorm on q/k after a 4-axis axial RoPE (base 100), ``qkv`` without
+bias, and a SwiGLU MLP (``w2`` with bias). Logits are produced by
+``Linear -> LayerNorm -> SiLU -> Linear`` into 50 equal-width lDDT bins
+(centres 0.01, 0.03, ..., 0.99).
 
-* ``PlddtHeadSF1`` — SimpleFold v1 parity: 4 pre-LN Transformer blocks with
-  non-affine LayerNorm, RMSNorm on q/k applied after 4-axis axial RoPE
-  (base 100), qkv without bias and SwiGLU MLP (w2 with bias), taking only the
-  final flow-trunk latents ``h_flow``; logits from
-  ``Linear -> LayerNorm -> SiLU -> Linear``.
-* ``PlddtHeadSF2`` — SimpleFold2 monomer parity: clamps and fuses ``h_enc``
-  and ``h_flow`` into a sequence state and a 64-channel pair representation
-  (rank-64 outer sum + 40-class pairwise distance embedding from 39
-  thresholds 3.25..52.0 A), then runs 4 blocks of pair-biased self-attention
-  (qk-RMSNorm after 4-axis RoPE with bases [2000, 10, 10, 10]), followed by
-  outer-sum pair updates with a sequence LayerNorm, outgoing/incoming
-  triangle multiplicative updates (separate a/b gates, output LayerNorm) and
-  ReLU pair transitions.
-
-Both heads share the exact distributional pLDDT formulation: 50 bin centres
-0.01, 0.03, ..., 0.99 trained with per-protein masked 50-bin cross-entropy
-and AdamW (``lr = 1e-4``) + cosine decay.
+Training supports both a fixed train-only rollout cache (``train``) and
+on-the-fly rollouts from the frozen trunk (``train-onthefly``). Both use pure
+per-protein mean 50-bin cross-entropy with the SimpleFold ``mask_no_match``
+validity filter (residues without a neighbour within 15 A are excluded through
+``valid & isfinite(lddt_true)``). The ``test`` split is never read, cached or
+evaluated.
 """
 
 from __future__ import annotations
@@ -33,6 +23,7 @@ import csv
 import hashlib
 import json
 import math
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -49,15 +40,6 @@ from .utils import utcnow as _utcnow
 from .utils import write_json as _write_json
 
 N_PLDDT_BINS = 50
-# Reference distance binning (simplefold2 ConfidenceHead): 39 threshold edges
-# arange(3.25, 52.0, 1.25) giving 40 one-hot classes.
-N_DIST_BINS = 39
-N_DIST_CLASSES = N_DIST_BINS + 1
-DIST_BIN_MIN = 3.25
-DIST_BIN_MAX = 52.0
-DIST_BIN_STEP = 1.25
-PAIR_CHANNELS = 64
-DEFAULT_D_S = 256
 DEFAULT_D_MODEL = 256
 DEFAULT_N_HEADS = 4
 DEFAULT_N_LAYERS = 4
@@ -66,8 +48,6 @@ FFN_MULTIPLE = 256
 DEFAULT_FFN_HIDDEN: int | None = None
 DEFAULT_ROPE_AXES = 4
 SF1_ROPE_BASE = 100.0
-SF2_ROPE_BASES = (2000.0, 10.0, 10.0, 10.0)
-DEFAULT_CLAMP_S_TRUNK = 512.0
 DEFAULT_EPOCHS = 30
 DEFAULT_BATCH_SIZE = 16
 DEFAULT_LR = 1e-4
@@ -78,6 +58,11 @@ INTERNAL_VAL_SIZE = 400
 MIN_LEN = 30
 MAX_LEN = 128
 MAX_MISSING_FRAC = 0.10
+# Locked sampling settings shared with evaluation (zero train/eval mismatch).
+ROLLOUT_STEPS = 200
+ROLLOUT_TAU = 1.0
+ROLLOUT_ETA = 0.05
+ROLLOUT_SAMPLER = "sde"
 
 
 def swiglu_hidden_dim(
@@ -124,6 +109,13 @@ def expected_plddt(
     return (probs * centers.float()).sum(dim=-1)
 
 
+def finite_lddt_mask(
+    valid: torch.Tensor, lddt: torch.Tensor
+) -> torch.Tensor:
+    """SimpleFold ``mask_no_match`` filter: valid residues with finite lDDT."""
+    return (valid > 0) & torch.isfinite(lddt)
+
+
 def masked_bin_cross_entropy(
     logits: torch.Tensor,
     target_lddt: torch.Tensor,
@@ -131,14 +123,16 @@ def masked_bin_cross_entropy(
 ) -> torch.Tensor:
     """Per-protein masked 50-bin cross-entropy (reference reduction).
 
-    The SimpleFold reference divides each protein's NLL by its number of valid
+    Residues whose canonical hard lDDT is unavailable (no neighbour within the
+    15 A cutoff -> ``nan``) are excluded through ``finite_lddt_mask``. The
+    SimpleFold reference divides each protein's NLL by its number of valid
     residues and then averages over the batch (equal protein weighting rather
     than pooling every residue).
     """
-    mask = valid > 0
+    mask = finite_lddt_mask(valid, target_lddt)
     if not mask.any():
         return logits.sum() * 0.0
-    targets = lddt_to_bin(target_lddt)
+    targets = lddt_to_bin(torch.nan_to_num(target_lddt, nan=0.0))
     log_probs = torch.log_softmax(logits.float(), dim=-1)
     nll = -log_probs.gather(-1, targets[..., None]).squeeze(-1)
     mask_f = mask.to(nll.dtype)
@@ -152,7 +146,7 @@ def cross_entropy_per_residue(
     logits: torch.Tensor,
     target_lddt: torch.Tensor,
 ) -> torch.Tensor:
-    targets = lddt_to_bin(target_lddt)
+    targets = lddt_to_bin(torch.nan_to_num(target_lddt, nan=0.0))
     log_probs = torch.log_softmax(logits.float(), dim=-1)
     nll = -log_probs.gather(-1, targets[..., None]).squeeze(-1)
     return nll
@@ -219,48 +213,12 @@ def calibration_stats(
 
 
 # ---------------------------------------------------------------------------
-# Pairwise distance bins
-# ---------------------------------------------------------------------------
-
-
-def pair_distance_onehot(
-    coords: torch.Tensor,
-    valid: torch.Tensor,
-    *,
-    n_classes: int | None = None,
-    d_min: float = DIST_BIN_MIN,
-    d_max: float = DIST_BIN_MAX,
-    d_step: float = DIST_BIN_STEP,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference O(3)-invariant binned Cα distance features and pair mask.
-
-    Matches ``simplefold2.confidence.head.distance_bin_index``: thresholds are
-    ``arange(3.25, 52.0, 1.25)`` (39 edges) and the class index is the number
-    of thresholds strictly below the distance, giving 40 one-hot classes.
-    """
-    coords = coords.float()
-    dist = torch.cdist(coords, coords)
-    thresholds = torch.arange(
-        float(d_min), float(d_max), float(d_step),
-        device=coords.device, dtype=coords.dtype)
-    n_cls = (
-        int(thresholds.numel()) + 1 if n_classes is None
-        else int(n_classes))
-    idx = (dist.unsqueeze(-1) > thresholds).sum(dim=-1).long()
-    onehot = F.one_hot(idx, n_cls).float()
-    v = valid > 0
-    pair_mask = v[:, :, None] & v[:, None, :]
-    onehot = onehot * pair_mask[..., None].float()
-    return onehot, pair_mask
-
-
-# ---------------------------------------------------------------------------
-# Transformer blocks and pLDDT heads
+# Transformer blocks and pLDDT head
 # ---------------------------------------------------------------------------
 
 
 class RMSNorm(nn.Module):
-    """Reference RMSNorm (``simplefold2.model.layers.RMSNorm``)."""
+    """Reference SimpleFold RMSNorm (eps=1e-8, learnable per-dim scale)."""
 
     def __init__(self, d: int, eps: float = 1e-8):
         super().__init__()
@@ -473,288 +431,42 @@ class PlddtHeadSF1(nn.Module):
         return expected_plddt(self(h_flow, valid, pos), self.bin_centers)
 
 
-class _TriangleMultiplication(nn.Module):
-    """Reference gated outgoing/incoming triangle multiplicative update."""
-
-    def __init__(self, c_z: int, *, outgoing: bool):
-        super().__init__()
-        self.outgoing = bool(outgoing)
-        self.norm_in = nn.LayerNorm(c_z)
-        self.proj_a = nn.Linear(c_z, c_z, bias=False)
-        self.proj_b = nn.Linear(c_z, c_z, bias=False)
-        self.gate_a = nn.Linear(c_z, c_z, bias=False)
-        self.gate_b = nn.Linear(c_z, c_z, bias=False)
-        self.norm_out = nn.LayerNorm(c_z)
-        self.proj_out = nn.Linear(c_z, c_z, bias=False)
-        self.gate_out = nn.Linear(c_z, c_z, bias=False)
-
-    def forward(self, z: torch.Tensor, pair_mask: torch.Tensor
-                ) -> torch.Tensor:
-        mask = pair_mask[..., None].to(z.dtype)
-        z_in = self.norm_in(z) * mask
-        a = torch.sigmoid(self.gate_a(z_in)) * self.proj_a(z_in)
-        b = torch.sigmoid(self.gate_b(z_in)) * self.proj_b(z_in)
-        if self.outgoing:
-            t = torch.einsum("bikc,bjkc->bijc", a, b)
-        else:
-            t = torch.einsum("bkic,bkjc->bijc", a, b)
-        out = self.proj_out(self.norm_out(t))
-        return torch.sigmoid(self.gate_out(z_in)) * out * mask
-
-
-class _PairTransition(nn.Module):
-    """Reference pair transition: LN -> Linear(2c) -> ReLU -> Linear(c)."""
-
-    def __init__(self, c_z: int, transition_n: int = 2):
-        super().__init__()
-        self.norm = nn.LayerNorm(c_z)
-        self.ff1 = nn.Linear(c_z, int(transition_n) * c_z)
-        self.ff2 = nn.Linear(int(transition_n) * c_z, c_z)
-
-    def forward(self, z: torch.Tensor, pair_mask: torch.Tensor
-                ) -> torch.Tensor:
-        mask = pair_mask[..., None].to(z.dtype)
-        x = self.norm(z) * mask
-        return self.ff2(F.relu(self.ff1(x))) * mask
-
-
-class _SF2Block(nn.Module):
-    """Reference SimpleFold2 confidence block.
-
-    Pair-biased sequence TransformerBlock (qk-RMSNorm after 4-axis RoPE, qkv
-    and projection without bias, non-affine LN, SwiGLU), then the sequence to
-    pair outer-sum update with a sequence LayerNorm, outgoing/incoming
-    triangle multiplicative updates and a ReLU pair transition.
-    """
-
-    def __init__(self, d_s: int, c_z: int, n_heads: int, ffn_hidden: int,
-                 num_axes: int = DEFAULT_ROPE_AXES):
-        super().__init__()
-        self.n_heads = int(n_heads)
-        self.head_dim = d_s // self.n_heads
-        self.s_norm1 = nn.LayerNorm(
-            d_s, elementwise_affine=False, eps=1e-6)
-        self.s_norm2 = nn.LayerNorm(
-            d_s, elementwise_affine=False, eps=1e-6)
-        self.qkv = nn.Linear(d_s, 3 * d_s, bias=False)
-        self.q_norm = RMSNorm(self.head_dim)
-        self.k_norm = RMSNorm(self.head_dim)
-        self.attn_out = nn.Linear(d_s, d_s, bias=False)
-        self.ff_gate = nn.Linear(d_s, ffn_hidden, bias=False)
-        self.ff_up = nn.Linear(d_s, ffn_hidden, bias=False)
-        self.ff_down = nn.Linear(ffn_hidden, d_s, bias=False)
-        self.z_bias_norm = nn.LayerNorm(c_z)
-        self.pair_bias = nn.Linear(c_z, self.n_heads, bias=False)
-        self.s2z_norm = nn.LayerNorm(d_s)
-        self.s2z_proj = nn.Linear(d_s, 2 * c_z, bias=False)
-        self.tri_out = _TriangleMultiplication(c_z, outgoing=True)
-        self.tri_in = _TriangleMultiplication(c_z, outgoing=False)
-        self.pair_transition = _PairTransition(c_z)
-
-    def forward(self, s: torch.Tensor, z: torch.Tensor,
-                valid: torch.Tensor, cos: torch.Tensor,
-                sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        B, L, _ = s.shape
-        v = valid[..., None].to(s.dtype)
-        v_bool = valid > 0
-        pair_mask = v_bool[:, :, None] & v_bool[:, None, :]
-        pair_mask_f = pair_mask[..., None].to(s.dtype)
-
-        attn_bias = self.pair_bias(
-            self.z_bias_norm(z) * pair_mask_f).permute(0, 3, 1, 2)
-
-        x = self.s_norm1(s)
-        qkv = self.qkv(x).view(B, L, 3, self.n_heads, self.head_dim)
-        q, k, val = qkv.permute(2, 0, 3, 1, 4)
-        q = _apply_ndim_rope(q, cos, sin)
-        k = _apply_ndim_rope(k, cos, sin)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        scores = torch.einsum("bhid,bhjd->bhij", q, k)
-        scores = scores / math.sqrt(self.head_dim)
-        scores = scores + attn_bias.to(scores.dtype)
-        key_mask = (~v_bool)[:, None, None, :]
-        scores = scores.masked_fill(key_mask, -1e9)
-        attn = torch.softmax(scores, dim=-1)
-        attn = attn * v_bool[:, None, :, None].to(attn.dtype)
-        out = torch.einsum("bhij,bhjd->bhid", attn, val)
-        out = out.transpose(1, 2).reshape(B, L, -1)
-        out = self.attn_out(out) * v
-        s = (s + out) * v
-
-        x = self.s_norm2(s)
-        ff = self.ff_down(
-            F.silu(self.ff_gate(x)) * self.ff_up(x)) * v
-        s = (s + ff) * v
-
-        p = self.s2z_proj(self.s2z_norm(s))
-        p1, p2 = p.chunk(2, dim=-1)
-        z = (z + p1[:, :, None, :] + p2[:, None, :, :]) * pair_mask_f
-        z = z + self.tri_out(z, pair_mask)
-        z = z + self.tri_in(z, pair_mask)
-        z = z + self.pair_transition(z, pair_mask)
-        return s * v, z * pair_mask_f
-
-
-class PlddtHeadSF2(nn.Module):
-    """SimpleFold2 monomer parity: 64-ch pair track + triangle updates."""
-
-    def __init__(
-        self,
-        enc_dim: int = 512,
-        flow_dim: int = 512,
-        d_s: int = DEFAULT_D_S,
-        c_z: int = PAIR_CHANNELS,
-        n_heads: int = DEFAULT_N_HEADS,
-        n_layers: int = DEFAULT_N_LAYERS,
-        ffn_hidden: int | None = None,
-        n_bins: int = N_PLDDT_BINS,
-        dist_min: float = DIST_BIN_MIN,
-        dist_max: float = DIST_BIN_MAX,
-        dist_step: float = DIST_BIN_STEP,
-        clamp_s_trunk: float = DEFAULT_CLAMP_S_TRUNK,
-        rope_bases: Sequence[float] = SF2_ROPE_BASES,
-        num_axes: int = DEFAULT_ROPE_AXES,
-    ):
-        super().__init__()
-        self.enc_dim = int(enc_dim)
-        self.flow_dim = int(flow_dim)
-        self.d_s = int(d_s)
-        self.c_z = int(c_z)
-        self.n_heads = int(n_heads)
-        self.n_layers = int(n_layers)
-        self.ffn_hidden = int(
-            swiglu_hidden_dim(self.d_s) if ffn_hidden is None
-            else int(ffn_hidden))
-        self.n_bins = int(n_bins)
-        self.dist_min = float(dist_min)
-        self.dist_max = float(dist_max)
-        self.dist_step = float(dist_step)
-        self.clamp_s_trunk = float(clamp_s_trunk)
-        self.num_axes = int(num_axes)
-        self.head_dim = self.d_s // self.n_heads
-        self.rope = NDimRoPE(
-            self.head_dim, self.num_axes,
-            tuple(float(b) for b in rope_bases))
-        self.enc_norm = nn.LayerNorm(self.enc_dim)
-        self.flow_norm = nn.LayerNorm(self.flow_dim)
-        self.seq_proj = nn.Linear(
-            self.enc_dim + self.flow_dim, self.d_s, bias=False)
-        self.pair_sum_a = nn.Linear(self.d_s, self.c_z, bias=False)
-        self.pair_sum_b = nn.Linear(self.d_s, self.c_z, bias=False)
-        self.dist_proj = nn.Linear(
-            len(torch.arange(
-                self.dist_min, self.dist_max, self.dist_step)) + 1,
-            self.c_z, bias=False)
-        self.blocks = nn.ModuleList([
-            _SF2Block(self.d_s, self.c_z, self.n_heads, self.ffn_hidden,
-                      self.num_axes)
-            for _ in range(self.n_layers)
-        ])
-        self.norm_out = nn.LayerNorm(self.d_s)
-        self.out_proj = nn.Linear(self.d_s, self.n_bins, bias=False)
-        self.register_buffer(
-            "bin_centers", plddt_bin_centers(self.n_bins))
-
-    def build_sequence_state(
-        self, h_enc: torch.Tensor, h_flow: torch.Tensor,
-        valid: torch.Tensor,
-    ) -> torch.Tensor:
-        e = torch.clamp(
-            h_enc.float(), min=-self.clamp_s_trunk, max=self.clamp_s_trunk)
-        e = self.enc_norm(e)
-        f = self.flow_norm(h_flow.float())
-        s = self.seq_proj(torch.cat([e, f], dim=-1))
-        return s * valid[..., None].to(s.dtype)
-
-    def build_pair_representation(
-        self, s: torch.Tensor, coords: torch.Tensor, valid: torch.Tensor
-    ) -> torch.Tensor:
-        v = valid[..., None].to(s.dtype)
-        s_masked = s * v
-        left = self.pair_sum_a(s_masked)
-        right = self.pair_sum_b(s_masked)
-        z_rank = left[:, :, None, :] + right[:, None, :, :]
-        onehot, pair_mask = pair_distance_onehot(
-            coords, valid, d_min=self.dist_min, d_max=self.dist_max,
-            d_step=self.dist_step)
-        z_dist = self.dist_proj(onehot.to(s.dtype))
-        return (z_rank + z_dist) * pair_mask[..., None].to(s.dtype)
-
-    def forward(
-        self,
-        h_enc: torch.Tensor,
-        h_flow: torch.Tensor,
-        coords: torch.Tensor,
-        valid: torch.Tensor,
-        return_z: bool = False,
-        pos: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        s = self.build_sequence_state(h_enc, h_flow, valid)
-        z = self.build_pair_representation(s, coords, valid)
-        if pos is None:
-            pos = monomer_pos(s.shape[1], s.device)
-        cos, sin = self.rope.cos_sin(pos, s.dtype)
-        for block in self.blocks:
-            s, z = block(s, z, valid, cos, sin)
-        logits = self.out_proj(self.norm_out(s))
-        logits = logits * valid[..., None].to(logits.dtype)
-        if return_z:
-            return logits, z
-        return logits
-
-    def plddt(
-        self, h_enc: torch.Tensor, h_flow: torch.Tensor,
-        coords: torch.Tensor, valid: torch.Tensor,
-    ) -> torch.Tensor:
-        logits = self.forward(h_enc, h_flow, coords, valid)
-        return expected_plddt(logits, self.bin_centers)
+def resolve_head_dir(head_dir: Path | str) -> Path:
+    """Resolve a head directory (direct or legacy ``sf1_seq`` subdirectory)."""
+    root = Path(head_dir)
+    if (root / "config.json").is_file() and (root / "best.pt").is_file():
+        return root
+    candidate = root / "sf1_seq"
+    if (candidate / "config.json").is_file():
+        return candidate
+    return root
 
 
 def build_plddt_head(config: Mapping[str, Any]) -> nn.Module:
-    kind = str(config.get("head", "")).lower()
+    kind = str(config.get("head", "sf1")).lower()
+    if kind != "sf1":
+        raise ValueError(f"Unknown pLDDT head kind: {kind!r}")
     ffn_hidden = config.get("ffn_hidden")
-    if kind == "sf1":
-        return PlddtHeadSF1(
-            flow_dim=int(config.get("flow_dim", 512)),
-            d_model=int(config.get("d_model", DEFAULT_D_MODEL)),
-            n_heads=int(config.get("n_heads", DEFAULT_N_HEADS)),
-            n_layers=int(config.get("n_layers", DEFAULT_N_LAYERS)),
-            ffn_hidden=(None if ffn_hidden is None else int(ffn_hidden)),
-            n_bins=int(config.get("n_bins", N_PLDDT_BINS)),
-            rope_base=float(config.get("rope_base", SF1_ROPE_BASE)),
-            num_axes=int(config.get("num_axes", DEFAULT_ROPE_AXES)),
-        )
-    if kind == "sf2":
-        rope_bases = config.get("rope_bases", SF2_ROPE_BASES)
-        return PlddtHeadSF2(
-            enc_dim=int(config.get("enc_dim", 512)),
-            flow_dim=int(config.get("flow_dim", 512)),
-            d_s=int(config.get("d_s", DEFAULT_D_S)),
-            c_z=int(config.get("c_z", PAIR_CHANNELS)),
-            n_heads=int(config.get("n_heads", DEFAULT_N_HEADS)),
-            n_layers=int(config.get("n_layers", DEFAULT_N_LAYERS)),
-            ffn_hidden=(None if ffn_hidden is None else int(ffn_hidden)),
-            n_bins=int(config.get("n_bins", N_PLDDT_BINS)),
-            dist_min=float(config.get("dist_min", DIST_BIN_MIN)),
-            dist_max=float(config.get("dist_max", DIST_BIN_MAX)),
-            dist_step=float(config.get("dist_step", DIST_BIN_STEP)),
-            clamp_s_trunk=float(
-                config.get("clamp_s_trunk", DEFAULT_CLAMP_S_TRUNK)),
-            rope_bases=tuple(float(b) for b in rope_bases),
-            num_axes=int(config.get("num_axes", DEFAULT_ROPE_AXES)),
-        )
-    raise ValueError(f"Unknown pLDDT head kind: {kind!r}")
+    return PlddtHeadSF1(
+        flow_dim=int(config.get("flow_dim", 512)),
+        d_model=int(config.get("d_model", DEFAULT_D_MODEL)),
+        n_heads=int(config.get("n_heads", DEFAULT_N_HEADS)),
+        n_layers=int(config.get("n_layers", DEFAULT_N_LAYERS)),
+        ffn_hidden=(None if ffn_hidden is None else int(ffn_hidden)),
+        n_bins=int(config.get("n_bins", N_PLDDT_BINS)),
+        rope_base=float(config.get("rope_base", SF1_ROPE_BASE)),
+        num_axes=int(config.get("num_axes", DEFAULT_ROPE_AXES)),
+    )
 
 
 def load_plddt_head(head_dir: Path | str, device: torch.device
                     ) -> tuple[nn.Module, dict[str, Any]]:
-    head_dir = Path(head_dir)
-    with open(head_dir / "config.json") as fh:
+    resolve = resolve_head_dir(head_dir)
+    with open(resolve / "config.json") as fh:
         config = json.load(fh)
     head = build_plddt_head(config)
     state = torch.load(
-        head_dir / "best.pt", map_location="cpu", weights_only=False)
+        resolve / "best.pt", map_location="cpu", weights_only=False)
     if isinstance(state, Mapping) and "state_dict" in state:
         state = state["state_dict"]
     head.load_state_dict(state, strict=True)
@@ -894,6 +606,124 @@ def select_cohort_records(
             int(r["length"]) for r in val_records_selected).items())),
     }
     return train_records_selected, val_records_selected, stats
+
+
+def _cluster_key(rec: Mapping[str, Any]) -> str:
+    return str(rec.get("cluster") or f"{rec['file']}|{rec.get('chain', '')}")
+
+
+def _candidate_train_pool(
+    train_records: Sequence[Mapping[str, Any]],
+    valid_records: Sequence[Mapping[str, Any]],
+    present_hashes: set[str] | None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Filter train monomers and drop valid ID/sequence overlap."""
+    valid_kept = [
+        r for r in valid_records if _passes_monomer_filters(r)]
+    valid_ids = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in valid_kept}
+    valid_seqs = {str(r["seq"]) for r in valid_kept}
+    candidates: list[dict[str, Any]] = []
+    for raw in train_records:
+        if not _passes_monomer_filters(raw):
+            continue
+        rec = dict(raw)
+        key = (str(rec["file"]), str(rec.get("chain", "")))
+        seq = str(rec["seq"])
+        if key in valid_ids or seq in valid_seqs:
+            continue
+        if present_hashes is not None:
+            if _sequence_hash(seq) not in present_hashes:
+                continue
+        candidates.append(rec)
+    candidates.sort(key=lambda r: (
+        str(r["file"]), str(r.get("chain", ""))))
+    return candidates, valid_seqs
+
+
+def select_onthefly_records(
+    train_records: Sequence[Mapping[str, Any]],
+    valid_records: Sequence[Mapping[str, Any]],
+    present_hashes: set[str] | None,
+    prior_val_records: Sequence[Mapping[str, Any]],
+    *,
+    seed: int = DEFAULT_SEED,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Reuse the prior 400 internal-val monomers; use all remaining train."""
+    candidates, valid_seqs = _candidate_train_pool(
+        train_records, valid_records, present_hashes)
+    by_key = {
+        (str(r["file"]), str(r.get("chain", ""))): r for r in candidates}
+    val_records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in prior_val_records:
+        key = (str(raw["file"]), str(raw.get("chain", "")))
+        if key in seen:
+            continue
+        seen.add(key)
+        rec = by_key.get(key)
+        if rec is None:
+            raise ValueError(
+                f"Prior internal-val monomer {key} is missing from the "
+                "current train candidate pool")
+        if "length" in raw and int(raw["length"]) != int(rec["length"]):
+            raise ValueError(
+                f"Length mismatch for prior internal-val {key}: "
+                f"{raw['length']} vs {rec['length']}")
+        val_records.append(rec)
+    if len(val_records) != INTERNAL_VAL_SIZE:
+        raise ValueError(
+            f"Expected {INTERNAL_VAL_SIZE} prior internal-val monomers, "
+            f"got {len(val_records)}")
+    val_clusters = {_cluster_key(r) for r in val_records}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for rec in candidates:
+        groups.setdefault(_cluster_key(rec), []).append(rec)
+    for cluster in val_clusters:
+        if len(groups.get(cluster, [])) != 1:
+            raise ValueError(
+                f"Prior internal-val cluster {cluster} is not singleton")
+    train_records = sorted(
+        [r for r in candidates if _cluster_key(r) not in val_clusters],
+        key=lambda r: (str(r["file"]), str(r.get("chain", ""))),
+    )
+    val_keys = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in val_records}
+    train_keys = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in train_records}
+    if train_keys & val_keys:
+        raise ValueError("Train and internal-val keys overlap")
+    valid_kept = [
+        r for r in valid_records if _passes_monomer_filters(r)]
+    valid_ids = {
+        (str(r["file"]), str(r.get("chain", ""))) for r in valid_kept}
+    train_seqs = {str(r["seq"]) for r in train_records}
+    val_seqs = {str(r["seq"]) for r in val_records}
+    if (
+        (train_keys | val_keys) & valid_ids
+        or (train_seqs | val_seqs) & valid_seqs
+    ):
+        raise ValueError("On-the-fly split overlaps valid ids/sequences")
+    stats = {
+        "n_candidates": len(candidates),
+        "n_train": len(train_records),
+        "n_internal_val": len(val_records),
+        "n_unique_clusters_train": len({
+            _cluster_key(r) for r in train_records}),
+        "n_unique_clusters_internal_val": len(val_clusters),
+        "cluster_overlap_count": 0,
+        "train_val_id_overlap": 0,
+        "train_val_sequence_overlap": 0,
+        "valid_id_overlap": 0,
+        "valid_sequence_overlap": 0,
+        "test_split_read": False,
+        "seed": int(seed),
+        "length_histogram_train": dict(sorted(Counter(
+            int(r["length"]) for r in train_records).items())),
+        "length_histogram_internal_val": dict(sorted(Counter(
+            int(r["length"]) for r in val_records).items())),
+    }
+    return train_records, val_records, stats
 
 
 # ---------------------------------------------------------------------------
@@ -1091,19 +921,23 @@ def build_rollout_cache(
                         mask = batch["mask_1d"][b, :length].numpy()
                         cp = np.where(mask[:, None] > 0, cp, 0.0)
                         true = batch["coords"][b, :length].numpy()
-                        lddt = per_residue_lddt_hard(
-                            cp, true, mask,
-                            cutoff=float(cfg.flow.lddt_cutoff),
-                            thresholds=tuple(
-                                float(c) for c in cfg.flow.lddt_thresholds))
-                        lddt = np.nan_to_num(
-                            np.asarray(lddt, dtype=np.float32), nan=0.0)
+                        lddt_raw = np.asarray(
+                            per_residue_lddt_hard(
+                                cp, true, mask,
+                                cutoff=float(cfg.flow.lddt_cutoff),
+                                thresholds=tuple(
+                                    float(c)
+                                    for c in cfg.flow.lddt_thresholds)),
+                            dtype=np.float64)
+                        valid_lddt = (mask > 0) & np.isfinite(lddt_raw)
+                        lddt = np.where(
+                            valid_lddt, lddt_raw, 0.0).astype(np.float32)
                         f_coords.write(
                             cp.astype("<f4", copy=False).tobytes())
                         f_lddt.write(
                             lddt.astype("<f4", copy=False).tobytes())
                         f_valid.write(
-                            (mask > 0).astype(np.uint8).tobytes())
+                            valid_lddt.astype(np.uint8).tobytes())
                     print(
                         f"[PLDDT:cache] rollouts "
                         f"{min(start + int(batch_size), len(selected))}"
@@ -1295,33 +1129,27 @@ def collide_rollout_batch(
 
 
 def _head_logits(
-    head: nn.Module, kind: str, batch: Mapping[str, torch.Tensor],
+    head: nn.Module, batch: Mapping[str, torch.Tensor],
     device: torch.device,
 ) -> torch.Tensor:
     valid = batch["valid"].to(device).float()
-    if kind == "sf1":
-        h_flow = batch["h_flow"].to(device).float()
-        return head(h_flow, valid)
-    h_enc = batch["h_enc"].to(device).float()
     h_flow = batch["h_flow"].to(device).float()
-    coords = batch["coords"].to(device).float()
-    return head(h_enc, h_flow, coords, valid)
+    return head(h_flow, valid)
 
 
 def _evaluate_head_split(
     head: nn.Module,
-    kind: str,
     data: Mapping[str, Any],
     records: Sequence[Mapping[str, Any]],
     *,
     device: torch.device,
     batch_size: int = 16,
-    collect_arrays: bool = True,
 ) -> dict[str, Any]:
     head.eval()
     sum_abs = 0.0
     sum_sq = 0.0
-    sum_ce = 0.0
+    ce_sum = 0.0
+    ce_rows = 0
     n_res = 0
     pred_list: list[np.ndarray] = []
     true_list: list[np.ndarray] = []
@@ -1330,23 +1158,27 @@ def _evaluate_head_split(
             idxs = list(range(start, min(start + int(batch_size),
                                           len(records))))
             batch = collide_rollout_batch(data, records, idxs)
-            logits = _head_logits(head, kind, batch, device)
+            logits = _head_logits(head, batch, device)
             valid = batch["valid"].to(device)
             lddt = batch["lddt"].to(device)
             pred = expected_plddt(logits, head.bin_centers)
-            mask = valid > 0
+            mask = finite_lddt_mask(valid, lddt)
             count = int(mask.sum().item())
             if count == 0:
                 continue
             diff = (pred - lddt)[mask]
             sum_abs += float(diff.abs().sum().item())
             sum_sq += float((diff ** 2).sum().item())
-            ce_map = cross_entropy_per_residue(logits, lddt)
-            sum_ce += float(ce_map[mask].sum().item())
+            nll = cross_entropy_per_residue(logits, lddt)
+            mask_f = mask.to(nll.dtype)
+            per_row = (nll * mask_f).sum(dim=1) / mask_f.sum(
+                dim=1).clamp_min(1.0)
+            has = mask.any(dim=1)
+            ce_sum += float(per_row[has].sum().item())
+            ce_rows += int(has.sum().item())
             n_res += count
-            if collect_arrays:
-                pred_list.append(pred[mask].detach().cpu().numpy())
-                true_list.append(lddt[mask].detach().cpu().numpy())
+            pred_list.append(pred[mask].detach().cpu().numpy())
+            true_list.append(lddt[mask].detach().cpu().numpy())
     if n_res == 0:
         return {
             "ce_nats": float("nan"),
@@ -1358,7 +1190,7 @@ def _evaluate_head_split(
     pred_all = np.concatenate(pred_list) if pred_list else np.zeros(0)
     true_all = np.concatenate(true_list) if true_list else np.zeros(0)
     return {
-        "ce_nats": sum_ce / n_res,
+        "ce_nats": ce_sum / max(ce_rows, 1),
         "mae": sum_abs / n_res,
         "rmse": float(math.sqrt(sum_sq / n_res)),
         "spearman": spearman(pred_all, true_all),
@@ -1371,8 +1203,30 @@ def _evaluate_head_split(
 # ---------------------------------------------------------------------------
 
 
+def _head_config(
+    flow_dim: int,
+    *,
+    d_model: int = DEFAULT_D_MODEL,
+    n_heads: int = DEFAULT_N_HEADS,
+    n_layers: int = DEFAULT_N_LAYERS,
+    ffn_hidden: int | None = DEFAULT_FFN_HIDDEN,
+) -> dict[str, Any]:
+    return {
+        "head": "sf1",
+        "arch": "simplefold_reference_parity_v1",
+        "flow_dim": int(flow_dim),
+        "d_model": int(d_model),
+        "n_heads": int(n_heads),
+        "n_layers": int(n_layers),
+        "ffn_hidden": None if ffn_hidden is None else int(ffn_hidden),
+        "n_bins": int(N_PLDDT_BINS),
+        "bin_centers": [float(v) for v in plddt_bin_centers().tolist()],
+        "rope_base": float(SF1_ROPE_BASE),
+        "num_axes": int(DEFAULT_ROPE_AXES),
+    }
+
+
 def train_plddt_head(
-    head_kind: str,
     cache_dir: Path | str,
     out_dir: Path | str,
     *,
@@ -1382,8 +1236,6 @@ def train_plddt_head(
     lr: float = DEFAULT_LR,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
     d_model: int = DEFAULT_D_MODEL,
-    d_s: int = DEFAULT_D_S,
-    c_z: int = PAIR_CHANNELS,
     n_heads: int = DEFAULT_N_HEADS,
     n_layers: int = DEFAULT_N_LAYERS,
     ffn_hidden: int | None = DEFAULT_FFN_HIDDEN,
@@ -1391,9 +1243,7 @@ def train_plddt_head(
     device: torch.device | None = None,
     print_every: int = 1,
 ) -> dict[str, Any]:
-    kind = str(head_kind).lower()
-    if kind not in ("sf1", "sf2"):
-        raise ValueError(f"Unknown plddt head kind: {head_kind!r}")
+    """Train the SF1 head on a fixed train-only rollout cache."""
     data = load_rollout_cache(cache_dir)
     train_recs = data["splits"].get("train", [])
     val_recs = data["splits"].get("internal_val", [])
@@ -1402,35 +1252,9 @@ def train_plddt_head(
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-    base_cfg: dict[str, Any] = {
-        "head": kind,
-        "arch": "simplefold_reference_parity_v1",
-        "enc_dim": int(data["enc_dim"]),
-        "flow_dim": int(data["flow_dim"]),
-        "n_heads": int(n_heads),
-        "n_layers": int(n_layers),
-        "ffn_hidden": (
-            None if ffn_hidden is None else int(ffn_hidden)),
-        "n_bins": int(N_PLDDT_BINS),
-        "bin_centers": [float(v) for v in plddt_bin_centers().tolist()],
-    }
-    if kind == "sf1":
-        base_cfg.update({
-            "d_model": int(d_model),
-            "rope_base": float(SF1_ROPE_BASE),
-            "num_axes": int(DEFAULT_ROPE_AXES),
-        })
-    else:
-        base_cfg.update({
-            "d_s": int(d_s),
-            "c_z": int(c_z),
-            "dist_min": float(DIST_BIN_MIN),
-            "dist_max": float(DIST_BIN_MAX),
-            "dist_step": float(DIST_BIN_STEP),
-            "clamp_s_trunk": float(DEFAULT_CLAMP_S_TRUNK),
-            "rope_bases": [float(b) for b in SF2_ROPE_BASES],
-            "num_axes": int(DEFAULT_ROPE_AXES),
-        })
+    base_cfg = _head_config(
+        int(data["flow_dim"]), d_model=d_model, n_heads=n_heads,
+        n_layers=n_layers, ffn_hidden=ffn_hidden)
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
     head = build_plddt_head(base_cfg).to(device)
@@ -1443,7 +1267,7 @@ def train_plddt_head(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, Any]] = []
-    best_mae = float("inf")
+    best_ce = float("inf")
     best_epoch = -1
     best_row: dict[str, Any] | None = None
     for epoch in range(int(epochs)):
@@ -1456,7 +1280,7 @@ def train_plddt_head(
             if not idxs:
                 continue
             batch = collide_rollout_batch(data, train_recs, idxs)
-            logits = _head_logits(head, kind, batch, device)
+            logits = _head_logits(head, batch, device)
             valid = batch["valid"].to(device)
             lddt = batch["lddt"].to(device)
             loss = masked_bin_cross_entropy(logits, lddt, valid)
@@ -1464,13 +1288,14 @@ def train_plddt_head(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(head.parameters(), grad_clip)
             optimizer.step()
-            n_seq = int((valid > 0).any(dim=1).sum().item())
+            mask = finite_lddt_mask(valid, lddt)
+            n_seq = int(mask.any(dim=1).sum().item())
             train_ce_sum += float(loss.item()) * max(n_seq, 1)
             train_n += max(n_seq, 1)
         scheduler.step()
         train_ce = train_ce_sum / max(train_n, 1)
         val_metrics = _evaluate_head_split(
-            head, kind, data, val_recs, device=device,
+            head, data, val_recs, device=device,
             batch_size=int(batch_size))
         row: dict[str, Any] = {
             "epoch": epoch + 1,
@@ -1482,14 +1307,14 @@ def train_plddt_head(
         history.append(row)
         if (epoch + 1) % max(int(print_every), 1) == 0 or epoch == 0:
             print(
-                f"[PLDDT:{kind}] epoch {epoch + 1}/{epochs} "
+                f"[PLDDT:sf1] epoch {epoch + 1}/{epochs} "
                 f"train_ce={train_ce:.4f} "
                 f"val_mae={val_metrics['mae']:.4f} "
                 f"val_rho={val_metrics['spearman']:.4f} "
                 f"val_ce={val_metrics['ce_nats']:.4f}")
-        val_mae = float(val_metrics.get("mae", float("nan")))
-        if np.isfinite(val_mae) and val_mae < best_mae - 1e-9:
-            best_mae = val_mae
+        val_ce = float(val_metrics.get("ce_nats", float("nan")))
+        if np.isfinite(val_ce) and val_ce < best_ce - 1e-9:
+            best_ce = val_ce
             best_epoch = epoch + 1
             best_row = dict(row)
             torch.save(
@@ -1504,7 +1329,7 @@ def train_plddt_head(
     final_cfg = dict(base_cfg)
     final_cfg.update({
         "n_params": int(count_parameters(head)),
-        "selection_metric": "internal_val_mae",
+        "selection_metric": "internal_val_ce50_nats",
         "best_epoch": int(best_epoch),
         "history_best": best_row,
         "training": {
@@ -1514,7 +1339,7 @@ def train_plddt_head(
             "lr": float(lr),
             "weight_decay": float(weight_decay),
             "grad_clip": float(grad_clip),
-            "loss": "pure_masked_50bin_cross_entropy",
+            "loss": "per_protein_masked_50bin_cross_entropy",
             "n_train": len(train_recs),
             "n_internal_val": len(val_recs),
         },
@@ -1523,7 +1348,7 @@ def train_plddt_head(
     _write_json(out_dir / "config.json", final_cfg)
     _write_json(out_dir / "train_history.json", {
         "format": "foldit-plddt-train-history-v1",
-        "head": kind,
+        "head": "sf1",
         "created_at": _utcnow(),
         "history": history,
         "best_epoch": int(best_epoch),
@@ -1545,6 +1370,637 @@ def train_plddt_head(
         "history": history,
         "best_epoch": int(best_epoch),
         "best_row": best_row,
+        "n_params": int(count_parameters(head)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# On-the-fly rollout training (frozen trunk S=200, tau=1.0)
+# ---------------------------------------------------------------------------
+
+
+def _lr_for_step(
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    *,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    min_lr = float(base_lr) * float(min_lr_ratio)
+    warmup = max(int(warmup_steps), 0)
+    if warmup > 0 and step < warmup:
+        return float(base_lr) * float(step + 1) / float(warmup)
+    span = max(int(total_steps) - warmup, 1)
+    progress = min(max(float(step - warmup) / float(span), 0.0), 1.0)
+    return min_lr + 0.5 * (float(base_lr) - min_lr) * (
+        1.0 + math.cos(math.pi * progress))
+
+
+def _rollout_batch_data(
+    cfg: Any,
+    model: nn.Module,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    parsed_root: Path,
+    reader: Any,
+    num_samples: int,
+    generator: torch.Generator | None,
+    device: torch.device,
+    pad_to_len: int | None = None,
+) -> dict[str, Any]:
+    """Encode, sample SDE rollouts and return t=1 h_flow + hard lDDT."""
+    from .data import collate_fn
+    from .flow import sample, zero_com
+
+    items = _build_cache_batch_items(
+        cfg, parsed_root, "train", records, reader)
+    batch = collate_fn(
+        items, int(cfg.data.pad_multiple), pad_to_len)
+    esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
+    valid = batch["mask_1d"].to(device)
+    use_amp = device.type == "cuda" and bool(cfg.training.amp)
+    with torch.no_grad():
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16,
+            enabled=use_amp,
+        ):
+            tokens = model.encode_sequence(esm_emb, valid)
+        pred = sample(
+            model, tokens, valid, cfg, num_samples=int(num_samples),
+            sampler=ROLLOUT_SAMPLER, tau=ROLLOUT_TAU, eta=ROLLOUT_ETA,
+            steps=ROLLOUT_STEPS, generator=generator)
+        B = len(records)
+        K = int(num_samples)
+        L = int(tokens.shape[1])
+        D = int(tokens.shape[-1])
+        coords_flat = pred.reshape(B * K, L, 3).float()
+        valid_exp = valid.repeat_interleave(K, dim=0)
+        tokens_exp = tokens.repeat_interleave(K, dim=0)
+        x1 = zero_com(coords_flat, valid_exp) / float(cfg.data.coord_scale)
+        t_ones = torch.ones(B * K, device=device)
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16,
+            enabled=use_amp,
+        ):
+            _out, lat = model(
+                tokens_exp, x1, t_ones, valid_exp, return_latents=True)
+        h_flow = lat["flow"].float().reshape(B, K, L, D).cpu().numpy()
+    pred_np = pred.float().cpu().numpy()
+    true_np = batch["coords"].numpy().astype(np.float32)
+    mask_np = batch["mask_1d"].numpy().astype(np.float32)
+    lddt_out = np.zeros((B, K, L), dtype=np.float32)
+    valid_out = np.zeros((B, K, L), dtype=np.uint8)
+    nan_count = 0
+    for b in range(B):
+        raw = np.asarray(per_residue_lddt_hard(
+            pred_np[b], true_np[b], mask_np[b],
+            cutoff=float(cfg.flow.lddt_cutoff),
+            thresholds=tuple(float(c) for c in cfg.flow.lddt_thresholds)),
+            dtype=np.float64)
+        keep = np.isfinite(raw)
+        ok = (mask_np[b] > 0)[None, :] & keep
+        nan_count += int(
+            ((mask_np[b] > 0)[None, :] & ~keep).sum())
+        lddt_out[b] = np.where(ok, raw, 0.0).astype(np.float32)
+        valid_out[b] = ok.astype(np.uint8)
+    return {
+        "h_flow": h_flow.astype(np.float16),
+        "lddt": lddt_out,
+        "valid": valid_out,
+        "lengths": [int(x) for x in batch["lengths"]],
+        "mask_no_match_nan_count": nan_count,
+    }
+
+
+def _collect_rollout_set(
+    cfg: Any,
+    model: nn.Module,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    parsed_root: Path,
+    reader: Any,
+    num_samples: int,
+    seed: int,
+    batch_size: int,
+    pad_to_len: int,
+    device: torch.device,
+    label: str = "rollouts",
+) -> dict[str, Any]:
+    """Generate a fixed deterministic rollout set for ``records``."""
+    N = len(records)
+    K = int(num_samples)
+    L = int(pad_to_len)
+    D = int(cfg.model.d_model)
+    h_flow = np.zeros((N, K, L, D), dtype=np.float16)
+    lddt = np.zeros((N, K, L), dtype=np.float32)
+    valid = np.zeros((N, K, L), dtype=np.uint8)
+    lengths = np.asarray([int(r["length"]) for r in records], dtype=np.int64)
+    files = np.asarray([str(r["file"]) for r in records])
+    chains = np.asarray([str(r.get("chain", "")) for r in records])
+    nan_count = 0
+    t0 = time.time()
+    for start in range(0, N, int(batch_size)):
+        end = min(start + int(batch_size), N)
+        chunk = records[start:end]
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(seed) + start // max(int(batch_size), 1))
+        out = _rollout_batch_data(
+            cfg, model, chunk, parsed_root=parsed_root, reader=reader,
+            num_samples=K, generator=gen, device=device,
+            pad_to_len=L)
+        B = len(chunk)
+        h_flow[start:end] = out["h_flow"]
+        lddt[start:end] = out["lddt"]
+        valid[start:end] = out["valid"]
+        nan_count += int(out["mask_no_match_nan_count"])
+        print(
+            f"[PLDDT:{label}] {end}/{N} ({time.time() - t0:.1f}s)",
+            flush=True)
+    return {
+        "h_flow": h_flow, "lddt": lddt, "valid": valid,
+        "lengths": lengths, "files": files, "chains": chains,
+        "K": K, "seed": int(seed),
+        "mask_no_match_nan_count": int(nan_count),
+    }
+
+
+def evaluate_rollout_set(
+    head: nn.Module,
+    rollouts: Mapping[str, Any],
+    *,
+    device: torch.device,
+    batch_size: int = 128,
+) -> dict[str, Any]:
+    """Evaluate ``head`` on fixed rollout arrays with mask_no_match."""
+    head.eval()
+    h_flow = np.asarray(rollouts["h_flow"])
+    lddt = np.asarray(rollouts["lddt"])
+    valid = np.asarray(rollouts["valid"])
+    if h_flow.ndim == 4:
+        h_flow = h_flow.reshape(-1, h_flow.shape[-2], h_flow.shape[-1])
+        lddt = lddt.reshape(-1, lddt.shape[-1])
+        valid = valid.reshape(-1, valid.shape[-1])
+    N = h_flow.shape[0]
+    centers = head.bin_centers
+    sum_abs = 0.0
+    sum_sq = 0.0
+    ce_sum = 0.0
+    ce_rows = 0
+    n_res = 0
+    pred_all: list[np.ndarray] = []
+    true_all: list[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, N, int(batch_size)):
+            end = min(start + int(batch_size), N)
+            hf = torch.from_numpy(
+                h_flow[start:end].astype(np.float32)).to(device)
+            ld = torch.from_numpy(
+                lddt[start:end].astype(np.float32)).to(device)
+            vd = torch.from_numpy(
+                valid[start:end].astype(np.float32)).to(device)
+            logits = head(hf, vd)
+            pred = expected_plddt(logits, centers)
+            mask = finite_lddt_mask(vd, ld)
+            count = int(mask.sum().item())
+            if count == 0:
+                continue
+            diff = (pred - ld)[mask]
+            sum_abs += float(diff.abs().sum().item())
+            sum_sq += float((diff ** 2).sum().item())
+            nll = cross_entropy_per_residue(logits, ld)
+            mask_f = mask.to(nll.dtype)
+            per_row = (nll * mask_f).sum(dim=1) / mask_f.sum(
+                dim=1).clamp_min(1.0)
+            has = mask.any(dim=1)
+            ce_sum += float(per_row[has].sum().item())
+            ce_rows += int(has.sum().item())
+            n_res += count
+            pred_all.append(pred[mask].cpu().numpy())
+            true_all.append(ld[mask].cpu().numpy())
+    if n_res == 0:
+        return {
+            "ce_nats": float("nan"), "mae": float("nan"),
+            "rmse": float("nan"), "ece": float("nan"),
+            "spearman": float("nan"), "n_residues": 0,
+        }
+    pred_cat = np.concatenate(pred_all)
+    true_cat = np.concatenate(true_all)
+    ece = float(calibration_stats(
+        pred_cat, true_cat, None, n_bins=10)["ece"])
+    return {
+        "ce_nats": ce_sum / max(ce_rows, 1),
+        "mae": sum_abs / n_res,
+        "rmse": float(math.sqrt(sum_sq / n_res)),
+        "ece": ece,
+        "spearman": spearman(pred_cat, true_cat),
+        "n_residues": int(n_res),
+    }
+
+
+def _save_val_rollouts(path: Path, rollouts: Mapping[str, Any]) -> None:
+    np.savez(
+        path,
+        h_flow=rollouts["h_flow"], lddt=rollouts["lddt"],
+        valid=rollouts["valid"], lengths=rollouts["lengths"],
+        files=rollouts["files"], chains=rollouts["chains"],
+        K=np.int64(int(rollouts["K"])),
+        seed=np.int64(int(rollouts["seed"])),
+        mask_no_match_nan_count=np.int64(
+            int(rollouts["mask_no_match_nan_count"])),
+    )
+
+
+def _load_val_rollouts(path: Path) -> dict[str, Any]:
+    with np.load(path, allow_pickle=False) as data:
+        return {
+            "h_flow": np.asarray(data["h_flow"]),
+            "lddt": np.asarray(data["lddt"]),
+            "valid": np.asarray(data["valid"]),
+            "lengths": np.asarray(data["lengths"]),
+            "files": np.asarray(data["files"]),
+            "chains": np.asarray(data["chains"]),
+            "K": int(data["K"]),
+            "seed": int(data["seed"]),
+            "mask_no_match_nan_count": int(
+                data["mask_no_match_nan_count"]),
+        }
+
+
+def train_plddt_head_onthefly(
+    cfg: Any,
+    checkpoint_path: Path | str,
+    out_dir: Path | str,
+    *,
+    prior_val_source: Path | str | None = None,
+    steps: int = 480,
+    batch_size: int = 64,
+    lr: float = DEFAULT_LR,
+    weight_decay: float = DEFAULT_WEIGHT_DECAY,
+    warmup_steps: int = 48,
+    min_lr_ratio: float = 0.01,
+    grad_clip: float = 1.0,
+    val_k: int = 2,
+    eval_every: int | None = None,
+    seed: int = DEFAULT_SEED,
+    d_model: int = DEFAULT_D_MODEL,
+    n_heads: int = DEFAULT_N_HEADS,
+    n_layers: int = DEFAULT_N_LAYERS,
+    ffn_hidden: int | None = DEFAULT_FFN_HIDDEN,
+    parsed_dir: Path | str | None = None,
+    esm_cache_dir: Path | str | None = None,
+    device: torch.device | None = None,
+    force_val_rollouts: bool = False,
+    print_every: int = 1,
+) -> dict[str, Any]:
+    """On-the-fly SF1 rollout training with fixed internal-val rollouts."""
+    from .cache import cache_pool_name, open_cache_reader
+    from .evaluate import load_model_from_checkpoint
+
+    if device is None:
+        device = torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parsed_root = Path(parsed_dir or cfg.data.parsed_dir)
+    esm_root = Path(esm_cache_dir or cfg.cache.dir)
+    train_pool = cache_pool_name(cfg, "train")
+    reader = open_cache_reader(str(esm_root), train_pool, drop_pages=False)
+    present = set(reader.meta.get("entries", {}).keys())
+    train_meta = _read_json(parsed_root / "train_meta.json")
+    valid_meta = _read_json(parsed_root / "valid_meta.json")
+    prior_val_records: list[dict[str, Any]] | None = None
+    if prior_val_source is not None:
+        src = Path(prior_val_source)
+        manifest_path = (
+            src / "rollout_manifest.json"
+            if src.is_dir() else src)
+        if manifest_path.is_dir():
+            manifest_path = manifest_path / "rollout_manifest.json"
+        prior_manifest = _read_json(manifest_path)
+        prior_val_records = [
+            dict(r) for r in prior_manifest.get("records", [])
+            if str(r.get("split")) == "internal_val"
+        ]
+    if prior_val_records is None:
+        # Deterministic fallback: same seed/size as the original split.
+        if present is not None:
+            _tr, prior_val_records, _ = select_cohort_records(
+                train_meta["records"], valid_meta["records"], present,
+                seed=seed)
+        else:
+            raise ValueError("prior_val_source is required")
+    train_recs, val_recs, stats = select_onthefly_records(
+        train_meta["records"], valid_meta["records"], present,
+        prior_val_records, seed=seed)
+
+    model = load_model_from_checkpoint(
+        cfg, str(checkpoint_path), device)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    val_rollout_path = out_dir / "val_rollouts.npz"
+    val_rollouts: dict[str, Any] | None = None
+    if (
+        not force_val_rollouts
+        and val_rollout_path.is_file()
+    ):
+        cached = _load_val_rollouts(val_rollout_path)
+        if (
+            cached["K"] == int(val_k)
+            and cached["h_flow"].shape[0] == len(val_recs)
+            and list(cached["files"]) == [str(r["file"]) for r in val_recs]
+        ):
+            val_rollouts = cached
+            print("[PLDDT:onthefly] reusing fixed val rollouts", flush=True)
+    if val_rollouts is None:
+        print(
+            f"[PLDDT:onthefly] generating fixed internal-val rollouts "
+            f"(N={len(val_recs)}, K={val_k})", flush=True)
+        val_rollouts = _collect_rollout_set(
+            cfg, model, val_recs, parsed_root=parsed_root, reader=reader,
+            num_samples=int(val_k), seed=int(seed) + 1000,
+            batch_size=int(batch_size), pad_to_len=MAX_LEN,
+            device=device, label="val-rollouts")
+        _save_val_rollouts(val_rollout_path, val_rollouts)
+
+    base_cfg = _head_config(
+        int(cfg.model.d_model), d_model=d_model, n_heads=n_heads,
+        n_layers=n_layers, ffn_hidden=ffn_hidden)
+    torch.manual_seed(int(seed))
+    head = build_plddt_head(base_cfg).to(device)
+    base_cfg["ffn_hidden"] = int(head.ffn_hidden)
+    optimizer = torch.optim.AdamW(
+        head.parameters(), lr=float(lr), weight_decay=float(weight_decay))
+    if eval_every is None:
+        eval_every = max(1, int(steps) // 10)
+    eval_every = max(1, int(eval_every))
+
+    history: list[dict[str, Any]] = []
+    best_ce = float("inf")
+    best_step = -1
+    best_row: dict[str, Any] | None = None
+    best_mae = float("inf")
+    best_mae_step = -1
+    best_mae_row: dict[str, Any] | None = None
+    train_ce_sum = 0.0
+    train_rows = 0
+    fresh_rollouts = 0
+    train_nan_total = 0
+    t0 = time.time()
+    order = np.random.default_rng(int(seed)).permutation(len(train_recs))
+    order_pos = 0
+    epoch = 0
+    for step in range(int(steps)):
+        if order_pos >= len(order):
+            epoch += 1
+            order = np.random.default_rng(
+                int(seed) + 7919 * epoch).permutation(len(train_recs))
+            order_pos = 0
+        take = min(int(batch_size), len(order) - order_pos)
+        idxs = order[order_pos:order_pos + take]
+        order_pos += take
+        batch_recs = [train_recs[int(i)] for i in idxs]
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(seed) * 1_000_003 + int(step) + 17)
+        batch = _rollout_batch_data(
+            cfg, model, batch_recs, parsed_root=parsed_root,
+            reader=reader, num_samples=1, generator=gen, device=device)
+        fresh_rollouts += len(batch_recs)
+        train_nan_total += int(batch["mask_no_match_nan_count"])
+        h_flow = torch.from_numpy(
+            batch["h_flow"][:, 0].astype(np.float32)).to(device)
+        lddt = torch.from_numpy(
+            batch["lddt"][:, 0].astype(np.float32)).to(device)
+        valid = torch.from_numpy(
+            batch["valid"][:, 0].astype(np.float32)).to(device)
+        head.train()
+        logits = head(h_flow, valid)
+        loss = masked_bin_cross_entropy(logits, lddt, valid)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(head.parameters(), grad_clip)
+        step_lr = _lr_for_step(
+            step, int(steps), float(lr),
+            warmup_steps=int(warmup_steps), min_lr_ratio=min_lr_ratio)
+        for group in optimizer.param_groups:
+            group["lr"] = step_lr
+        optimizer.step()
+        mask = finite_lddt_mask(valid, lddt)
+        n_rows = int(mask.any(dim=1).sum().item())
+        train_ce_sum += float(loss.item()) * max(n_rows, 1)
+        train_rows += max(n_rows, 1)
+        is_last = (step + 1) == int(steps)
+        if (step + 1) % eval_every == 0 or is_last:
+            val_metrics = evaluate_rollout_set(
+                head, val_rollouts, device=device)
+            train_ce = train_ce_sum / max(train_rows, 1)
+            row: dict[str, Any] = {
+                "step": int(step + 1),
+                "epoch": int(epoch + 1),
+                "lr": float(step_lr),
+                "train_ce_nats": float(train_ce),
+                "val_ce_nats": float(val_metrics["ce_nats"]),
+                "val_mae": float(val_metrics["mae"]),
+                "val_rmse": float(val_metrics["rmse"]),
+                "val_ece": float(val_metrics["ece"]),
+                "val_spearman": float(val_metrics["spearman"]),
+                "val_n_residues": int(val_metrics["n_residues"]),
+                "fresh_rollouts_seen": int(fresh_rollouts),
+                "val_rollouts_seen": int(
+                    len(val_recs) * int(val_k)),
+                "mask_no_match_nan_count": int(train_nan_total),
+                "wall_seconds": float(time.time() - t0),
+            }
+            history.append(row)
+            if (step + 1) % max(int(print_every) * eval_every, 1) == 0 \
+                    or is_last:
+                print(
+                    f"[PLDDT:onthefly] step {step + 1}/{steps} "
+                    f"train_ce={train_ce:.4f} "
+                    f"val_mae={val_metrics['mae']:.4f} "
+                    f"val_rho={val_metrics['spearman']:.4f} "
+                    f"val_ce={val_metrics['ce_nats']:.4f} "
+                    f"fresh={fresh_rollouts}", flush=True)
+            if (
+                np.isfinite(val_metrics["ce_nats"])
+                and val_metrics["ce_nats"] < best_ce - 1e-9
+            ):
+                best_ce = float(val_metrics["ce_nats"])
+                best_step = int(step + 1)
+                best_row = dict(row)
+                torch.save(
+                    {k: v.detach().cpu()
+                     for k, v in head.state_dict().items()},
+                    out_dir / "best.pt")
+            if (
+                np.isfinite(val_metrics["mae"])
+                and val_metrics["mae"] < best_mae - 1e-9
+            ):
+                best_mae = float(val_metrics["mae"])
+                best_mae_step = int(step + 1)
+                best_mae_row = dict(row)
+            train_ce_sum = 0.0
+            train_rows = 0
+    wall_seconds = float(time.time() - t0)
+    if best_step < 0:
+        best_step = int(steps)
+        best_row = history[-1] if history else None
+        torch.save(
+            {k: v.detach().cpu() for k, v in head.state_dict().items()},
+            out_dir / "best.pt")
+    final_cfg = dict(base_cfg)
+    final_cfg.update({
+        "n_params": int(count_parameters(head)),
+        "selection_metric": "internal_val_ce50_nats",
+        "best_step": int(best_step),
+        "history_best": best_row,
+        "best_val_mae_step": int(best_mae_step),
+        "best_val_mae": float(best_mae),
+        "training": {
+            "seed": int(seed),
+            "steps": int(steps),
+            "batch_size": int(batch_size),
+            "lr": float(lr),
+            "weight_decay": float(weight_decay),
+            "warmup_steps": int(warmup_steps),
+            "min_lr_ratio": float(min_lr_ratio),
+            "grad_clip": float(grad_clip),
+            "eval_every": int(eval_every),
+            "loss": "per_protein_masked_50bin_cross_entropy",
+            "n_train": len(train_recs),
+            "n_internal_val": len(val_recs),
+            "val_k": int(val_k),
+            "fresh_rollouts_seen": int(fresh_rollouts),
+            "wall_seconds": wall_seconds,
+            "checkpoint": str(checkpoint_path),
+        },
+        "rollout": {
+            "sampler": ROLLOUT_SAMPLER,
+            "tau": float(ROLLOUT_TAU),
+            "eta": float(ROLLOUT_ETA),
+            "steps": int(ROLLOUT_STEPS),
+            "num_samples": 1,
+        },
+        "val_rollouts": {
+            "path": val_rollout_path.name,
+            "K": int(val_k),
+            "seed": int(seed) + 1000,
+            "mask_no_match_nan_count": int(
+                val_rollouts["mask_no_match_nan_count"]),
+        },
+    })
+    _write_json(out_dir / "config.json", final_cfg)
+    _write_json(out_dir / "train_history.json", {
+        "format": "foldit-plddt-onthefly-train-history-v1",
+        "head": "sf1",
+        "created_at": _utcnow(),
+        "history": history,
+        "best_step": int(best_step),
+        "best_row": best_row,
+        "best_val_mae_step": int(best_mae_step),
+        "best_val_mae_row": best_mae_row,
+    })
+    csv_path = out_dir / "train_history.csv"
+    if history:
+        fieldnames: list[str] = []
+        for row in history:
+            for key in row:
+                if key not in fieldnames:
+                    fieldnames.append(key)
+        with open(csv_path, "w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(history)
+    manifest = {
+        "format": "foldit-plddt-onthefly-train-manifest-v1",
+        "created_at": _utcnow(),
+        "finished_at": _utcnow(),
+        "head": "sf1",
+        "checkpoint": str(checkpoint_path),
+        "rollout_cache": None,
+        "cache_pool": train_pool,
+        "parsed_dir": str(parsed_root),
+        "esm_cache_dir": str(esm_root),
+        "split": "train",
+        "test_split_read": False,
+        "seed": int(seed),
+        "selection": {
+            "source": (
+                str(prior_val_source) if prior_val_source is not None
+                else "select_cohort_records(seed=42)"),
+            "internal_val_size": len(val_recs),
+            "reset_val_split": False,
+        },
+        "stats": stats,
+        "splits": {
+            "plddt_train": [
+                {
+                    "file": str(r["file"]),
+                    "chain": str(r.get("chain", "")),
+                    "length": int(r["length"]),
+                    "cluster": r.get("cluster"),
+                }
+                for r in train_recs
+            ],
+            "plddt_internal_val": [
+                {
+                    "file": str(r["file"]),
+                    "chain": str(r.get("chain", "")),
+                    "length": int(r["length"]),
+                    "cluster": r.get("cluster"),
+                }
+                for r in val_recs
+            ],
+        },
+        "rollout": {
+            "sampler": ROLLOUT_SAMPLER,
+            "tau": float(ROLLOUT_TAU),
+            "eta": float(ROLLOUT_ETA),
+            "steps": int(ROLLOUT_STEPS),
+            "samples_per_protein": 1,
+        },
+        "training": {
+            "steps": int(steps),
+            "batch_size": int(batch_size),
+            "fresh_rollouts_seen": int(fresh_rollouts),
+            "wall_seconds": wall_seconds,
+            "rollouts_per_second": (
+                float(fresh_rollouts) / max(wall_seconds, 1e-9)),
+            "lr": float(lr),
+            "weight_decay": float(weight_decay),
+            "warmup_steps": int(warmup_steps),
+            "grad_clip": float(grad_clip),
+            "seed": int(seed),
+        },
+        "validation_rollouts": {
+            "path": val_rollout_path.name,
+            "K": int(val_k),
+            "seed": int(seed) + 1000,
+            "n_rollouts": int(len(val_recs) * int(val_k)),
+            "mask_no_match_nan_count": int(
+                val_rollouts["mask_no_match_nan_count"]),
+        },
+        "mask_no_match_nan_count": {
+            "train_rollouts": int(train_nan_total),
+            "validation_rollouts": int(
+                val_rollouts["mask_no_match_nan_count"]),
+        },
+        "best_step": int(best_step),
+        "best_val_ce_nats": float(best_ce),
+        "best_val_mae_step": int(best_mae_step),
+        "best_val_mae": float(best_mae),
+    }
+    _write_json(out_dir / "train_manifest.json", manifest)
+    return {
+        "config": final_cfg,
+        "manifest": manifest,
+        "history": history,
+        "best_step": int(best_step),
+        "best_row": best_row,
+        "best_val_mae_step": int(best_mae_step),
+        "best_val_mae_row": best_mae_row,
         "n_params": int(count_parameters(head)),
     }
 
@@ -1598,7 +2054,7 @@ def evaluate_plddt_heads(
     max_proteins: int | None = None,
     split: str = "valid",
 ) -> dict[str, Any]:
-    """Evaluate SF1/SF2 heads on valid incl. 250-draw reranking."""
+    """Evaluate the SF1 pLDDT head on valid incl. 250-draw reranking."""
     from .cache import (cache_pool_name, open_cache_reader,
                        sequence_checksum)
     from .evaluate import load_model_from_checkpoint
@@ -1608,23 +2064,30 @@ def evaluate_plddt_heads(
 
     plddt_root = Path(plddt_root)
     archives_dir = Path(archives_dir)
-    out_dir = Path(out_dir) if out_dir is not None else plddt_root / "eval_valid"
+    out_dir = (
+        Path(out_dir) if out_dir is not None
+        else plddt_root / "eval_valid")
     out_dir.mkdir(parents=True, exist_ok=True)
     if int(chunk_size) < 25:
         raise ValueError("chunk_size must be >= 25 for K=25 mean metrics")
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-    sf1, sf1_cfg = load_plddt_head(plddt_root / "sf1_seq", device)
-    sf2, sf2_cfg = load_plddt_head(plddt_root / "sf2_pair", device)
-    rollout_manifest_path = (
-        plddt_root / "rollout_cache" / "rollout_manifest.json")
-    if checkpoint_path is None and rollout_manifest_path.is_file():
-        checkpoint_path = _read_json(rollout_manifest_path).get("checkpoint")
+    head, head_cfg = load_plddt_head(plddt_root, device)
+    if checkpoint_path is None:
+        for rel in (
+            "train_manifest.json",
+            "rollout_cache/rollout_manifest.json",
+        ):
+            path = plddt_root / rel
+            if path.is_file():
+                checkpoint_path = _read_json(path).get("checkpoint")
+                if checkpoint_path:
+                    break
     if checkpoint_path is None:
         raise ValueError("checkpoint_path is required")
     archive_paths = sorted(
-        (archives_dir).glob("model_*/samples.npz"),
+        archives_dir.glob("model_*/samples.npz"),
         key=lambda p: p.parent.name)
     if not archive_paths:
         raise FileNotFoundError(
@@ -1638,9 +2101,11 @@ def evaluate_plddt_heads(
     ]
     reference = loaded[0]
     for arch in loaded[1:]:
-        if (arch["ids"] != reference["ids"]
-                or arch["chains"] != reference["chains"]
-                or not np.array_equal(arch["valid"], reference["valid"])):
+        if (
+            arch["ids"] != reference["ids"]
+            or arch["chains"] != reference["chains"]
+            or not np.array_equal(arch["valid"], reference["valid"])
+        ):
             raise ValueError("Archives do not share the same protein list")
     M = len(loaded)
     K = int(reference["coords"].shape[1])
@@ -1651,14 +2116,12 @@ def evaluate_plddt_heads(
     chains = [str(x) for x in reference["chains"][:N]]
     lengths = [int(x) for x in reference["lengths"][:N]]
     lmax = int(reference["coords"].shape[2])
-    if "lddt_hard" in reference and reference["lddt_hard"] is not None:
-        pass
     for arch in loaded:
         if arch["lddt_hard"] is None or arch["tm_vs_true"] is None:
             raise ValueError(
                 "Archives must contain lddt_hard and tm_vs_true for pLDDT "
                 "evaluation")
-    valid_all = reference["valid"][:N].astype(bool)
+    valid_pad = reference["valid"][:N].astype(bool)
     coords_models = np.stack(
         [a["coords"][:N] for a in loaded], axis=0)
     lddt_models = np.stack(
@@ -1670,6 +2133,9 @@ def evaluate_plddt_heads(
     medoids_models = np.stack(
         [np.asarray(a["medoid"][:N], dtype=np.int64) for a in loaded],
         axis=0)
+    finite_all = np.isfinite(lddt_models).all(axis=(0, 2))
+    valid_all = valid_pad & finite_all
+    excluded_no_match = int(valid_pad.sum() - valid_all.sum())
     seqs = _valid_sequences_for_archives(
         cfg, ids, chains, lengths, split=split)
     reader = open_cache_reader(
@@ -1677,8 +2143,7 @@ def evaluate_plddt_heads(
     model_00 = load_model_from_checkpoint(
         cfg, str(checkpoint_path), device)
     model_00.eval()
-    use_amp = (
-        device.type == "cuda" and bool(cfg.training.amp))
+    use_amp = device.type == "cuda" and bool(cfg.training.amp)
     scale = float(cfg.data.coord_scale)
     centers = plddt_bin_centers(
         N_PLDDT_BINS, device=device, dtype=torch.float32)
@@ -1700,31 +2165,29 @@ def evaluate_plddt_heads(
         "hard_lddt_mean_250": np.zeros(N, dtype=np.float32),
         "ens_medoid_idx": np.zeros(N, dtype=np.int32),
     }
-    per_head: dict[str, dict[str, np.ndarray]] = {}
-    for prefix in ("sf1", "sf2"):
-        per_head[prefix] = {
-            "plddt_res_k1": np.zeros((N, lmax), dtype=np.float32),
-            "plddt_res_k25": np.zeros((N, lmax), dtype=np.float32),
-            "plddt_prot_k1": np.zeros(N, dtype=np.float32),
-            "plddt_prot_k25": np.zeros(N, dtype=np.float32),
-            "ce50_k1": np.zeros(N, dtype=np.float32),
-            "ce50_k25": np.zeros(N, dtype=np.float32),
-            "rerank_idx": np.zeros(N, dtype=np.int32),
-            "rerank_tm": np.zeros(N, dtype=np.float32),
-            "rerank_hard_lddt": np.zeros(N, dtype=np.float32),
-            "k25_selected_idx": np.zeros(N, dtype=np.int32),
-            "k25_selected_tm": np.zeros(N, dtype=np.float32),
-            "k25_selected_hard_lddt": np.zeros(
-                N, dtype=np.float32),
-            "rank_rho_tm": np.zeros(N, dtype=np.float32),
-            "rank_rho_lddt": np.zeros(N, dtype=np.float32),
-            "plddt250": np.zeros((N, M * K), dtype=np.float32),
-        }
+    per_head = {
+        "plddt_res_k1": np.zeros((N, lmax), dtype=np.float32),
+        "plddt_res_k25": np.zeros((N, lmax), dtype=np.float32),
+        "plddt_prot_k1": np.zeros(N, dtype=np.float32),
+        "plddt_prot_k25": np.zeros(N, dtype=np.float32),
+        "ce50_k1": np.zeros(N, dtype=np.float32),
+        "ce50_k25": np.zeros(N, dtype=np.float32),
+        "rerank_idx": np.zeros(N, dtype=np.int32),
+        "rerank_tm": np.zeros(N, dtype=np.float32),
+        "rerank_hard_lddt": np.zeros(N, dtype=np.float32),
+        "k25_selected_idx": np.zeros(N, dtype=np.int32),
+        "k25_selected_tm": np.zeros(N, dtype=np.float32),
+        "k25_selected_hard_lddt": np.zeros(N, dtype=np.float32),
+        "rank_rho_tm": np.zeros(N, dtype=np.float32),
+        "rank_rho_lddt": np.zeros(N, dtype=np.float32),
+        "plddt250": np.zeros((N, M * K), dtype=np.float32),
+    }
     total_draws = M * K
     with torch.no_grad():
         for i in range(N):
             length = int(lengths[i])
             v_np = valid_all[i, :length]
+            v_pad = valid_pad[i, :length]
             c250 = coords_models[:, i].reshape(
                 total_draws, lmax, 3)[:, :length, :].astype(np.float32)
             l250 = lddt_models[:, i].reshape(
@@ -1737,9 +2200,8 @@ def evaluate_plddt_heads(
             pair_mat = pairwise_tm(candidates)
             best_m = int(np.argmax(pair_mat.sum(axis=1)))
             ens_idx = best_m * K + int(m250[best_m])
-            tm_ens = float(t250[ens_idx])
             shared["tm_mean_250"][i] = float(t250.mean())
-            shared["tm_ens_medoid"][i] = tm_ens
+            shared["tm_ens_medoid"][i] = float(t250[ens_idx])
             shared["tm_oracle_250"][i] = float(t250.max())
             shared["hard_lddt_mean_250"][i] = float(
                 l250[:, v_np].mean() if v_np.any() else float("nan"))
@@ -1759,22 +2221,22 @@ def evaluate_plddt_heads(
             esm_t = torch.from_numpy(esm_np).view(
                 torch.bfloat16).to(device)[None]
             valid_1 = torch.from_numpy(
+                v_pad.astype(np.float32))[None].to(device)
+            valid_score = torch.from_numpy(
                 v_np.astype(np.float32))[None].to(device)
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16,
                 enabled=use_amp,
             ):
                 tokens_1 = model_00.encode_sequence(esm_t, valid_1)
-            plddt250: dict[str, np.ndarray] = {
-                "sf1": np.zeros(total_draws, dtype=np.float32),
-                "sf2": np.zeros(total_draws, dtype=np.float32),
-            }
+            scores_all = np.zeros(total_draws, dtype=np.float32)
             for start in range(0, total_draws, int(chunk_size)):
                 end = min(start + int(chunk_size), total_draws)
                 B = end - start
                 coords_b = torch.from_numpy(
                     c250[start:end]).to(device).float()
                 valid_b = valid_1.expand(B, length)
+                score_b = valid_score.expand(B, length)
                 tokens_b = tokens_1.expand(B, length, tokens_1.shape[-1])
                 x1 = zero_com(coords_b, valid_b) / scale
                 t_ones = torch.ones(B, device=device)
@@ -1784,99 +2246,83 @@ def evaluate_plddt_heads(
                 ):
                     _out, lat = model_00(
                         tokens_b, x1, t_ones, valid_b, return_latents=True)
-                h_enc = lat["enc"].float()
                 h_flow = lat["flow"].float()
-                logits1 = sf1(h_flow, valid_b)
-                logits2 = sf2(h_enc, h_flow, coords_b, valid_b)
-                p1 = expected_plddt(logits1, centers)
-                p2 = expected_plddt(logits2, centers)
-                v_sum = valid_b.sum(dim=1).clamp(min=1.0)
-                scores1 = (p1 * valid_b).sum(dim=1) / v_sum
-                scores2 = (p2 * valid_b).sum(dim=1) / v_sum
-                plddt250["sf1"][start:end] = scores1.cpu().numpy()
-                plddt250["sf2"][start:end] = scores2.cpu().numpy()
+                logits = head(h_flow, valid_b)
+                p_vec = expected_plddt(logits, centers)
+                v_sum = score_b.sum(dim=1).clamp(min=1.0)
+                scores = (p_vec * score_b).sum(dim=1) / v_sum
+                scores_all[start:end] = scores.cpu().numpy()
                 if start == 0:
-                    m_v = valid_b[0] > 0
-                    m_np = m_v.cpu().numpy()
+                    m_v = score_b[0] > 0
                     # K=1 single-shot (model_00 draw 0)
-                    for pref, logits, p_vec in (
-                        ("sf1", logits1, p1), ("sf2", logits2, p2)):
-                        p0 = p_vec[0]
-                        probs0 = torch.softmax(logits[0].float(), dim=-1)
-                        lddt0_t = torch.from_numpy(
-                            l250[0]).to(device).float()
-                        target0 = lddt_to_bin(lddt0_t)
-                        ce0 = -torch.log(
-                            probs0.gather(
-                                -1, target0[:, None]).squeeze(-1)
-                            .clamp_min(1e-12))
-                        per_head[pref]["plddt_res_k1"][i, :length] = (
-                            p0.cpu().numpy())
-                        per_head[pref]["plddt_prot_k1"][i] = float(
-                            p0[m_v].mean().item()
-                            if m_v.any() else float("nan"))
-                        per_head[pref]["ce50_k1"][i] = float(
-                            ce0[m_v].mean().item()
-                            if m_v.any() else float("nan"))
+                    p0 = p_vec[0]
+                    probs0 = torch.softmax(logits[0].float(), dim=-1)
+                    lddt0_t = torch.from_numpy(
+                        np.nan_to_num(l250[0], nan=0.0)).to(
+                        device).float()
+                    target0 = lddt_to_bin(lddt0_t)
+                    ce0 = -torch.log(
+                        probs0.gather(-1, target0[:, None]).squeeze(-1)
+                        .clamp_min(1e-12))
+                    per_head["plddt_res_k1"][i, :length] = (
+                        p0.cpu().numpy())
+                    per_head["plddt_prot_k1"][i] = float(
+                        p0[m_v].mean().item()
+                        if m_v.any() else float("nan"))
+                    per_head["ce50_k1"][i] = float(
+                        ce0[m_v].mean().item()
+                        if m_v.any() else float("nan"))
                     # K=25 mean (draws 0..24)
-                    lddt25_np = l250[:25]
+                    lddt25_np = np.nan_to_num(
+                        l250[:25], nan=0.0).mean(axis=0)
                     lddt25_t = torch.from_numpy(
                         lddt25_np).to(device).float()
-                    for pref, logits in (
-                        ("sf1", logits1), ("sf2", logits2)):
-                        probs = torch.softmax(
-                            logits[:25].float(), dim=-1)
-                        mean_probs = probs.mean(dim=0)
-                        p25_res = (
-                            mean_probs * centers.float()).sum(dim=-1)
-                        target25 = lddt_to_bin(
-                            lddt25_t.mean(dim=0))
-                        ce25 = -torch.log(
-                            mean_probs.gather(
-                                -1, target25[:, None]).squeeze(-1)
-                            .clamp_min(1e-12))
-                        per_head[pref]["plddt_res_k25"][i, :length] = (
-                            p25_res.cpu().numpy())
-                        per_head[pref]["plddt_prot_k25"][i] = float(
-                            p25_res[m_v].mean().item()
-                            if m_v.any() else float("nan"))
-                        per_head[pref]["ce50_k25"][i] = float(
-                            ce25[m_v].mean().item()
-                            if m_v.any() else float("nan"))
+                    probs = torch.softmax(logits[:25].float(), dim=-1)
+                    mean_probs = probs.mean(dim=0)
+                    p25_res = (mean_probs * centers.float()).sum(dim=-1)
+                    target25 = lddt_to_bin(lddt25_t)
+                    ce25 = -torch.log(
+                        mean_probs.gather(
+                            -1, target25[:, None]).squeeze(-1)
+                        .clamp_min(1e-12))
+                    per_head["plddt_res_k25"][i, :length] = (
+                        p25_res.cpu().numpy())
+                    per_head["plddt_prot_k25"][i] = float(
+                        p25_res[m_v].mean().item()
+                        if m_v.any() else float("nan"))
+                    per_head["ce50_k25"][i] = float(
+                        ce25[m_v].mean().item()
+                        if m_v.any() else float("nan"))
             lddt_mean_draw = (
                 l250[:, v_np].mean(axis=1)
                 if v_np.any() else np.zeros(total_draws))
-            for pref in ("sf1", "sf2"):
-                sc = plddt250[pref].astype(np.float64)
-                per_head[pref]["plddt250"][i] = sc
-                idx = int(np.argmax(sc))
-                per_head[pref]["rerank_idx"][i] = idx
-                per_head[pref]["rerank_tm"][i] = float(t250[idx])
-                per_head[pref]["rerank_hard_lddt"][i] = float(
-                    l250[idx, v_np].mean()
-                    if v_np.any() else float("nan"))
-                idx25 = int(np.argmax(sc[:25]))
-                per_head[pref]["k25_selected_idx"][i] = idx25
-                per_head[pref]["k25_selected_tm"][i] = float(
-                    t250[idx25])
-                per_head[pref]["k25_selected_hard_lddt"][i] = float(
-                    l250[idx25, v_np].mean()
-                    if v_np.any() else float("nan"))
-                per_head[pref]["rank_rho_tm"][i] = spearman(sc, t250)
-                per_head[pref]["rank_rho_lddt"][i] = spearman(
-                    sc, lddt_mean_draw)
+            sc = scores_all.astype(np.float64)
+            per_head["plddt250"][i] = sc
+            idx = int(np.argmax(sc))
+            per_head["rerank_idx"][i] = idx
+            per_head["rerank_tm"][i] = float(t250[idx])
+            per_head["rerank_hard_lddt"][i] = float(
+                l250[idx, v_np].mean()
+                if v_np.any() else float("nan"))
+            idx25 = int(np.argmax(sc[:25]))
+            per_head["k25_selected_idx"][i] = idx25
+            per_head["k25_selected_tm"][i] = float(t250[idx25])
+            per_head["k25_selected_hard_lddt"][i] = float(
+                l250[idx25, v_np].mean()
+                if v_np.any() else float("nan"))
+            per_head["rank_rho_tm"][i] = spearman(sc, t250)
+            per_head["rank_rho_lddt"][i] = spearman(sc, lddt_mean_draw)
             if (i + 1) % 10 == 0 or i == 0:
                 print(f"[PLDDT:eval] {i + 1}/{N}")
     arrays_out: dict[str, Any] = dict(shared)
-    for pref in ("sf1", "sf2"):
-        for key, arr in per_head[pref].items():
-            arrays_out[f"{pref}_{key}"] = arr
+    for key, arr in per_head.items():
+        arrays_out[f"sf1_{key}"] = arr
     npz_path = out_dir / "plddt_valid.npz"
     np.savez_compressed(npz_path, **arrays_out)
     summary = _summarize_plddt_eval(
-        arrays_out, sf1_cfg=sf1_cfg, sf2_cfg=sf2_cfg,
-        archives_dir=archives_dir, checkpoint=str(checkpoint_path),
-        M=M, K=K, N=N)
+        arrays_out, sf1_cfg=head_cfg, archives_dir=archives_dir,
+        checkpoint=str(checkpoint_path), M=M, K=K, N=N,
+        mask_no_match_excluded_residues=excluded_no_match)
     _write_json(out_dir / "plddt_eval_summary.json", summary)
     return summary
 
@@ -1915,15 +2361,15 @@ def _summarize_plddt_eval(
     arrays: Mapping[str, Any],
     *,
     sf1_cfg: Mapping[str, Any],
-    sf2_cfg: Mapping[str, Any],
     archives_dir: Path,
     checkpoint: str,
     M: int,
     K: int,
     N: int,
+    mask_no_match_excluded_residues: int = 0,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
-        "format": "foldit-plddt-eval-v2",
+        "format": "foldit-plddt-eval-v3",
         "created_at": _utcnow(),
         "N": int(N),
         "M": int(M),
@@ -1931,69 +2377,64 @@ def _summarize_plddt_eval(
         "total_draws": int(M * K),
         "archives_dir": str(archives_dir),
         "checkpoint": str(checkpoint),
+        "mask_no_match_excluded_residues": int(
+            mask_no_match_excluded_residues),
         "heads": {
             "sf1": {
-                "path": "sf1_seq",
+                "path": "sf1_head",
                 "n_params": sf1_cfg.get("n_params"),
-                "best_epoch": sf1_cfg.get("best_epoch"),
+                "best_step": sf1_cfg.get(
+                    "best_step", sf1_cfg.get("best_epoch")),
                 "config": dict(sf1_cfg),
-            },
-            "sf2": {
-                "path": "sf2_pair",
-                "n_params": sf2_cfg.get("n_params"),
-                "best_epoch": sf2_cfg.get("best_epoch"),
-                "config": dict(sf2_cfg),
             },
         },
         "calibration": {},
         "reranking": {},
         "shared": {},
     }
-    for pref in ("sf1", "sf2"):
-        summary["calibration"][pref] = {
-            "k1": _calibration_from_npz(arrays, pref, "k1"),
-            "k25": _calibration_from_npz(arrays, pref, "k25"),
-        }
-        rerank_tm = np.asarray(
-            arrays[f"{pref}_rerank_tm"], dtype=np.float64)
-        rerank_lddt = np.asarray(
-            arrays[f"{pref}_rerank_hard_lddt"], dtype=np.float64)
-        rho_tm = np.asarray(
-            arrays[f"{pref}_rank_rho_tm"], dtype=np.float64)
-        rho_lddt = np.asarray(
-            arrays[f"{pref}_rank_rho_lddt"], dtype=np.float64)
-        finite_tm = rerank_tm[np.isfinite(rerank_tm)]
-        finite_lddt = rerank_lddt[np.isfinite(rerank_lddt)]
-        finite_rho_tm = rho_tm[np.isfinite(rho_tm)]
-        finite_rho_lddt = rho_lddt[np.isfinite(rho_lddt)]
-        summary["reranking"][pref] = {
-            "tm_reranked_mean": (
-                float(finite_tm.mean()) if finite_tm.size else float("nan")),
-            "tm_reranked_median": (
-                float(np.median(finite_tm)) if finite_tm.size
-                else float("nan")),
-            "hard_lddt_reranked_mean": (
-                float(finite_lddt.mean()) if finite_lddt.size
-                else float("nan")),
-            "rank_rho_tm_mean": (
-                float(finite_rho_tm.mean()) if finite_rho_tm.size
-                else float("nan")),
-            "rank_rho_tm_median": (
-                float(np.median(finite_rho_tm)) if finite_rho_tm.size
-                else float("nan")),
-            "rank_rho_tm_fraction_positive": (
-                float((finite_rho_tm > 0).mean())
-                if finite_rho_tm.size else float("nan")),
-            "rank_rho_lddt_mean": (
-                float(finite_rho_lddt.mean())
-                if finite_rho_lddt.size else float("nan")),
-            "rank_rho_lddt_median": (
-                float(np.median(finite_rho_lddt))
-                if finite_rho_lddt.size else float("nan")),
-            "rank_rho_lddt_fraction_positive": (
-                float((finite_rho_lddt > 0).mean())
-                if finite_rho_lddt.size else float("nan")),
-        }
+    pref = "sf1"
+    summary["calibration"][pref] = {
+        "k1": _calibration_from_npz(arrays, pref, "k1"),
+        "k25": _calibration_from_npz(arrays, pref, "k25"),
+    }
+    rerank_tm = np.asarray(arrays[f"{pref}_rerank_tm"], dtype=np.float64)
+    rerank_lddt = np.asarray(
+        arrays[f"{pref}_rerank_hard_lddt"], dtype=np.float64)
+    rho_tm = np.asarray(arrays[f"{pref}_rank_rho_tm"], dtype=np.float64)
+    rho_lddt = np.asarray(
+        arrays[f"{pref}_rank_rho_lddt"], dtype=np.float64)
+    finite_tm = rerank_tm[np.isfinite(rerank_tm)]
+    finite_lddt = rerank_lddt[np.isfinite(rerank_lddt)]
+    finite_rho_tm = rho_tm[np.isfinite(rho_tm)]
+    finite_rho_lddt = rho_lddt[np.isfinite(rho_lddt)]
+    summary["reranking"][pref] = {
+        "tm_reranked_mean": (
+            float(finite_tm.mean()) if finite_tm.size else float("nan")),
+        "tm_reranked_median": (
+            float(np.median(finite_tm)) if finite_tm.size
+            else float("nan")),
+        "hard_lddt_reranked_mean": (
+            float(finite_lddt.mean()) if finite_lddt.size
+            else float("nan")),
+        "rank_rho_tm_mean": (
+            float(finite_rho_tm.mean()) if finite_rho_tm.size
+            else float("nan")),
+        "rank_rho_tm_median": (
+            float(np.median(finite_rho_tm)) if finite_rho_tm.size
+            else float("nan")),
+        "rank_rho_tm_fraction_positive": (
+            float((finite_rho_tm > 0).mean())
+            if finite_rho_tm.size else float("nan")),
+        "rank_rho_lddt_mean": (
+            float(finite_rho_lddt.mean())
+            if finite_rho_lddt.size else float("nan")),
+        "rank_rho_lddt_median": (
+            float(np.median(finite_rho_lddt))
+            if finite_rho_lddt.size else float("nan")),
+        "rank_rho_lddt_fraction_positive": (
+            float((finite_rho_lddt > 0).mean())
+            if finite_rho_lddt.size else float("nan")),
+    }
     tm_mean = np.asarray(arrays["tm_mean_250"], dtype=np.float64)
     tm_ens = np.asarray(arrays["tm_ens_medoid"], dtype=np.float64)
     tm_oracle = np.asarray(arrays["tm_oracle_250"], dtype=np.float64)
@@ -2033,10 +2474,9 @@ def _build_parser() -> argparse.ArgumentParser:
     cache_p.add_argument("--batch-size", type=int, default=32)
     cache_p.add_argument("--force", action="store_true")
 
-    train_p = sub.add_parser("train", help="Train SF1/SF2 pLDDT heads")
+    train_p = sub.add_parser(
+        "train", help="Train the SF1 pLDDT head from a rollout cache")
     train_p.add_argument("--out-root", type=Path, required=True)
-    train_p.add_argument("--heads", nargs="+", default=["sf1", "sf2"],
-                         choices=["sf1", "sf2"])
     train_p.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     train_p.add_argument("--batch-size", type=int,
                          default=DEFAULT_BATCH_SIZE)
@@ -2045,15 +2485,40 @@ def _build_parser() -> argparse.ArgumentParser:
                          default=DEFAULT_WEIGHT_DECAY)
     train_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     train_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
-    train_p.add_argument("--d-s", type=int, default=DEFAULT_D_S)
-    train_p.add_argument("--c-z", type=int, default=PAIR_CHANNELS)
     train_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
     train_p.add_argument("--n-layers", type=int, default=DEFAULT_N_LAYERS)
-    train_p.add_argument("--ffn-hidden", type=int,
-                         default=None)
+    train_p.add_argument("--ffn-hidden", type=int, default=None)
     train_p.add_argument("--force", action="store_true")
 
-    eval_p = sub.add_parser("eval", help="Evaluate both heads on valid")
+    otf_p = sub.add_parser(
+        "train-onthefly",
+        help="Train SF1 with on-the-fly SDE rollouts from frozen trunk")
+    otf_p.add_argument("--config", required=True)
+    otf_p.add_argument("--checkpoint", required=True)
+    otf_p.add_argument("--out-dir", type=Path, required=True)
+    otf_p.add_argument("--prior-val-source", type=Path, default=None)
+    otf_p.add_argument("--steps", type=int, default=480)
+    otf_p.add_argument("--batch-size", type=int, default=64)
+    otf_p.add_argument("--lr", type=float, default=DEFAULT_LR)
+    otf_p.add_argument("--weight-decay", type=float,
+                       default=DEFAULT_WEIGHT_DECAY)
+    otf_p.add_argument("--warmup-steps", type=int, default=48)
+    otf_p.add_argument("--min-lr-ratio", type=float, default=0.01)
+    otf_p.add_argument("--grad-clip", type=float, default=1.0)
+    otf_p.add_argument("--val-k", type=int, default=2)
+    otf_p.add_argument("--eval-every", type=int, default=None)
+    otf_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    otf_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
+    otf_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
+    otf_p.add_argument("--n-layers", type=int, default=DEFAULT_N_LAYERS)
+    otf_p.add_argument("--ffn-hidden", type=int, default=None)
+    otf_p.add_argument("--parsed-dir", type=Path, default=None)
+    otf_p.add_argument("--esm-cache-dir", type=Path, default=None)
+    otf_p.add_argument("--force-val-rollouts", action="store_true")
+    otf_p.add_argument("--print-every", type=int, default=1)
+
+    eval_p = sub.add_parser(
+        "eval", help="Evaluate the SF1 pLDDT head on valid")
     eval_p.add_argument("--config", required=True)
     eval_p.add_argument("--out-root", type=Path, required=True)
     eval_p.add_argument("--archives-dir", type=Path, required=True)
@@ -2085,22 +2550,40 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     if args.command == "train":
         cache_dir = args.out_root / "rollout_cache"
-        subdirs = {"sf1": "sf1_seq", "sf2": "sf2_pair"}
-        for kind in args.heads:
-            target = args.out_root / subdirs[kind]
-            if (target / "best.pt").is_file() and not args.force:
-                print(f"[PLDDT:train] REUSE {target}")
-                continue
-            result = train_plddt_head(
-                kind, cache_dir, target, seed=args.seed,
-                epochs=args.epochs, batch_size=args.batch_size,
-                lr=args.lr, weight_decay=args.weight_decay,
-                d_model=args.d_model, d_s=args.d_s, c_z=args.c_z,
-                n_heads=args.n_heads, n_layers=args.n_layers,
-                ffn_hidden=args.ffn_hidden)
-            print(
-                f"[PLDDT:train] {kind} best_epoch="
-                f"{result['best_epoch']} params={result['n_params']}")
+        target = args.out_root / "sf1_seq"
+        if (target / "best.pt").is_file() and not args.force:
+            print(f"[PLDDT:train] REUSE {target}")
+            return
+        result = train_plddt_head(
+            cache_dir, target, seed=args.seed,
+            epochs=args.epochs, batch_size=args.batch_size,
+            lr=args.lr, weight_decay=args.weight_decay,
+            d_model=args.d_model, n_heads=args.n_heads,
+            n_layers=args.n_layers, ffn_hidden=args.ffn_hidden)
+        print(
+            f"[PLDDT:train] sf1 best_epoch={result['best_epoch']} "
+            f"params={result['n_params']}")
+        return
+    if args.command == "train-onthefly":
+        cfg = load_config(args.config)
+        result = train_plddt_head_onthefly(
+            cfg, args.checkpoint, args.out_dir,
+            prior_val_source=args.prior_val_source,
+            steps=args.steps, batch_size=args.batch_size,
+            lr=args.lr, weight_decay=args.weight_decay,
+            warmup_steps=args.warmup_steps,
+            min_lr_ratio=args.min_lr_ratio, grad_clip=args.grad_clip,
+            val_k=args.val_k, eval_every=args.eval_every,
+            seed=args.seed, d_model=args.d_model,
+            n_heads=args.n_heads, n_layers=args.n_layers,
+            ffn_hidden=args.ffn_hidden, parsed_dir=args.parsed_dir,
+            esm_cache_dir=args.esm_cache_dir,
+            force_val_rollouts=args.force_val_rollouts,
+            print_every=args.print_every)
+        print(
+            f"[PLDDT:onthefly] best_step={result['best_step']} "
+            f"fresh_rollouts={result['manifest']['training']['fresh_rollouts_seen']} "
+            f"params={result['n_params']}")
         return
     if args.command == "eval":
         cfg = load_config(args.config)
@@ -2111,8 +2594,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_proteins=args.max_proteins, split=args.split)
         print(
             f"[PLDDT:eval] N={summary['N']} "
-            f"SF1 rerank TM={summary['reranking']['sf1']['tm_reranked_mean']:.4f} "
-            f"SF2 rerank TM={summary['reranking']['sf2']['tm_reranked_mean']:.4f}")
+            f"SF1 rerank TM="
+            f"{summary['reranking']['sf1']['tm_reranked_mean']:.4f}")
         return
 
 

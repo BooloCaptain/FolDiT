@@ -1,11 +1,11 @@
-"""Reusable four/five-way UQ baseline comparison engine.
+"""Reusable four-way UQ baseline comparison engine.
 
 Consumes the completed ``valid`` split (``tau = 1.0``) artifacts:
 
 * Deep Ensemble ``M=10 x K=25`` archives (read-only reference)
 * Matched-budget Single-Model Spread ``model_00`` ``K=250`` archive
 * Locked-Mask MC Dropout ``M=10 x K=25`` archives
-* Frozen-Trunk pLDDT heads ``SF1`` and ``SF2`` (K=1 and K=25 mean) outputs
+* Frozen-Trunk pLDDT ``SF1`` head (K=1 and K=25 mean) outputs
 
 Computes standardized per-method metrics, selective-prediction / ROC curves,
 and paired protein-level bootstrap differences, writing
@@ -56,8 +56,6 @@ METHOD_KEYS: tuple[str, ...] = (
     "mc_dropout",
     "plddt_sf1_k1",
     "plddt_sf1_k25",
-    "plddt_sf2_k1",
-    "plddt_sf2_k25",
 )
 
 BOOTSTRAP_METRICS: tuple[str, ...] = (
@@ -397,15 +395,10 @@ def load_plddt_methods(
     out: dict[str, MethodEval] = {}
     specs = (
         ("sf1", "k1", "plddt_sf1_k1",
-         "Frozen-Trunk pLDDT SF1 (seq, K=1)", "pLDDT SF1 K=1", 1),
+         "Frozen-Trunk pLDDT SF1 (K=1)", "pLDDT SF1 K=1", 1),
         ("sf1", "k25", "plddt_sf1_k25",
-         "Frozen-Trunk pLDDT SF1 (seq, K=25 mean)",
+         "Frozen-Trunk pLDDT SF1 (K=25 mean)",
          "pLDDT SF1 K=25", 25),
-        ("sf2", "k1", "plddt_sf2_k1",
-         "Frozen-Trunk pLDDT SF2 (pair+tri, K=1)", "pLDDT SF2 K=1", 1),
-        ("sf2", "k25", "plddt_sf2_k25",
-         "Frozen-Trunk pLDDT SF2 (pair+tri, K=25 mean)",
-         "pLDDT SF2 K=25", 25),
     )
     for head, variant, key, label, short_label, n_draws in specs:
         plddt_prot = np.asarray(
@@ -949,7 +942,7 @@ def _write_comparison_csv(
         "plddt_residue_mae", "plddt_residue_rmse",
         "plddt_residue_ece", "plddt_protein_mae",
         "plddt_protein_rmse", "plddt_protein_ece",
-        "plddt_ce50_nats_mean", "delta_vs_deep", "delta_sf2_vs_sf1",
+        "plddt_ce50_nats_mean", "delta_vs_deep",
     ]
     rows: list[dict[str, Any]] = []
     for key in METHOD_KEYS:
@@ -977,13 +970,6 @@ def _write_comparison_csv(
                         f"{metric}={item.get('delta', float('nan')):+.3f}"
                         f"[{ci[0]:+.3f},{ci[1]:+.3f}]")
         row["delta_vs_deep"] = "; ".join(deltas)
-        sf_delta = paired.get("plddt_sf2_vs_sf1_k25") or {}
-        if key == "plddt_sf2_k25":
-            row["delta_sf2_vs_sf1"] = "; ".join(
-                f"{metric}={item.get('delta', float('nan')):+.3f}"
-                for metric, item in (sf_delta.get("metrics") or {}).items())
-        else:
-            row["delta_sf2_vs_sf1"] = ""
         rows.append(row)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", newline="") as fh:
@@ -1047,10 +1033,6 @@ def compare_methods(
             ("deep_vs_mc_dropout", "deep_ensemble", "mc_dropout"),
             ("deep_vs_plddt_sf1_k1", "deep_ensemble", "plddt_sf1_k1"),
             ("deep_vs_plddt_sf1_k25", "deep_ensemble", "plddt_sf1_k25"),
-            ("deep_vs_plddt_sf2_k1", "deep_ensemble", "plddt_sf2_k1"),
-            ("deep_vs_plddt_sf2_k25", "deep_ensemble", "plddt_sf2_k25"),
-            ("plddt_sf2_vs_sf1_k1", "plddt_sf2_k1", "plddt_sf1_k1"),
-            ("plddt_sf2_vs_sf1_k25", "plddt_sf2_k25", "plddt_sf1_k25"),
         ),
         n_boot=int(n_boot), seed=int(seed))
     single_std = write_single_model_standardized(
@@ -1166,10 +1148,10 @@ def build_plddt_diagnostics_summary(
 ) -> dict[str, Any]:
     """Assemble the schema-stable pLDDT diagnostics summary JSON.
 
-    Reads the Inquiry 1-3 JSONs produced under ``diagnostics_dir`` and writes
-    ``summary.json`` (plus the identical ``plddt_diagnostics_summary.json``
-    alias) so the study report can consume a single stable artifact for
-    ``valid`` or ``test``.
+    Reads the SF1 shift-ladder and reranking diagnostics JSONs produced under
+    ``diagnostics_dir`` and writes ``summary.json`` (plus the identical
+    ``plddt_diagnostics_summary.json`` alias) so the study report can consume
+    a single stable artifact for ``valid`` or ``test``.
     """
     diag = Path(diagnostics_dir)
 
@@ -1186,15 +1168,13 @@ def build_plddt_diagnostics_summary(
         raise FileNotFoundError(
             f"Missing inquiry1_shift_ladder_plddt.json under {diag}")
     inquiry2 = _load("inquiry2_same_vs_cross_reranking.json")
-    inquiry3 = _load("inquiry3_sf2_ablations.json")
-    audit = _load("inquiry3_sf2_audit.json")
     summary: dict[str, Any] = {
-        "format": "foldit-plddt-diagnostics-summary-v1",
+        "format": "foldit-plddt-diagnostics-summary-v2",
         "created_at": _utcnow(),
         "shift_ladder": {
             "rungs": inquiry1.get("rungs") or {},
-            "id_overlap_with_4000_cache": inquiry1.get(
-                "id_overlap_with_4000_cache") or {},
+            "id_overlap_with_train_split": inquiry1.get(
+                "id_overlap_with_train_split") or {},
             "near_ood_solved_n": inquiry1.get("near_ood_solved_n"),
             "near_ood_failed_n": inquiry1.get("near_ood_failed_n"),
             "ood_auroc": inquiry1.get("ood_auroc") or {},
@@ -1207,18 +1187,6 @@ def build_plddt_diagnostics_summary(
                 "within_protein_rank_correlations") or {},
             "single_model_reranking": inquiry2.get(
                 "single_model_reranking") or {},
-        },
-        "sf2_ablations": {
-            "audit": {
-                "best_epoch": audit.get("sf2_pair_best_epoch"),
-                "best_row": audit.get("sf2_pair_best_row"),
-                "epoch_30": audit.get("sf2_pair_epoch_30"),
-                "numerical_audit": audit.get("numerical_audit") or {},
-            },
-            "valid_k25_metrics": inquiry3.get(
-                "valid_k25_metrics") or {},
-            "history_summary": inquiry3.get(
-                "ablation_history_summary") or {},
         },
     }
     target = Path(out_path) if out_path is not None else \

@@ -1,7 +1,7 @@
 """Consolidated interactive per-protein case-study HTML viewer.
 
 The viewer accepts any subset of available method artifacts (Deep Ensemble,
-Single-Model Spread, Locked-Mask MC Dropout, frozen-trunk pLDDT SF1/SF2,
+Single-Model Spread, Locked-Mask MC Dropout, frozen-trunk pLDDT SF1,
 and experimental NMR bundles) and renders a self-contained Plotly page with
 synchronized 3D and 1D per-residue diagnostics plus PNG/SVG export.
 
@@ -57,7 +57,6 @@ COLOR_LABELS = {
     "local_aleatoric": "Local Aleatoric",
     "epi_share": "Epistemic Share (%)",
     "plddt_sf1": "pLDDT Unc (1 − SF1)",
-    "plddt_sf2": "pLDDT Unc (1 − SF2)",
     "sequence": "N→C Sequence Index",
 }
 
@@ -104,7 +103,6 @@ class CaseData:
     truth: np.ndarray | None
     methods: dict[str, MethodView]
     plddt_sf1: np.ndarray | None = None
-    plddt_sf2: np.ndarray | None = None
     plddt_summary: dict[str, Any] = field(default_factory=dict)
     nmr_local_var: np.ndarray | None = None
     nmr_rmsf: np.ndarray | None = None
@@ -487,13 +485,10 @@ def _load_plddt(
             return float("nan")
 
         sf1 = _res("sf1")
-        sf2 = _res("sf2")
         out: dict[str, Any] = {
             "residue_labels": residue_labels,
             "sf1_res": sf1,
-            "sf2_res": sf2,
             "sf1_mean": _prot("sf1"),
-            "sf2_mean": _prot("sf2"),
             "length": length,
             "path": str(path),
         }
@@ -716,9 +711,7 @@ def load_case_data(
     if plddt_data is not None:
         plddt_raw = {
             "sf1_res": plddt_data.get("sf1_res"),
-            "sf2_res": plddt_data.get("sf2_res"),
             "sf1_mean": plddt_data.get("sf1_mean"),
-            "sf2_mean": plddt_data.get("sf2_mean"),
             "sf1_mae": plddt_data.get("sf1_mae"),
         }
     plddt_summary: dict[str, Any] = {}
@@ -726,7 +719,7 @@ def load_case_data(
         primary_true_error = next(
             (view.true_error for view in views.values()
              if view.true_error is not None), None)
-        for head in ("sf1", "sf2"):
+        for head in ("sf1",):
             pred = plddt_raw.get(f"{head}_res")
             if pred is None:
                 continue
@@ -734,7 +727,8 @@ def load_case_data(
             if nmr_var is not None and unc.size == nmr_var.size:
                 plddt_summary[f"{head}_rho_nmr"] = _safe_spearman(
                     unc, nmr_var)
-            plddt_summary[f"{head}_mean"] = plddt_raw.get(f"{head}_mean")
+            plddt_summary[f"{head}_mean"] = plddt_raw.get(
+                f"{head}_mean")
             plddt_summary[f"{head}_rho"] = _safe_spearman(
                 unc, primary_true_error)
             plddt_summary[f"{head}_mae"] = plddt_raw.get(
@@ -751,7 +745,6 @@ def load_case_data(
         truth=truth,
         methods=views,
         plddt_sf1=plddt_raw.get("sf1_res") if plddt_raw else None,
-        plddt_sf2=plddt_raw.get("sf2_res") if plddt_raw else None,
         plddt_summary=plddt_summary,
         nmr_local_var=nmr_var,
         nmr_rmsf=nmr_rmsf,
@@ -848,13 +841,6 @@ def _color_profile(
             and case.plddt_sf1.size == view.medoid.shape[0]
         ):
             values = 1.0 - np.asarray(case.plddt_sf1, dtype=np.float64)
-            cmin, cmax = 0.0, 1.0
-    elif key == "plddt_sf2":
-        if (
-            case.plddt_sf2 is not None
-            and case.plddt_sf2.size == view.medoid.shape[0]
-        ):
-            values = 1.0 - np.asarray(case.plddt_sf2, dtype=np.float64)
             cmin, cmax = 0.0, 1.0
     elif key == "sequence":
         values = view.residue_labels.astype(np.float64)
@@ -956,7 +942,7 @@ def _gradient_chain_trace(
 def _method_color_keys(case: CaseData, view: MethodView) -> list[str]:
     keys = [
         "true_error", "nmr_local_var", "local_epistemic",
-        "local_aleatoric", "epi_share", "plddt_sf1", "plddt_sf2",
+        "local_aleatoric", "epi_share", "plddt_sf1",
         "sequence",
     ]
     return [key for key in keys if _color_profile(case, view, key) is not None]
@@ -1283,7 +1269,7 @@ def _summary_table(case: CaseData) -> str:
             "—", rho_cell,
         ])
     if case.plddt_summary:
-        for head, label in (("sf1", "pLDDT SF1"), ("sf2", "pLDDT SF2")):
+        for head, label in (("sf1", "pLDDT SF1"),):
             if f"{head}_mean" not in case.plddt_summary:
                 continue
             if nmr_target:

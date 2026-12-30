@@ -64,14 +64,12 @@ _BASELINE_ROWS: tuple[tuple[str, str], ...] = (
     ("single_model", "Single-Model Spread (K=250)"),
     ("mc_dropout", "Locked-Mask MC Dropout (M=10×K=25)"),
     ("plddt_sf1_k25", "pLDDT SF1 (K=25 mean)"),
-    ("plddt_sf2_k25", "pLDDT SF2 (K=25 mean)"),
 )
 _RISK_METHODS: tuple[tuple[str, str, str], ...] = (
     ("deep_ensemble", "Deep Ensemble", "#2b6cb0"),
     ("single_model", "Single-Model K=250", "#c0392b"),
     ("mc_dropout", "MC Dropout", "#dd6b20"),
     ("plddt_sf1_k25", "pLDDT SF1 (K=25)", "#805ad5"),
-    ("plddt_sf2_k25", "pLDDT SF2 (K=25)", "#2f855a"),
 )
 
 
@@ -165,7 +163,7 @@ def _find_optional_dir(
 
 
 # ---------------------------------------------------------------------------
-# Section 1 — Single-model backbone & SimpleFold2 transferability
+# Section 1 — Single-model backbone & pLDDT parity
 # ---------------------------------------------------------------------------
 
 
@@ -184,8 +182,12 @@ def _id_disjoint_plddt(
     if not isinstance(diag, Mapping):
         return {}
     block = get_path(
-        diag, "shift_ladder", "id_overlap_with_4000_cache", head,
-        "disjoint")
+        diag, "shift_ladder", "id_overlap_with_train_split", head,
+        "internal_val")
+    if not isinstance(block, Mapping) or not block:
+        block = get_path(
+            diag, "shift_ladder", "id_overlap_with_train_split", head,
+            "disjoint")
     return block if isinstance(block, Mapping) else {}
 
 
@@ -266,8 +268,15 @@ def _build_section_one(
     id_sf1 = _plddt_rung_block(diag, "id", "sf1")
     near_sf1 = _plddt_rung_block(diag, "near_ood", "sf1")
     rerank_sf1 = _single_model_reranking(diag, "sf1")
-    rerank_sf2 = _single_model_reranking(diag, "sf2")
     id_disjoint = _id_disjoint_plddt(diag, "sf1")
+    id_split = get_path(
+        diag, "shift_ladder", "id_overlap_with_train_split") or {}
+    n_held = number(id_split.get("n_internal_val"))
+    n_train_overlap = number(id_split.get("n_plddt_train"))
+    n_held_text = str(int(n_held)) if np.isfinite(n_held) else "—"
+    n_train_text = (
+        str(int(n_train_overlap))
+        if np.isfinite(n_train_overlap) else "—")
 
     def _plddt_cell(block: Mapping[str, Any]) -> str:
         if not block:
@@ -309,40 +318,38 @@ def _build_section_one(
             "id_train_174/model_00 (K = 25); Near-OOD fidelity and "
             "reranking use the matched single-model K = 250 evaluation. "
             "Clash excess (< 0.003 Å/res across both splits) is omitted "
-            "from the table rows. ID disjoint-chain pLDDT SF1 calibration "
-            f"(n = 76): ECE {fmt(id_disjoint.get('ece10_residue'), 3)}, "
+            "from the table rows. ID held-out pLDDT SF1 calibration "
+            f"(n = {n_held_text}; {n_train_text} of 174 ID proteins in "
+            "pLDDT-train): "
+            f"ECE {fmt(id_disjoint.get('ece10_residue'), 3)}, "
             f"bias {signed(id_disjoint.get('signed_bias_residue'), 3)}. "
-            "Post-hoc pLDDT reranking remains the SimpleFold2 Appendix J "
-            "bottleneck on valid (K = 250): SF1 "
-            f"{fmt(rerank_sf1.get('tm_reranked'), 3)} / SF2 "
-            f"{fmt(rerank_sf2.get('tm_reranked'), 3)} vs. Medoid "
+            "Post-hoc pLDDT reranking on valid (K = 250): SF1 "
+            f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs. Medoid "
             f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs. Oracle-250 "
             f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)}."),
     )
     rerank_line = (
-        "In-distribution pLDDT is well calibrated (ECE ≈ 0.009), while "
-        "post-hoc reranking remains the SimpleFold2 Appendix J bottleneck "
-        "on valid (pLDDT-reranked "
+        "In-distribution pLDDT is well calibrated, while "
+        "post-hoc reranking on valid remains a bottleneck (pLDDT-reranked "
         f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs Medoid "
         f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs Oracle-250 "
         f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)})."
     )
     bullets = render_callout(
-        "Architectural parity with SimpleFold / SimpleFold2",
+        "Architectural parity with SimpleFold v1",
         [
             "51M DiT encoder–decoder trunk over frozen ESM-C 600M sequence "
             "embeddings.",
             "No pair track, triangle multiplicative updates, MSA or "
             "recycling; same flow-matching objective and smooth lDDT loss.",
             "Langevin SDE sampler exposes temperature τ; pLDDT SF1 mirrors "
-            "SimpleFold v1 sequence-only confidence and SF2 mirrors the "
-            "SimpleFold2 pair-track head.",
+            "the SimpleFold v1 sequence-only confidence head.",
             rerank_line,
         ],
     )
     return render_section(
         "backbone-transfer",
-        "1 · Single-Model Backbone & SimpleFold2 Transferability",
+        "1 · Single-Model Backbone & pLDDT Parity",
         table + bullets,
     )
 
@@ -1001,7 +1008,6 @@ def _baseline_callout_bullets(
         ("deep_vs_single_model", "Single-Model"),
         ("deep_vs_mc_dropout", "MC Dropout"),
         ("deep_vs_plddt_sf1_k25", "pLDDT SF1 K=25"),
-        ("deep_vs_plddt_sf2_k25", "pLDDT SF2 K=25"),
     ):
         item = (paired.get(key) or {}).get("metrics") or {}
         rho = item.get("across_protein_rho") or {}
@@ -1026,21 +1032,15 @@ def _baseline_callout_bullets(
         "Same-model K=250 vs cross-member reranking rules out latent "
         "mismatch: within-protein ρ(TM) "
         f"{fmt(_rho('sf1', 'single_model_k250'), 3)} (SF1 own draws) vs "
-        f"{fmt(_rho('sf1', 'deep_ensemble_250'), 3)} cross-member "
-        f"(SF2 {fmt(_rho('sf2', 'single_model_k250'), 3)} vs "
-        f"{fmt(_rho('sf2', 'deep_ensemble_250'), 3)})."
+        f"{fmt(_rho('sf1', 'deep_ensemble_250'), 3)} cross-member."
     )
-    ablations = get_path(
-        diag, "sf2_ablations", "valid_k25_metrics") or {}
-    pair = ablations.get("sf2_pair") or {}
-    flow = ablations.get("sf2_flow_only") or {}
+    single_rerank = get_path(
+        diag, "reranking", "single_model_reranking", "sf1") or {}
     bullet_c = (
-        "SF2 h_enc-removal ablation (sf2_flow_only) confirms sequence-"
-        "memorization shortcut overfitting: protein ρ "
-        f"{fmt(pair.get('protein_rho'), 3)} → "
-        f"{fmt(flow.get('protein_rho'), 3)}, AUROC(TM<0.5) "
-        f"{fmt(pair.get('auroc_tm50'), 3)} → "
-        f"{fmt(flow.get('auroc_tm50'), 3)}."
+        "Single-Model K=250 pLDDT SF1 reranking: TM "
+        f"{fmt(single_rerank.get('tm_reranked'), 3)} vs medoid "
+        f"{fmt(single_rerank.get('tm_medoid'), 3)} vs oracle-250 "
+        f"{fmt(single_rerank.get('tm_oracle_250'), 3)}."
     )
     return [bullet_a, bullet_b, bullet_c]
 
@@ -1353,7 +1353,7 @@ def _sumo_table(sumo_doc: Mapping[str, Any]) -> str:
         note=(
             "Flexible tails = top-25% experimental NMR RMSF residues; "
             "rigid core = bottom-50% iterative rigid-core residues. The "
-            "80-residue rigid core of sf2_mini's SUMO-1 prediction matches "
+            "80-residue rigid core of the 51M DiT SUMO-1 prediction matches "
             "its crystallographic training homolog 1tgz-B at TM ≈ 0.88, "
             "while the ~23 disordered N/C-terminal residues are unresolved "
             "in crystal structures and mobile in NMR. "
@@ -1530,13 +1530,17 @@ def _plddt_reliability(
         id_ids = [str(x) for x in arrays["id_ids"]]
         id_chains = [str(x) for x in arrays["id_chains"]]
         id_pred = np.asarray(arrays["id_sf1_plddt_prot"], dtype=np.float64)
-        mask = np.asarray(arrays["id_overlap_mask"], dtype=bool)
-        n_overlap = int(number(get_path(
-            diag, "shift_ladder", "id_overlap_with_4000_cache",
-            "n_overlap"), 98))
-        if int(mask.sum()) != n_overlap:
-            mask = ~mask
-        keep = ~mask
+        if "id_internal_val_mask" in arrays:
+            keep = np.asarray(
+                arrays["id_internal_val_mask"], dtype=bool)
+        else:
+            mask = np.asarray(arrays["id_overlap_mask"], dtype=bool)
+            n_overlap = int(number(get_path(
+                diag, "shift_ladder", "id_overlap_with_train_split",
+                "n_overlap"), 0))
+            if int(mask.sum()) != n_overlap:
+                mask = ~mask
+            keep = ~mask
         by_key, by_stem, ordered = _true_lddt_lookup(
             shift_dir / "id_train_174")
         id_true = _map_true_values(
@@ -1705,7 +1709,7 @@ def build_study_report(
         baselines_dir, study_root_path, "baselines_valid_k25_tau1.0")
     plddt_path = (
         Path(plddt_dir) if plddt_dir is not None
-        else study_root_path.parent / "plddt_head_m00_tau1.0"
+        else study_root_path.parent / "plddt_sf1_onthefly_m00_tau1.0"
     )
     plddt_opt = plddt_path if plddt_path.is_dir() else None
     cases_path = (
@@ -1793,7 +1797,7 @@ def build_study_report(
             "conditions": [a.ref.condition for a in analyses],
         },
         "sections": [
-            "Single-Model Backbone & SimpleFold2 Transferability",
+            "Single-Model Backbone & pLDDT Parity",
             "SDE Temperature Dynamics",
             "Distribution-Shift Disentanglement",
             "UQ Baselines Benchmark & Shift Overconfidence",

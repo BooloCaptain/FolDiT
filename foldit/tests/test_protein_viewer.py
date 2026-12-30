@@ -99,9 +99,7 @@ def _write_plddt_dir(root: Path, *, k: int = 2) -> Path:
         lengths=np.array(LENGTHS, dtype=np.int64),
         valid=valid,
         sf1_plddt_res_k25=plddt_res.astype(np.float32),
-        sf2_plddt_res_k25=(plddt_res * 0.98).astype(np.float32),
         sf1_plddt_prot_k25=np.full(len(IDS), 0.8, dtype=np.float32),
-        sf2_plddt_prot_k25=np.full(len(IDS), 0.79, dtype=np.float32),
         hard_lddt_res_k25=np.full(
             (len(IDS), k, LMAX), 0.75, dtype=np.float32),
     )
@@ -161,7 +159,8 @@ def test_load_case_data_full_multimethod(tmp_path: Path) -> None:
     single = case.methods["single_model"]
     assert single.local_epi is None
     assert single.local_ale is not None
-    assert case.plddt_sf1 is not None and case.plddt_sf2 is not None
+    assert case.plddt_sf1 is not None
+    assert not hasattr(case, "plddt_sf2")
     assert np.isfinite(case.plddt_summary["sf1_mean"])
     assert case.nmr_local_var is not None
     assert case.nmr_local_var.shape == (LMAX,)
@@ -216,7 +215,7 @@ def test_render_3d_and_1d_toggles(tmp_path: Path) -> None:
     deep = state3d["methods"]["deep_ensemble"]
     deep_colors = {pair[0] for pair in deep["colors"]}
     assert {"true_error", "local_epistemic", "local_aleatoric",
-            "epi_share", "plddt_sf1", "plddt_sf2"} <= deep_colors
+            "epi_share", "plddt_sf1"} <= deep_colors
     seq_trace = fig3d.data[deep["color_traces"]["sequence"]]
     assert seq_trace.mode == "lines+markers"
     assert seq_trace.marker.showscale is True

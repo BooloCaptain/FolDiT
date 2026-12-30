@@ -130,7 +130,7 @@ def _make_plddt_dir(
         "hard_lddt_mean_250": lddt_prot,
         "ens_medoid_idx": np.zeros(n, dtype=np.int32),
     }
-    for head in ("sf1", "sf2"):
+    for head in ("sf1",):
         base = lddt_res + rng.normal(scale=0.1, size=lddt_res.shape)
         base = np.clip(base, 0.0, 1.0).astype(np.float32)
         base = np.where(valid, base, 0.0)
@@ -172,7 +172,7 @@ def _make_plddt_dir(
         ]
 
     summary = {
-        "format": "foldit-plddt-eval-v2",
+        "format": "foldit-plddt-eval-v3",
         "N": n, "M": 2, "K": 3,
         "shared": {
             "tm_mean_250": 0.62, "tm_ens_medoid": 0.68,
@@ -180,7 +180,6 @@ def _make_plddt_dir(
         },
         "reranking": {
             "sf1": {"tm_reranked_mean": 0.70},
-            "sf2": {"tm_reranked_mean": 0.74},
         },
         "calibration": {
             "sf1": {
@@ -203,28 +202,8 @@ def _make_plddt_dir(
                     "ce50_nats_mean": 2.4,
                 },
             },
-            "sf2": {
-                "k1": {
-                    "residue": {
-                        "bins": _bins(0.03), "ece": 0.03, "mae": 0.08,
-                        "rmse": 0.13, "n": 60},
-                    "protein": {
-                        "bins": _bins(0.04), "ece": 0.04, "mae": 0.08,
-                        "rmse": 0.13, "n": n},
-                    "ce50_nats_mean": 2.2,
-                },
-                "k25": {
-                    "residue": {
-                        "bins": _bins(0.02), "ece": 0.02, "mae": 0.07,
-                        "rmse": 0.12, "n": 60},
-                    "protein": {
-                        "bins": _bins(0.03), "ece": 0.03, "mae": 0.07,
-                        "rmse": 0.12, "n": n},
-                    "ce50_nats_mean": 2.1,
-                },
-            },
         },
-        "heads": {"sf1": {"n_params": 10}, "sf2": {"n_params": 20}},
+        "heads": {"sf1": {"n_params": 10}},
     }
     (eval_dir / "plddt_eval_summary.json").write_text(json.dumps(summary))
     return out_dir
@@ -252,20 +231,16 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
         assert entry["summary"]["n_proteins"] == len(IDS)
         assert len(entry["curves"]["protein"]["coverage"]) > 0
         assert len(entry["roc"]["tm50"]["fpr"]) > 0
-    # Both pLDDT heads appear in the comparison and calibrated entries.
+    # SF1 pLDDT entries appear in the comparison and calibrated entries.
     assert "plddt_sf1_k1" in summary["methods"]
-    assert "plddt_sf2_k25" in summary["methods"]
+    assert "plddt_sf1_k25" in summary["methods"]
     sf1 = summary["methods"]["plddt_sf1_k25"]["summary"]
-    sf2 = summary["methods"]["plddt_sf2_k25"]["summary"]
     assert np.isfinite(sf1["plddt_residue_ece"])
-    assert np.isfinite(sf2["plddt_residue_mae"])
-    assert sf2["plddt_residue_ece"] < sf1["plddt_residue_ece"]
-    # Paired bootstrap comparisons vs deep and SF2 vs SF1 are present.
+    assert np.isfinite(sf1["plddt_residue_mae"])
+    # Paired bootstrap comparisons vs deep are present.
     for comp in (
         "deep_vs_single_model", "deep_vs_mc_dropout",
         "deep_vs_plddt_sf1_k1", "deep_vs_plddt_sf1_k25",
-        "deep_vs_plddt_sf2_k1", "deep_vs_plddt_sf2_k25",
-        "plddt_sf2_vs_sf1_k1", "plddt_sf2_vs_sf1_k25",
     ):
         assert comp in summary["paired_bootstrap"]
     pair = summary["paired_bootstrap"]["deep_vs_single_model"]["metrics"]
@@ -283,16 +258,16 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     std = json.loads((single / "standardized_metrics.json").read_text())
     assert "tm_mean" in std and "nll" in std
     assert "regions" in std["nll"]
-    # CSV has one row per method and includes both pLDDT heads.
+    # CSV has one row per method and includes the SF1 pLDDT entries.
     import csv
 
     with open(out / "comparison_summary.csv", newline="") as fh:
         csv_rows = list(csv.DictReader(fh))
     assert len(csv_rows) == len(METHOD_KEYS)
     methods = {r["method"] for r in csv_rows}
-    assert "plddt_sf1_k25" in methods and "plddt_sf2_k25" in methods
+    assert "plddt_sf1_k25" in methods
+    assert "delta_sf2_vs_sf1" not in csv_rows[0]
     assert any(r["delta_vs_deep"] for r in csv_rows)
-    assert any(r["delta_sf2_vs_sf1"] for r in csv_rows)
 
 
 def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
@@ -313,48 +288,39 @@ def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
         item["delta"],
         single_s["protein_e_aurc"] - deep_s["protein_e_aurc"],
         atol=1e-9)
-    sf2_vs_sf1 = summary["paired_bootstrap"][
-        "plddt_sf2_vs_sf1_k25"]["metrics"]["protein_e_aurc"]
+    plddt_vs_deep = summary["paired_bootstrap"][
+        "deep_vs_plddt_sf1_k25"]["metrics"]["protein_e_aurc"]
     sf1 = summary["methods"]["plddt_sf1_k25"]["summary"]
-    sf2 = summary["methods"]["plddt_sf2_k25"]["summary"]
+    deep = summary["methods"]["deep_ensemble"]["summary"]
     assert np.isclose(
-        sf2_vs_sf1["delta"],
-        sf1["protein_e_aurc"] - sf2["protein_e_aurc"], atol=1e-9)
+        plddt_vs_deep["delta"],
+        sf1["protein_e_aurc"] - deep["protein_e_aurc"], atol=1e-9)
 
 
 def _write_plddt_diag_sources(diag: Path) -> None:
     diag.mkdir(parents=True, exist_ok=True)
     (diag / "inquiry1_shift_ladder_plddt.json").write_text(json.dumps({
         "rungs": {
-            "id": {"n": 4, "sf1": {}, "sf2": {}},
+            "id": {"n": 4, "sf1": {}},
             "near_ood": {
                 "n": 4,
                 "sf1": {
                     "signed_bias_residue": 0.1112,
                     "ece10_residue": 0.1112},
-                "sf2": {
-                    "signed_bias_residue": 0.1381,
-                    "ece10_residue": 0.1381},
             },
             "denovo": {
                 "n": 2,
                 "sf1": {
                     "signed_bias_residue": 0.1695,
                     "ece10_residue": 0.1695},
-                "sf2": {
-                    "signed_bias_residue": 0.1719,
-                    "ece10_residue": 0.1719},
             },
-            "shuffled": {"n": 3, "sf1": {}, "sf2": {}},
+            "shuffled": {"n": 3, "sf1": {}},
         },
-        "id_overlap_with_4000_cache": {
+        "id_overlap_with_train_split": {
             "n_overlap": 2, "n_disjoint": 2,
             "sf1": {"disjoint": {
                 "signed_bias_residue": 0.0084,
                 "ece10_residue": 0.0086}},
-            "sf2": {"disjoint": {
-                "signed_bias_residue": 0.0108,
-                "ece10_residue": 0.0108}},
         },
         "near_ood_solved_n": 2,
         "near_ood_failed_n": 1,
@@ -370,16 +336,6 @@ def _write_plddt_diag_sources(diag: Path) -> None:
                 "NearOOD_vs_Shuffled": 0.981,
                 "DeNovo_vs_Shuffled": 0.997,
             },
-            "plddt_sf2": {
-                "ID_vs_NearOOD": 0.505,
-                "ID_vs_NearOOD_Solved": 0.451,
-                "ID_vs_NearOOD_Failed": 0.650,
-                "ID_vs_DeNovo": 0.508,
-                "ID_vs_Shuffled": 0.967,
-                "NearOOD_vs_DeNovo": 0.497,
-                "NearOOD_vs_Shuffled": 0.968,
-                "DeNovo_vs_Shuffled": 0.963,
-            },
         },
     }))
     (diag / "inquiry2_same_vs_cross_reranking.json").write_text(json.dumps({
@@ -388,26 +344,7 @@ def _write_plddt_diag_sources(diag: Path) -> None:
                 "single_model_k250": {"rho_tm": {"mean": 0.050}},
                 "deep_ensemble_250": {"rho_tm": {"mean": 0.091}},
             },
-            "sf2": {
-                "single_model_k250": {"rho_tm": {"mean": 0.027}},
-                "deep_ensemble_250": {"rho_tm": {"mean": 0.055}},
-            },
         },
-    }))
-    (diag / "inquiry3_sf2_ablations.json").write_text(json.dumps({
-        "valid_k25_metrics": {
-            "sf2_pair": {
-                "protein_rho": 0.251, "auroc_tm50": 0.682},
-            "sf2_flow_only": {
-                "protein_rho": 0.333, "auroc_tm50": 0.772},
-        },
-        "ablation_history_summary": {},
-    }))
-    (diag / "inquiry3_sf2_audit.json").write_text(json.dumps({
-        "sf2_pair_best_epoch": 5,
-        "sf2_pair_best_row": {},
-        "sf2_pair_epoch_30": {},
-        "numerical_audit": {},
     }))
 
 
@@ -418,16 +355,15 @@ def test_build_plddt_diagnostics_summary_artifact(
     diag = baselines / "plddt_diagnostics"
     _write_plddt_diag_sources(diag)
     summary = build_plddt_diagnostics_summary(diag)
-    assert summary["format"] == "foldit-plddt-diagnostics-summary-v1"
+    assert summary["format"] == "foldit-plddt-diagnostics-summary-v2"
     assert set(summary) == {
-        "format", "created_at", "shift_ladder", "reranking",
-        "sf2_ablations"}
+        "format", "created_at", "shift_ladder", "reranking"}
     assert (diag / "summary.json").is_file()
     assert (diag / "plddt_diagnostics_summary.json").is_file()
     assert summary["shift_ladder"]["ood_auroc_full"]["plddt_sf1"][
         "ID_vs_Shuffled"] == 0.998
-    assert summary["sf2_ablations"]["valid_k25_metrics"][
-        "sf2_flow_only"]["protein_rho"] == 0.333
+    assert summary["shift_ladder"][
+        "id_overlap_with_train_split"]["n_overlap"] == 2
     assert load_plddt_diagnostics_summary(baselines) == summary
 
 
