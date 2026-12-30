@@ -394,3 +394,85 @@ def _make_shift_dir(tmp_path: Path) -> Path:
     (shift / "sumo1_3d.html").write_text("<html>stub</html>")
     return shift
 
+
+
+def _rung_profile(
+    key: str = "id",
+    *,
+    m: int = 3,
+    k: int = 25,
+    tau: float = 1.0,
+    n: int = 174,
+    has_truth: bool = True,
+) -> dict:
+    return {
+        "key": key,
+        "n": int(n),
+        "params": {
+            "M": int(m),
+            "K": int(k),
+            "tau": float(tau),
+            "steps": 200,
+            "sampler": "sde",
+            "eta": 0.05,
+            "has_ground_truth": bool(has_truth),
+        },
+    }
+
+
+def test_verify_rung_params_supports_three_members_and_rejects_mismatch() -> None:
+    profile = _rung_profile("id", m=3, n=60)
+    sh._verify_rung_params(
+        profile,
+        expected_n=60,
+        require_truth=True,
+        expected_m=3,
+        expected_k=25,
+        expected_tau=1.0,
+    )
+    with pytest.raises(ValueError):
+        sh._verify_rung_params(
+            profile, expected_n=60, require_truth=True, expected_m=4)
+    with pytest.raises(ValueError):
+        sh._verify_rung_params(
+            profile, expected_n=60, require_truth=True, expected_k=10)
+    with pytest.raises(ValueError):
+        sh._verify_rung_params(
+            profile, expected_n=60, require_truth=True, expected_tau=0.5)
+    with pytest.raises(ValueError):
+        sh._verify_rung_params(
+            profile, expected_n=59, require_truth=True, expected_m=3)
+    too_small = _rung_profile("id", m=1, n=60)
+    with pytest.raises(ValueError):
+        sh._verify_rung_params(
+            too_small, expected_n=60, require_truth=True)
+
+
+def test_import_frozen_cohorts_copies_inputs_read_only(tmp_path: Path) -> None:
+    source = tmp_path / "source_shift"
+    out_root = tmp_path / "new_shift"
+    source.mkdir()
+    (source / "denovo_manifest.json").write_text('{"n": 2}')
+    (source / "denovo_candidates.json").write_text('{"candidates": []}')
+    (source / "denovo_parsed").mkdir()
+    (source / "denovo_parsed" / "x.npz").write_bytes(b"parsed")
+    (source / "denovo_pdbs").mkdir()
+    (source / "denovo_pdbs" / "x.cif.gz").write_bytes(b"cif")
+    (source / "shuffled_50.json").write_text('{"records": []}')
+    (source / "id_subset_60.json").write_text('{"n": 60}')
+    sumo = source / "sumo1_nmr"
+    sumo.mkdir()
+    for name in ("1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz"):
+        (sumo / name).write_bytes(b"sumo")
+    out_root.mkdir()
+    sh._import_frozen_cohorts(
+        source, out_root, id_size=60,
+        stages=("id", "denovo", "shuffled", "sumo"))
+    assert (out_root / "denovo_manifest.json").read_text() == '{"n": 2}'
+    assert (out_root / "denovo_parsed" / "x.npz").read_bytes() == b"parsed"
+    assert (out_root / "denovo_pdbs" / "x.cif.gz").read_bytes() == b"cif"
+    assert (out_root / "shuffled_50.json").is_file()
+    assert (out_root / "id_subset_60.json").is_file()
+    for name in ("1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz"):
+        assert (out_root / "sumo1_nmr" / name).read_bytes() == b"sumo"
+    assert not (out_root / "sumo1_nmr" / "esm_cache").exists()

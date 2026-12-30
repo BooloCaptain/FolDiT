@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -251,6 +251,59 @@ def auroc(scores: np.ndarray, labels: np.ndarray) -> float:
     ranks = _average_ranks(s)
     u = float(ranks[pos].sum()) - n_pos * (n_pos + 1) / 2.0
     return float(u / (n_pos * n_neg))
+
+
+def bootstrap_auroc_ci(
+    reference_scores: Sequence[float],
+    other_scores: Sequence[float],
+    *,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """AUROC for separating ``other`` (label 1) from ``reference`` (label 0).
+
+    Higher scores are interpreted as more likely to be ``other`` (OOD).
+    """
+    ref = np.asarray(reference_scores, dtype=np.float64).reshape(-1)
+    ref = ref[np.isfinite(ref)]
+    oth = np.asarray(other_scores, dtype=np.float64).reshape(-1)
+    oth = oth[np.isfinite(oth)]
+    if not ref.size or not oth.size:
+        return {
+            "auroc": float("nan"), "ci": [float("nan"), float("nan")],
+            "n_reference": int(ref.size), "n_other": int(oth.size),
+        }
+    scores = np.concatenate([ref, oth])
+    labels = np.concatenate([
+        np.zeros(ref.size, dtype=np.float64),
+        np.ones(oth.size, dtype=np.float64),
+    ])
+    point = float(auroc(scores, labels))
+    rng = np.random.default_rng(int(seed))
+    boots: list[float] = []
+    for _ in range(int(n_boot)):
+        sample_ref = rng.choice(ref, size=ref.size, replace=True)
+        sample_oth = rng.choice(oth, size=oth.size, replace=True)
+        val = auroc(
+            np.concatenate([sample_ref, sample_oth]),
+            np.concatenate([
+                np.zeros(sample_ref.size, dtype=np.float64),
+                np.ones(sample_oth.size, dtype=np.float64),
+            ]),
+        )
+        if math.isfinite(float(val)):
+            boots.append(float(val))
+    if boots:
+        lo, hi = np.quantile(np.asarray(boots), [0.025, 0.975])
+        ci = [float(lo), float(hi)]
+    else:
+        ci = [float("nan"), float("nan")]
+    return {
+        "auroc": point,
+        "ci": ci,
+        "n_reference": int(ref.size),
+        "n_other": int(oth.size),
+    }
 
 
 def _tie_averaged_risks(

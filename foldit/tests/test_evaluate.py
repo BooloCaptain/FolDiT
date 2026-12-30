@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import torch
 
-from foldit.evaluate import _aleatoric_spread, _protein_metrics
+from foldit.cache import (
+    DedupESMCacheWriter,
+    cache_pool_name,
+    cache_signature_hash,
+    sequence_checksum,
+)
+from foldit.evaluate import _aleatoric_spread, _protein_metrics, evaluate
 from foldit.flow import sample
 from foldit.model import MiniSimpleFoldDiT
 
-from conftest import esm_dim_for, make_cfg, make_protein
+from conftest import esm_dim_for, make_cfg, make_protein, write_sidecar
 
 
 def test_batched_k_sampling_finite():
@@ -70,3 +79,64 @@ def test_protein_metrics_finite():
 
 
 
+
+
+def _eval_fixture(tmp_path: Path):
+    cfg = make_cfg()
+    cfg.device = "cpu"
+    cfg.data.parsed_dir = str(write_sidecar(tmp_path, "valid", [32, 36]))
+    cfg.data.min_len = 10
+    cfg.data.max_len = 48
+    cfg.data.val_max_len = 48
+    cfg.data.pad_multiple = 16
+    cfg.cache.embedder = "esmc_300m"
+    cfg.cache.dir = str(tmp_path / "cache")
+    cfg.cache.drop_pages = False
+    cfg.evaluation.max_proteins = 2
+    cfg.evaluation.save_samples = True
+    cfg.training.output_dir = str(tmp_path / "runs")
+    parsed = Path(cfg.data.parsed_dir)
+    records = json.loads((parsed / "valid_meta.json").read_text())["records"]
+    pool = cache_pool_name(cfg, "valid")
+    dim = int(esm_dim_for(cfg))
+    writer = DedupESMCacheWriter(str(cfg.cache.dir), pool, embed_dim=dim)
+    torch.manual_seed(0)
+    for rec in records:
+        hidden = torch.randn(int(rec["length"]), dim)
+        writer.append(sequence_checksum(str(rec["seq"])), hidden)
+    writer.finalize(extra_meta={"signature": cache_signature_hash(cfg, "valid")})
+    torch.manual_seed(0)
+    model = MiniSimpleFoldDiT(cfg)
+    checkpoint = tmp_path / "best.pt"
+    torch.save({"model_state": model.state_dict()}, checkpoint)
+    return cfg, checkpoint
+
+
+def test_evaluate_seed_is_bit_identical_and_default_dir_has_split(
+    tmp_path: Path,
+) -> None:
+    cfg, checkpoint = _eval_fixture(tmp_path)
+    out_a = tmp_path / "a"
+    kwargs = dict(
+        checkpoint_path=str(checkpoint),
+        num_samples=2,
+        sampler="sde",
+        tau=1.0,
+        sample_steps=3,
+        eta=0.05,
+        device=torch.device("cpu"),
+        max_proteins=2,
+        save_samples=True,
+        split="valid",
+        batch_size=2,
+        seed=123,
+    )
+    evaluate(cfg, output_dir=str(out_a), **kwargs)
+    evaluate(cfg, **kwargs)
+    default_out = (
+        Path(cfg.training.output_dir)
+        / "eval_valid_sde_tau1_S3_M2"
+    )
+    with np.load(out_a / "samples.npz", allow_pickle=False) as a:
+        with np.load(default_out / "samples.npz", allow_pickle=False) as b:
+            assert np.array_equal(a["coords"], b["coords"])

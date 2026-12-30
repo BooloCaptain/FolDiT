@@ -13,10 +13,7 @@ import pytest
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
     STUDY_CONDITIONS,
-    condition_is_ready,
     parse_condition_ref,
-    run_study_conditions,
-    validate_prerequisites,
 )
 from foldit.study_report import _shift_contrast_figure, build_study_report
 from foldit.uncertainty import decompose_uncertainty
@@ -336,28 +333,6 @@ def _make_study_condition(
         json.dumps(ens_summary))
     _write_calibration_summary(cal_dir, m=m, k=k, n=n, tau=tau)
     return run_dir
-
-
-def _make_manifest(root: Path, n_members: int = 3) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    members = []
-    for i in range(n_members):
-        folder = root / f"member_{i:02d}"
-        folder.mkdir(exist_ok=True)
-        (folder / "best.pt").write_bytes(b"stub")
-        members.append({
-            "dir": folder.name,
-            "index": i,
-            "status": "completed",
-        })
-    path = root / "manifest.json"
-    path.write_text(json.dumps({
-        "format": "foldit-ensemble-manifest-v1",
-        "config_snapshot": "config.yaml",
-        "config_hash": "stub",
-        "members": members,
-    }))
-    return path
 
 
 def _make_shift_fixture(shift_dir: Path) -> None:
@@ -716,118 +691,6 @@ def _build_fixture_tree(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return study_root, shift_dir, baselines_dir, plddt_dir
 
 
-def test_parse_condition_ref_accepts_both_forms() -> None:
-    colon = parse_condition_ref("sde:0.01")
-    underscore = parse_condition_ref("sde_tau0.01")
-    assert colon == underscore
-    assert colon.run_name == "sde_tau0.01"
-    assert colon.condition == "sde:0.01"
-    assert colon.label == "SDE τ = 0.01"
-    assert parse_condition_ref("sde:1.0").tau_label == "1"
-    assert len(STUDY_CONDITIONS) == 8
-    assert all(
-        parse_condition_ref(spec).sampler == "sde"
-        for spec in STUDY_CONDITIONS)
-    with pytest.raises(ValueError):
-        parse_condition_ref("zzz:1.0")
-    with pytest.raises(ValueError):
-        parse_condition_ref("ode:0.0")
-    with pytest.raises(ValueError):
-        parse_condition_ref("sde")
-    with pytest.raises(ValueError):
-        parse_condition_ref("sde:-1")
-
-
-def test_validate_prerequisites(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError):
-        validate_prerequisites(tmp_path / "missing.json")
-    bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"format": "wrong"}))
-    with pytest.raises(ValueError):
-        validate_prerequisites(bad)
-    manifest = _make_manifest(tmp_path)
-    info = validate_prerequisites(manifest)
-    assert info["n_members"] == 3
-    assert len(info["checkpoints"]) == 3
-    assert info["config_hash"] == "stub"
-    incomplete = json.loads(manifest.read_text())
-    incomplete["members"][1]["status"] = "running"
-    bad_member = tmp_path / "incomplete.json"
-    bad_member.write_text(json.dumps(incomplete))
-    with pytest.raises(ValueError):
-        validate_prerequisites(bad_member)
-
-
-def test_condition_is_ready_matches_metadata(tmp_path: Path) -> None:
-    root = tmp_path / "study"
-    run_dir = _make_study_condition(
-        root, "sde_tau0.01", "sde", 0.01, seed=1)
-    ref = parse_condition_ref("sde:0.01")
-    assert condition_is_ready(
-        run_dir, ref, M=2, K=2, N=len(DEFAULT_LENGTHS), steps=10)
-    assert not condition_is_ready(
-        run_dir, ref, M=2, K=3, N=len(DEFAULT_LENGTHS), steps=10)
-    assert not condition_is_ready(
-        run_dir, ref, M=2, K=2, N=len(DEFAULT_LENGTHS), steps=20)
-    assert not condition_is_ready(
-        run_dir, parse_condition_ref("sde:0.3"),
-        M=2, K=2, N=len(DEFAULT_LENGTHS), steps=10)
-    assert not condition_is_ready(
-        tmp_path / "missing", ref, M=2, K=2,
-        N=len(DEFAULT_LENGTHS), steps=10)
-
-
-def test_run_study_conditions_reuses_and_forces(tmp_path: Path) -> None:
-    root = tmp_path / "study"
-    manifest = _make_manifest(root, n_members=2)
-    _make_study_condition(root, "sde_tau0.01", "sde", 0.01, seed=1)
-    calls: list[tuple[str, str, float]] = []
-
-    def stub(_manifest, run_dir, sampler, tau, _params):
-        calls.append((Path(run_dir).name, sampler, tau))
-        _make_study_condition(
-            root, Path(run_dir).name, sampler, tau, seed=7)
-        assert _manifest is not None
-
-    out_dir = tmp_path / "out"
-    doc = run_study_conditions(
-        manifest=manifest,
-        study_root=root,
-        out_dir=out_dir,
-        conditions=["sde:0.01", "sde:0.1"],
-        num_samples=2,
-        max_proteins=len(DEFAULT_LENGTHS),
-        steps=10,
-        seed=42,
-        execute=stub,
-    )
-    assert calls == [("sde_tau0.1", "sde", 0.1)]
-    assert [c["status"] for c in doc["conditions"]] == ["reused", "ran"]
-    assert doc["format"] == "foldit-study-report-run-manifest-v1"
-    assert doc["args"]["num_samples"] == 2
-    assert doc["prerequisites"]["n_members"] == 2
-    assert "git_commit" in doc and "args" in doc
-    manifest_path = out_dir / "study_manifest.json"
-    assert manifest_path.is_file()
-    assert json.loads(manifest_path.read_text())["conditions"][0][
-        "status"] == "reused"
-
-    forced = run_study_conditions(
-        manifest=manifest,
-        study_root=root,
-        out_dir=out_dir,
-        conditions=["sde:0.01"],
-        num_samples=2,
-        max_proteins=len(DEFAULT_LENGTHS),
-        steps=10,
-        seed=42,
-        force=True,
-        execute=stub,
-    )
-    assert [c["status"] for c in forced["conditions"]] == ["ran"]
-    assert calls[-1] == ("sde_tau0.01", "sde", 0.01)
-
-
 def _section_ids(html_text: str) -> list[str]:
     return re.findall(r'<section id="([^"]+)">', html_text)
 
@@ -1003,3 +866,48 @@ def test_study_report_is_reproducible(tmp_path: Path) -> None:
             shift_dir=shift_dir,
             baselines_dir=tmp_path / "missing_baselines",
         )
+
+
+def test_study_report_renders_four_tau_mini_grid(tmp_path: Path) -> None:
+    study_root = tmp_path / "tau_sweep_mini"
+    conditions = ["sde:0.01", "sde:0.5", "sde:1", "sde:1.5"]
+    for idx, spec in enumerate(conditions):
+        tau = parse_condition_ref(spec).tau
+        _make_study_condition(
+            study_root, f"sde_tau{tau:g}", "sde", tau, seed=idx + 1)
+    shift_dir = tmp_path / "shift_ladder_k25_tau1.0"
+    _make_shift_fixture(shift_dir)
+    baselines_dir = tmp_path / "baselines_valid_k25_tau1.0"
+    _make_baselines_fixture(baselines_dir)
+    plddt_dir = tmp_path / "plddt_head_m00_tau1.0"
+    out = tmp_path / "report_mini"
+    outputs = build_study_report(
+        study_root=study_root,
+        out_dir=out,
+        conditions=conditions,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+    )
+    text = outputs["report"].read_text(encoding="utf-8")
+    plain = re.sub(r"<[^>]+>", " ", text)
+    assert _section_ids(text) == [
+        "backbone-transfer", "sde-dynamics", "shift-disentanglement",
+        "uq-baselines", "physical-locality",
+    ]
+    assert "4-Row SDE" in plain
+    assert "4 SDE temperatures" in plain
+    assert "4 SDE τ" in plain
+    assert "8-Row SDE" not in plain
+    summary = json.loads(outputs["summary_json"].read_text())
+    assert len(summary["study"]["conditions"]) == 4
+    assert summary["study"]["conditions"] == conditions
+    assert len(summary["conditions"]) == 4
+
+
+def test_study_report_cli_is_report_only() -> None:
+    from foldit.study_report import main as report_main
+
+    with pytest.raises(SystemExit):
+        report_main(["run", "--study-root", "x", "--out", "y"])

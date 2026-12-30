@@ -15,6 +15,7 @@ from foldit.cache import (
 from foldit.data import (
     ProteinFlowMonomerDataset, collate_fn, compute_masks_and_segments,
 )
+from foldit.config import Config, is_eval_split, resolve_split_filters
 from foldit.embedders import EmbedderSpec, ProteinEmbedder
 from foldit.prepare_data import prepare_split
 
@@ -146,3 +147,24 @@ def test_prepare_data_roundtrip(tmp_path):
     ds = ProteinFlowMonomerDataset(cfg, "train")
     assert len(ds) == 1 and ds.get_length(0) == 40
     assert ds[0]["coords"].shape == (40, 3)
+
+
+def test_resolve_split_filters_uses_eval_filters_for_test() -> None:
+    cfg = Config()
+    cfg.data.max_len = 512
+    cfg.data.min_len = 30
+    cfg.data.monomers_only = False
+    cfg.data.val_monomers_only = True
+    cfg.data.val_max_len = 128
+    cfg.data.max_missing_frac = 0.1
+    valid = resolve_split_filters(cfg, "valid")
+    test = resolve_split_filters(cfg, "test")
+    train = resolve_split_filters(cfg, "train")
+    assert valid == test
+    assert test["monomers_only"] is True
+    assert test["max_len"] == 128
+    assert test["min_len"] == 30
+    assert train["monomers_only"] is False
+    assert train["max_len"] == 512
+    assert is_eval_split(cfg, "valid") and is_eval_split(cfg, "test")
+    assert not is_eval_split(cfg, "train")

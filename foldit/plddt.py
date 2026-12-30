@@ -1781,6 +1781,25 @@ def _valid_sequences_for_archives(
     return seqs
 
 
+def _resolve_plddt_archive_paths(archives: Path | str) -> list[Path]:
+    """Resolve pLDDT eval inputs: multi-member, single-model, or direct file."""
+    path = Path(archives)
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        direct = path / "samples.npz"
+        if direct.is_file():
+            return [direct]
+        found = sorted(
+            path.glob("model_*/samples.npz"),
+            key=lambda item: item.parent.name,
+        )
+        if found:
+            return found
+    raise FileNotFoundError(
+        f"No model_*/samples.npz or samples.npz archives under {path}")
+
+
 def evaluate_plddt_heads(
     cfg: Any,
     plddt_root: Path | str,
@@ -1821,12 +1840,7 @@ def evaluate_plddt_heads(
             checkpoint_path = _read_json(manifest_path).get("checkpoint")
     if checkpoint_path is None:
         raise ValueError("checkpoint_path is required")
-    archive_paths = sorted(
-        archives_dir.glob("model_*/samples.npz"),
-        key=lambda p: p.parent.name)
-    if not archive_paths:
-        raise FileNotFoundError(
-            f"No model_*/samples.npz archives under {archives_dir}")
+    archive_paths = _resolve_plddt_archive_paths(archives_dir)
     loaded = [
         load_samples_archive(
             path, cutoff=float(cfg.flow.lddt_cutoff),
@@ -2340,7 +2354,7 @@ def build_plddt_diagnostics(
     out_dir: Path | str,
 ) -> dict[str, Any]:
     """Assemble canonical pLDDT diagnostics JSON + slim reliability arrays."""
-    from .shift_ladder import bootstrap_auroc_ci
+    from .metrics import bootstrap_auroc_ci
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

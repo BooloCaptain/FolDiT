@@ -639,7 +639,11 @@ def main() -> None:
         help="manifest used only to attach member metadata")
     parser.add_argument("--config")
     parser.add_argument("--num-samples", type=int, default=10)
-    parser.add_argument("--max-proteins", type=int, default=8)
+    parser.add_argument(
+        "--max-proteins", type=int, default=None,
+        help=("protein cap (default: 8 with no --split; config "
+              "evaluation.max_proteins on valid; all filtered proteins "
+              "on other splits)"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("runs/ensemble"))
     parser.add_argument("--cutoff", type=float, default=15.0)
@@ -652,6 +656,9 @@ def main() -> None:
         "--report-only", action="store_true",
         help="analyze existing archives into --out without evaluating")
     args = parser.parse_args()
+    if args.max_proteins is None and args.split is None:
+        # Preserve the historical no-flag ensemble CLI default on valid.
+        args.max_proteins = 8
     if args.checkpoints and args.archives:
         parser.error("--checkpoints and --archives are mutually exclusive")
     if not (args.checkpoints or args.archives or args.manifest):
@@ -691,7 +698,10 @@ def main() -> None:
     for path in paths:
         if not path.is_file():
             parser.error(f"Missing file: {path}")
-    if args.checkpoints and (args.num_samples < 2 or args.max_proteins < 1):
+    if args.checkpoints and (
+        args.num_samples < 2
+        or (args.max_proteins is not None and args.max_proteins < 1)
+    ):
         parser.error("Need at least two samples per model and one protein")
     source_paths = args.archives or run_checkpoints(args)
     analyze(

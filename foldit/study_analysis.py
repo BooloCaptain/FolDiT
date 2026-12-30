@@ -1,14 +1,15 @@
-"""Pure-compute analysis for the SDE temperature study (JSON/CSV/NPZ only).
+"""Pure-compute analysis and runner for the SDE temperature study.
 
 This module belongs to the compute layer: it never imports Plotly or any
 HTML helper.  It loads completed per-condition ``ensemble_summary.json``
 and ``calibration_report/calibration_summary.json`` artifacts, derives the
-metrics used by the paper tables/figures, and optionally runs the
-resumable condition-evaluation runner.
+metrics used by the paper tables/figures, and owns ``python -m
+foldit.study_analysis run`` for resumable condition execution.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import math
 import os
@@ -772,6 +773,19 @@ def execute_condition(
     subprocess.run(cal_cmd, check=True, cwd=str(repo_root), env=env)
 
 
+def conditions_for_taus(taus: Sequence[float]) -> list[str]:
+    """Build canonical ``sde:<tau>`` condition specs from temperatures."""
+    cleaned: list[str] = []
+    for tau in taus:
+        value = float(tau)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"Invalid SDE temperature: {tau}")
+        cleaned.append(f"sde:{value:g}")
+    if not cleaned:
+        raise ValueError("Provide at least one SDE temperature")
+    return cleaned
+
+
 def run_study_conditions(
     *,
     manifest: Path | str | None,
@@ -868,3 +882,57 @@ def run_study_conditions(
     write_json(manifest_path, manifest_doc)
     print(f"[STUDY:run] wrote {manifest_path}")
     return manifest_doc
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run_p = sub.add_parser(
+        "run", help="Execute or reuse SDE temperature conditions")
+    run_p.add_argument("--manifest", type=Path, required=True)
+    run_p.add_argument("--study-root", type=Path, required=True)
+    run_p.add_argument("--out-dir", type=Path, default=None)
+    run_p.add_argument("--split", default="valid")
+    run_p.add_argument(
+        "--taus", type=float, nargs="+",
+        default=list(SDE_TEMPERATURES))
+    run_p.add_argument("--num-samples", type=int, default=25)
+    run_p.add_argument("--max-proteins", type=int, default=None)
+    run_p.add_argument("--steps", type=int, default=200)
+    run_p.add_argument("--seed", type=int, default=42)
+    run_p.add_argument("--cutoff", type=float, default=15.0)
+    run_p.add_argument("--n-boot", type=int, default=500)
+    run_p.add_argument("--m-ablation", type=int, default=10)
+    run_p.add_argument("--force", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _build_parser().parse_args(
+        list(argv) if argv is not None else None)
+    conditions = conditions_for_taus(args.taus)
+    out_dir = Path(args.out_dir) if args.out_dir is not None else args.study_root
+    run_study_conditions(
+        manifest=args.manifest,
+        study_root=args.study_root,
+        out_dir=out_dir,
+        conditions=conditions,
+        num_samples=args.num_samples,
+        max_proteins=args.max_proteins,
+        steps=args.steps,
+        split=args.split,
+        seed=args.seed,
+        cutoff=args.cutoff,
+        n_boot=args.n_boot,
+        m_ablation=args.m_ablation,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()

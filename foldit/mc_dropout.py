@@ -250,12 +250,13 @@ def run_mc_dropout_eval(
     steps: int = 200,
     seed: int = 42,
     base_mask_seed: int = 42,
-    max_proteins: int | None = 174,
+    max_proteins: int | None = None,
     batch_size: int = 8,
     device: torch.device | None = None,
 ) -> list[Path]:
     """Evaluate ``M`` locked-mask virtual members x ``K`` draws on ``split``."""
     from .cache import cache_pool_name, open_cache_reader
+    from .config import resolve_split_filters
     from .data import ProteinFlowMonomerDataset, collate_fn
     from .evaluate import _protein_metrics, load_model_from_checkpoint
     from .flow import sample
@@ -270,10 +271,13 @@ def run_mc_dropout_eval(
     reader = open_cache_reader(
         cfg.cache.dir, cache_pool_name(cfg, split), drop_pages=False)
     ds = ProteinFlowMonomerDataset(cfg, split, cache_reader=reader)
+    if max_proteins is None and split == cfg.data.val_split:
+        max_proteins = 174
     if max_proteins is not None:
         ds.records = ds.records[:int(max_proteins)]
     n_proteins = len(ds)
-    fixed_len = getattr(cfg.data, "val_max_len", None)
+    filters = resolve_split_filters(cfg, split)
+    fixed_len = filters.get("max_len")
     if fixed_len is None or int(fixed_len) <= 0:
         fixed_len = max(
             (ds.get_length(i) for i in range(n_proteins)), default=0)
@@ -401,7 +405,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--base-mask-seed", type=int, default=42)
-    parser.add_argument("--max-proteins", type=int, default=174)
+    parser.add_argument(
+        "--max-proteins", type=int, default=None,
+        help="protein cap (default: 174 on valid, all others on other splits)")
     parser.add_argument("--batch-size", type=int, default=8)
     return parser
 

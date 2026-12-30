@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -32,6 +33,15 @@ from .metrics import (
 )
 from .model import MiniSimpleFoldDiT
 from .train import EMA, attach_cache, strip_orig_mod
+
+
+def _seed_everything(seed: int) -> None:
+    """Seed Python, NumPy and Torch RNGs for reproducible sampling."""
+    random.seed(int(seed))
+    np.random.seed(int(seed))
+    torch.manual_seed(int(seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(seed))
 
 
 def load_model_from_checkpoint(cfg: Config, checkpoint_path: str,
@@ -190,6 +200,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
                 else cfg.flow.eval_sample_steps)
     eta_value = float(cfg.flow.sde_eta if eta is None else eta)
     split = split or cfg.evaluation.split or cfg.data.val_split
+    if seed is not None:
+        _seed_everything(int(seed))
     ckpt_path = checkpoint_path or cfg.evaluation.checkpoint_path or str(
         Path(cfg.training.output_dir) / "best.pt")
     cutoff = float(cfg.flow.lddt_cutoff)
@@ -197,14 +209,14 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
     model = load_model_from_checkpoint(cfg, ckpt_path, device)
     ds = ProteinFlowMonomerDataset(cfg, split)
     ds = attach_cache(ds, cfg, split)
-    if max_proteins is None:
+    if max_proteins is None and split == cfg.data.val_split:
         max_proteins = cfg.evaluation.max_proteins
     if max_proteins is not None:
         ds.records = ds.records[:int(max_proteins)]
     tag = f"{sampler}_tau{tau:g}" if sampler == "sde" else sampler
     out_dir = Path(output_dir or cfg.evaluation.output_dir or
                    str(Path(cfg.training.output_dir) /
-                       f"eval_{tag}_S{steps}_M{K}"))
+                       f"eval_{split}_{tag}_S{steps}_M{K}"))
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"[EVAL] split={split}, {len(ds)} proteins x K={K}, "
           f"sampler={sampler}, tau={tau:g}, steps={steps} -> {out_dir}")

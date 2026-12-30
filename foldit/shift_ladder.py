@@ -42,6 +42,7 @@ import gzip
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -55,6 +56,7 @@ import numpy as np
 
 from .metrics import (
     auroc,
+    bootstrap_auroc_ci,
     calculate_tm_score,
     kabsch_align,
     pairwise_tm,
@@ -536,11 +538,15 @@ def stratified_train_subset(
     seed: int = LADDER_SEED,
     exclude_ids: set[tuple[str, str]] | None = None,
     is_present: Callable[[Mapping[str, Any]], bool] | None = None,
+    total: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample train monomers matching the valid exact length distribution."""
+    """Sample train monomers matching the valid length distribution."""
     exclude: set[tuple[str, str]] = set(exclude_ids or ())
     valid = [dict(r) for r in valid_records
              if _record_passes_monomer_filter(r)]
+    target = len(valid) if total is None else int(total)
+    if target <= 0:
+        return []
     for rec in valid:
         exclude.add((str(rec["file"]), str(rec.get("chain", ""))))
     by_length: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
@@ -553,7 +559,14 @@ def stratified_train_subset(
         if is_present is not None and not is_present(rec):
             continue
         by_length[int(rec["length"])].append(rec)
-    wanted = Counter(int(r["length"]) for r in valid)
+    valid_counts = Counter(int(r["length"]) for r in valid)
+    if target == len(valid):
+        wanted = valid_counts
+    else:
+        quotas = allocate_quotas(valid_counts, target)
+        wanted = Counter({
+            int(k): int(v) for k, v in quotas.items() if int(v) > 0
+        })
     rng = np.random.default_rng(int(seed))
     selected: list[dict[str, Any]] = []
     used: set[tuple[str, str]] = set()
@@ -592,10 +605,10 @@ def stratified_train_subset(
     selected.sort(
         key=lambda r: (
             int(r["length"]), str(r["file"]), str(r.get("chain", ""))))
-    if len(selected) != len(valid):
+    if len(selected) != target:
         raise ValueError(
             f"Stratified subset produced {len(selected)} records, "
-            f"expected {len(valid)}")
+            f"expected {target}")
     return selected
 
 
@@ -1715,6 +1728,135 @@ def _spec_from_parsed_npz(path: Path) -> ProteinSpec:
         )
 
 
+def _id_run_name(id_size: int) -> str:
+    return f"id_train_{int(id_size)}"
+
+
+def _id_subset_filename(id_size: int) -> str:
+    return f"id_subset_{int(id_size)}.json"
+
+
+def _resolved_id_size(out_root: Path) -> int:
+    manifest_path = Path(out_root) / "shift_manifest.json"
+    if manifest_path.is_file():
+        try:
+            params = _read_json(manifest_path).get("params") or {}
+            value = params.get("id_size")
+            if value is not None:
+                return int(value)
+        except (OSError, ValueError, TypeError):
+            pass
+    for pattern, source in (
+        ("id_subset_*.json", "stem"),
+        ("id_train_*", "name"),
+    ):
+        for path in sorted(Path(out_root).glob(pattern)):
+            text = path.stem if source == "stem" else path.name
+            suffix = text.rsplit("_", 1)[-1]
+            if suffix.isdigit():
+                return int(suffix)
+    return ID_SUBSET_SIZE
+
+
+def _expected_id_n(out_root: Path, id_size: int) -> int | None:
+    path = Path(out_root) / _id_subset_filename(id_size)
+    candidates = [path] if path.is_file() else sorted(
+        Path(out_root).glob("id_subset_*.json"))
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            value = int(_read_json(candidate).get("n") or 0)
+        except (OSError, ValueError, TypeError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _valid_ref_n(valid_ref: Path) -> int | None:
+    ens_path = Path(valid_ref) / "ensemble_summary.json"
+    if ens_path.is_file():
+        try:
+            value = int(_read_json(ens_path).get("N") or 0)
+        except (OSError, ValueError, TypeError):
+            value = 0
+        if value > 0:
+            return value
+    samples = Path(valid_ref) / "model_00" / "samples.npz"
+    if samples.is_file():
+        with np.load(samples, allow_pickle=False) as data:
+            if "ids" in data:
+                return int(np.asarray(data["ids"]).shape[0])
+    return None
+
+
+def _expected_shuffled_n(out_root: Path) -> int | None:
+    path = Path(out_root) / "shuffled_50.json"
+    if not path.is_file():
+        return None
+    doc = _read_json(path)
+    records = doc.get("records") or []
+    value = int(doc.get("n") or len(records) or 0)
+    return value if value > 0 else None
+
+
+def _import_frozen_cohorts(
+    source: Path | str,
+    out_root: Path | str,
+    *,
+    id_size: int,
+    stages: Sequence[str],
+) -> None:
+    source = Path(source)
+    out_root = Path(out_root)
+    if not source.is_dir():
+        raise FileNotFoundError(f"Frozen cohort directory not found: {source}")
+    if source.resolve() == out_root.resolve():
+        return
+
+    def _copy(src: Path, dst: Path) -> None:
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    if "denovo" in stages:
+        manifest = source / "denovo_manifest.json"
+        if not manifest.is_file():
+            raise FileNotFoundError(
+                f"Missing frozen de novo manifest: {manifest}")
+        _copy(manifest, out_root / "denovo_manifest.json")
+        _copy(
+            source / "denovo_candidates.json",
+            out_root / "denovo_candidates.json")
+        for sub in ("denovo_parsed", "denovo_pdbs"):
+            src_dir = source / sub
+            if not src_dir.is_dir():
+                continue
+            dst_dir = out_root / sub
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for item in sorted(src_dir.iterdir()):
+                if item.is_file():
+                    shutil.copy2(item, dst_dir / item.name)
+    if "shuffled" in stages:
+        _copy(
+            source / "shuffled_50.json", out_root / "shuffled_50.json")
+    if "sumo" in stages:
+        src_sumo = source / "sumo1_nmr"
+        if not (src_sumo / "nmr_models.npz").is_file() or not (
+            src_sumo / "sumo1_manifest.json"
+        ).is_file():
+            raise FileNotFoundError(
+                f"Missing frozen SUMO-1 inputs under {src_sumo}")
+        for name in (
+            "1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz",
+        ):
+            _copy(src_sumo / name, out_root / "sumo1_nmr" / name)
+    _copy(
+        source / _id_subset_filename(id_size),
+        out_root / _id_subset_filename(id_size))
+
+
 def _prepare_id_subset(
     *,
     cfg: Any,
@@ -1725,18 +1867,20 @@ def _prepare_id_subset(
     valid_meta: Mapping[str, Any],
     seed: int,
     force: bool,
+    id_size: int = ID_SUBSET_SIZE,
 ) -> list[ProteinSpec]:
     from .cache import DedupESMCacheReader, cache_pool_name, sequence_checksum
 
+    del force  # deterministic rebuild unless the caller forces evaluation
     train_records = train_meta["records"]
     valid_records = [
         r for r in valid_meta["records"]
         if _record_passes_monomer_filter(r)
     ]
-    if len(valid_records) != ID_SUBSET_SIZE:
+    id_size = int(id_size)
+    if id_size > len(valid_records):
         raise ValueError(
-            f"Expected {ID_SUBSET_SIZE} valid monomers, got "
-            f"{len(valid_records)}")
+            f"id_size {id_size} exceeds {len(valid_records)} valid monomers")
     train_pool = cache_pool_name(cfg, "train")
     reader = DedupESMCacheReader(
         str(esm_cache_dir), train_pool, drop_pages=False)
@@ -1746,6 +1890,7 @@ def _prepare_id_subset(
         seed=seed,
         is_present=lambda rec: sequence_checksum(
             str(rec["seq"])) in reader,
+        total=id_size,
     )
     valid_ids = {
         (str(r["file"]), str(r.get("chain", ""))) for r in valid_records
@@ -1758,8 +1903,11 @@ def _prepare_id_subset(
         raise ValueError(f"ID subset overlaps valid IDs: {sorted(overlap)[:3]}")
     valid_len = Counter(int(r["length"]) for r in valid_records)
     sel_len = Counter(int(r["length"]) for r in selected)
-    if valid_len != sel_len:
+    if id_size == len(valid_records) and valid_len != sel_len:
         raise ValueError("ID subset length distribution does not match valid")
+    if len(selected) != id_size:
+        raise ValueError(
+            f"ID subset has {len(selected)} records, expected {id_size}")
     manifest = {
         "format": "foldit-shift-id-subset-v1",
         "created_at": _utcnow(),
@@ -1806,7 +1954,8 @@ def _prepare_id_subset(
             for r in selected
         ],
     }
-    _write_json(out_root / "id_subset_174.json", manifest)
+    manifest["id_size"] = id_size
+    _write_json(out_root / _id_subset_filename(id_size), manifest)
     print(
         f"[SHIFT:ID] selected {len(selected)} train monomers matching "
         f"valid length distribution")
@@ -2318,57 +2467,6 @@ def analyze_sumo(
 # ---------------------------------------------------------------------------
 
 
-def bootstrap_auroc_ci(
-    reference_scores: Sequence[float],
-    other_scores: Sequence[float],
-    *,
-    n_boot: int = LADDER_N_BOOT,
-    seed: int = LADDER_SEED,
-) -> dict[str, Any]:
-    """AUROC for separating ``other`` (label 1) from ``reference`` (label 0).
-
-    Higher scores are interpreted as more likely to be ``other`` (OOD).
-    """
-    ref = _finite_values(reference_scores)
-    oth = _finite_values(other_scores)
-    if not ref.size or not oth.size:
-        return {
-            "auroc": float("nan"), "ci": [float("nan"), float("nan")],
-            "n_reference": int(ref.size), "n_other": int(oth.size),
-        }
-    scores = np.concatenate([ref, oth])
-    labels = np.concatenate([
-        np.zeros(ref.size, dtype=np.float64),
-        np.ones(oth.size, dtype=np.float64),
-    ])
-    point = float(auroc(scores, labels))
-    rng = np.random.default_rng(int(seed))
-    boots: list[float] = []
-    for _ in range(int(n_boot)):
-        sample_ref = rng.choice(ref, size=ref.size, replace=True)
-        sample_oth = rng.choice(oth, size=oth.size, replace=True)
-        val = auroc(
-            np.concatenate([sample_ref, sample_oth]),
-            np.concatenate([
-                np.zeros(sample_ref.size, dtype=np.float64),
-                np.ones(sample_oth.size, dtype=np.float64),
-            ]),
-        )
-        if math.isfinite(float(val)):
-            boots.append(float(val))
-    if boots:
-        lo, hi = np.quantile(np.asarray(boots), [0.025, 0.975])
-        ci = [float(lo), float(hi)]
-    else:
-        ci = [float("nan"), float("nan")]
-    return {
-        "auroc": point,
-        "ci": ci,
-        "n_reference": int(ref.size),
-        "n_other": int(oth.size),
-    }
-
-
 def _pooled_residue_collinearity(run_dir: Path, n_rows: int) -> float:
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
@@ -2523,19 +2621,27 @@ def _verify_rung_params(
     min_n: int | None = None,
     max_n: int | None = None,
     require_truth: bool,
+    expected_m: int | None = None,
+    expected_k: int | None = None,
+    expected_tau: float = LADDER_TAU,
 ) -> None:
     params = profile.get("params") or {}
     n = int(profile.get("n") or 0)
-    if int(params.get("M") or -1) != 10:
+    m_value = int(params.get("M") or -1)
+    if m_value < 2:
         raise ValueError(
-            f"Rung {profile['key']} M={params.get('M')} != 10")
-    if int(params.get("K") or -1) != LADDER_K:
+            f"Rung {profile['key']} M={params.get('M')} < 2")
+    if expected_m is not None and m_value != int(expected_m):
         raise ValueError(
-            f"Rung {profile['key']} K={params.get('K')} != {LADDER_K}")
+            f"Rung {profile['key']} M={m_value} != {expected_m}")
+    k_value = int(params.get("K") or -1)
+    if expected_k is not None and k_value != int(expected_k):
+        raise ValueError(
+            f"Rung {profile['key']} K={params.get('K')} != {expected_k}")
     tau = _flt(params.get("tau"))
-    if not math.isclose(tau, LADDER_TAU, abs_tol=1e-9):
+    if not math.isclose(tau, float(expected_tau), abs_tol=1e-9):
         raise ValueError(
-            f"Rung {profile['key']} tau={tau} != {LADDER_TAU}")
+            f"Rung {profile['key']} tau={tau} != {expected_tau}")
     if expected_n is not None and n != expected_n:
         raise ValueError(
             f"Rung {profile['key']} N={n} != {expected_n}")
@@ -2556,18 +2662,35 @@ def summarize_shift_ladder(
 ) -> dict[str, Any]:
     """Compute all rung profiles, OOD AUROCs and write summary files."""
     out_root = Path(out_root)
+    manifest_path = out_root / "shift_manifest.json"
+    manifest_doc = _read_json(manifest_path) if manifest_path.is_file() else {}
+    manifest_params = manifest_doc.get("params") or {}
+    id_size = _resolved_id_size(out_root)
     run_dirs: dict[str, Path] = {
-        "id": out_root / "id_train_174",
+        "id": out_root / _id_run_name(id_size),
         "near_ood": Path(valid_ref),
         "denovo": out_root / "denovo_far_ood",
         "shuffled": out_root / "shuffled_controls",
     }
+    expected_m: int | None = (
+        int(manifest_params["M"]) if manifest_params.get("M") is not None
+        else None)
+    expected_k: int | None = (
+        int(manifest_params["K"]) if manifest_params.get("K") is not None
+        else None)
+    expected_tau = _flt(manifest_params.get("tau"), LADDER_TAU)
+    valid_n = _valid_ref_n(Path(valid_ref))
     profiles: dict[str, dict[str, Any]] = {}
     scores: dict[str, dict[str, np.ndarray]] = {}
     rows: dict[str, list[dict[str, str]]] = {}
     for key, label, has_truth in RUNGS:
         profile, score_arrays, ens_rows = _build_rung_profile(
             key, label, run_dirs[key], has_truth=has_truth)
+        rung_params = profile.get("params") or {}
+        if expected_m is None:
+            expected_m = int(rung_params.get("M") or -1)
+        if expected_k is None:
+            expected_k = int(rung_params.get("K") or -1)
         if key == "denovo":
             expected_n = None
             min_n, max_n = DENOVO_MIN_N, DENOVO_MAX_N
@@ -2575,14 +2698,18 @@ def summarize_shift_ladder(
                 dm = _read_json(out_root / "denovo_manifest.json")
                 expected_n = int(dm.get("n") or 0) or None
         elif key == "shuffled":
-            expected_n = SHUFFLED_N
+            expected_n = _expected_shuffled_n(out_root)
+            min_n, max_n = None, None
+        elif key == "near_ood":
+            expected_n = valid_n
             min_n, max_n = None, None
         else:
-            expected_n = ID_SUBSET_SIZE if key == "id" else 174
+            expected_n = _expected_id_n(out_root, id_size)
             min_n, max_n = None, None
         _verify_rung_params(
             profile, expected_n=expected_n, min_n=min_n, max_n=max_n,
-            require_truth=has_truth)
+            require_truth=has_truth, expected_m=expected_m,
+            expected_k=expected_k, expected_tau=expected_tau)
         profiles[key] = profile
         scores[key] = score_arrays
         rows[key] = ens_rows
@@ -2632,13 +2759,31 @@ def summarize_shift_ladder(
                 scores["id"][score_key], subset_scores[score_key],
                 n_boot=n_boot, seed=seed)
         near_subsets[subset_key] = block
+    first_params = (
+        profiles[RUNGS[0][0]].get("params") or {}
+        if profiles else {})
     summary = {
         "format": "foldit-shift-ladder-summary-v1",
         "created_at": _utcnow(),
         "params": {
-            "M": 10, "K": LADDER_K, "steps": LADDER_STEPS,
-            "sampler": "sde", "tau": LADDER_TAU, "eta": LADDER_ETA,
-            "seed": LADDER_SEED, "cutoff": LADDER_CUTOFF,
+            "M": int(expected_m or first_params.get("M") or 0),
+            "K": int(expected_k or first_params.get("K") or 0),
+            "steps": int(
+                first_params.get("steps") or manifest_params.get("steps")
+                or LADDER_STEPS),
+            "sampler": str(
+                first_params.get("sampler")
+                or manifest_params.get("sampler") or "sde"),
+            "tau": _flt(
+                first_params.get("tau"), _flt(
+                    manifest_params.get("tau"), LADDER_TAU)),
+            "eta": _flt(
+                first_params.get("eta"), _flt(
+                    manifest_params.get("eta"), LADDER_ETA)),
+            "seed": int(
+                manifest_params.get("seed") or LADDER_SEED),
+            "cutoff": float(
+                manifest_params.get("cutoff") or LADDER_CUTOFF),
             "n_boot": int(n_boot),
         },
         "valid_reference": str(valid_ref),
@@ -2765,6 +2910,7 @@ def run_shift_ladder(
     valid_ref: Path | str | None = None,
     parsed_dir: Path | str | None = None,
     esm_cache_dir: Path | str | None = None,
+    reuse_cohorts_from: Path | str | None = None,
     stages: Sequence[str] = ("id", "denovo", "shuffled", "sumo"),
     force: bool = False,
     build_report: bool = True,
@@ -2796,10 +2942,13 @@ def run_shift_ladder(
         valid_ref = manifest.parent / "tau_sweep_valid_k25" / "sde_tau1.0"
     valid_ref = Path(valid_ref)
     selected_stages = [str(s) for s in stages]
+    id_size_int = int(id_size)
     M = len(checkpoints)
-    if int(num_samples) != LADDER_K or int(steps) != LADDER_STEPS:
-        pass
     statuses: dict[str, Any] = {}
+    if reuse_cohorts_from is not None:
+        _import_frozen_cohorts(
+            reuse_cohorts_from, out_root, id_size=id_size_int,
+            stages=selected_stages)
     train_meta: dict[str, Any] | None = None
     valid_meta: dict[str, Any] | None = None
     if "id" in selected_stages or "denovo" in selected_stages or (
@@ -2811,22 +2960,23 @@ def run_shift_ladder(
     # ---- Rung 1: ID train subset -------------------------------------
     if "id" in selected_stages:
         assert train_meta is not None and valid_meta is not None
-        run_dir = out_root / "id_train_174"
+        run_dir = out_root / _id_run_name(id_size_int)
         if not force and _run_ready(
-            run_dir, need_calibration=True, expected_n=id_size,
+            run_dir, need_calibration=True, expected_n=id_size_int,
             M=M, K=int(num_samples), tau=float(tau),
         ):
             statuses["id"] = "reused"
-            print("[SHIFT:run] REUSE id_train_174")
+            print(f"[SHIFT:run] REUSE {run_dir.name}")
         else:
             specs = _prepare_id_subset(
                 cfg=cfg, parsed_dir=parsed_root, esm_cache_dir=esm_root,
                 out_root=out_root, train_meta=train_meta,
-                valid_meta=valid_meta, seed=int(seed), force=force)
-            if len(specs) != int(id_size):
+                valid_meta=valid_meta, seed=int(seed), force=force,
+                id_size=id_size_int)
+            if len(specs) != id_size_int:
                 raise RuntimeError(
                     f"ID subset has {len(specs)} chains, expected "
-                    f"{id_size}")
+                    f"{id_size_int}")
             train_pool = cache_pool_name(cfg, "train")
             reader = DedupESMCacheReader(
                 str(esm_root), train_pool, drop_pages=False)
@@ -2849,7 +2999,8 @@ def run_shift_ladder(
         run_dir = out_root / "denovo_far_ood"
         manifest_doc = _construct_denovo_cohort(
             out_root=out_root, parsed_dir=parsed_root, cfg=cfg,
-            target_n=int(denovo_n), force=force)
+            target_n=int(denovo_n),
+            force=(False if reuse_cohorts_from is not None else force))
         n_denovo = int(manifest_doc.get("n") or 0)
         if not force and _run_ready(
             run_dir, need_calibration=True, expected_n=n_denovo,
@@ -2895,7 +3046,7 @@ def run_shift_ladder(
         assert valid_meta is not None
         run_dir = out_root / "shuffled_controls"
         manifest_path = out_root / "shuffled_50.json"
-        if force or not manifest_path.is_file():
+        if (force and reuse_cohorts_from is None) or not manifest_path.is_file():
             valid_records = [
                 r for r in valid_meta["records"]
                 if _record_passes_monomer_filter(r)
@@ -2962,7 +3113,7 @@ def run_shift_ladder(
         assert train_meta is not None and valid_meta is not None
         sumo_manifest = _prepare_sumo_nmr(
             out_root=out_root, parsed_dir=parsed_root, cfg=cfg,
-            force=force)
+            force=(False if reuse_cohorts_from is not None else force))
         seq = str(sumo_manifest["sequence"])
         cache_pool = "sumo1_mono_L30-128_mf0.1"
         cache_dir = out_root / "sumo1_nmr" / "esm_cache"
@@ -3018,9 +3169,12 @@ def run_shift_ladder(
             "M": M, "K": int(num_samples), "steps": int(steps),
             "sampler": "sde", "tau": float(tau), "eta": float(eta),
             "seed": int(seed), "cutoff": LADDER_CUTOFF,
-            "id_size": int(id_size), "denovo_n": int(denovo_n),
+            "id_size": int(id_size_int), "denovo_n": int(denovo_n),
             "shuffled_n": int(shuffled_n),
             "sumo1_taus": [float(t) for t in tau_values],
+            "reuse_cohorts_from": (
+                str(reuse_cohorts_from)
+                if reuse_cohorts_from is not None else None),
         },
         "stages": statuses,
     }
@@ -3074,6 +3228,10 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--parsed-dir", type=Path, default=None)
     run_p.add_argument("--esm-cache-dir", type=Path, default=None)
     run_p.add_argument(
+        "--reuse-cohorts-from", type=Path, default=None,
+        help=("read-only source shift dir for frozen denovo/sumo cohorts "
+              "(skips live RCSB queries)"))
+    run_p.add_argument(
         "--stages", nargs="+",
         default=["id", "denovo", "shuffled", "sumo"],
         choices=["id", "denovo", "shuffled", "sumo"])
@@ -3112,6 +3270,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             valid_ref=args.valid_ref,
             parsed_dir=args.parsed_dir,
             esm_cache_dir=args.esm_cache_dir,
+            reuse_cohorts_from=args.reuse_cohorts_from,
             stages=args.stages,
             force=args.force,
             build_report=not args.no_report,

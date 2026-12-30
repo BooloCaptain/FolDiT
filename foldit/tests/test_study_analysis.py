@@ -7,13 +7,18 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from foldit import study_analysis as sa
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
+    condition_is_ready,
     discover_condition_dirs,
     load_condition,
     parse_condition_ref,
     resolve_condition_dir,
+    run_study_conditions,
+    validate_prerequisites,
 )
 from foldit.uncertainty import decompose_uncertainty
 
@@ -281,3 +286,201 @@ def test_discover_and_load_conditions(tmp_path: Path) -> None:
     assert cond_sde["M"] == 2 and cond_sde["K"] == 4
     cond_full = load_condition(root / "sde_tau1.0")
     assert cond_full["sampler"] == "sde" and cond_full["tau"] == 1.0
+
+
+def _make_manifest(root: Path, n_members: int = 3) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    members = []
+    for i in range(n_members):
+        folder = root / f"member_{i:02d}"
+        folder.mkdir(exist_ok=True)
+        (folder / "best.pt").write_bytes(b"stub")
+        members.append({
+            "dir": folder.name,
+            "index": i,
+            "status": "completed",
+        })
+    path = root / "manifest.json"
+    path.write_text(json.dumps({
+        "format": "foldit-ensemble-manifest-v1",
+        "config_snapshot": "config.yaml",
+        "config_hash": "stub",
+        "members": members,
+    }))
+    return path
+
+
+def _write_run_condition(
+    root: Path,
+    name: str,
+    sampler: str,
+    tau: float,
+    *,
+    m: int = 2,
+    k: int = 2,
+    n: int = 2,
+    steps: int = 10,
+    split: str = "valid",
+) -> Path:
+    run_dir = root / name
+    cal_dir = run_dir / "calibration_report"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "ensemble_summary.json").write_text(json.dumps({
+        "M": m, "K": k, "N": n, "sampler": sampler, "tau": tau,
+        "steps": steps, "split": split,
+    }))
+    (cal_dir / "calibration_summary.json").write_text(json.dumps({
+        "M": m, "K": k, "N": n,
+    }))
+    return run_dir
+
+
+def test_parse_condition_ref_accepts_both_forms() -> None:
+    colon = parse_condition_ref("sde:0.01")
+    underscore = parse_condition_ref("sde_tau0.01")
+    assert colon == underscore
+    assert colon.run_name == "sde_tau0.01"
+    assert colon.condition == "sde:0.01"
+    assert colon.label == "SDE τ = 0.01"
+    assert parse_condition_ref("sde:1.0").tau_label == "1"
+    assert len(sa.STUDY_CONDITIONS) == 8
+    assert all(
+        parse_condition_ref(spec).sampler == "sde"
+        for spec in sa.STUDY_CONDITIONS)
+    with pytest.raises(ValueError):
+        parse_condition_ref("zzz:1.0")
+    with pytest.raises(ValueError):
+        parse_condition_ref("ode:0.0")
+    with pytest.raises(ValueError):
+        parse_condition_ref("sde")
+    with pytest.raises(ValueError):
+        parse_condition_ref("sde:-1")
+
+
+def test_validate_prerequisites(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        validate_prerequisites(tmp_path / "missing.json")
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"format": "wrong"}))
+    with pytest.raises(ValueError):
+        validate_prerequisites(bad)
+    manifest = _make_manifest(tmp_path)
+    info = validate_prerequisites(manifest)
+    assert info["n_members"] == 3
+    assert len(info["checkpoints"]) == 3
+    assert info["config_hash"] == "stub"
+    incomplete = json.loads(manifest.read_text())
+    incomplete["members"][1]["status"] = "running"
+    bad_member = tmp_path / "incomplete.json"
+    bad_member.write_text(json.dumps(incomplete))
+    with pytest.raises(ValueError):
+        validate_prerequisites(bad_member)
+
+
+def test_condition_is_ready_matches_metadata(tmp_path: Path) -> None:
+    root = tmp_path / "study"
+    run_dir = _write_run_condition(root, "sde_tau0.01", "sde", 0.01)
+    ref = parse_condition_ref("sde:0.01")
+    assert condition_is_ready(
+        run_dir, ref, M=2, K=2, N=2, steps=10, split="valid")
+    assert not condition_is_ready(
+        run_dir, ref, M=2, K=3, N=2, steps=10)
+    assert not condition_is_ready(
+        run_dir, ref, M=2, K=2, N=2, steps=20)
+    assert not condition_is_ready(
+        run_dir, parse_condition_ref("sde:0.3"),
+        M=2, K=2, N=2, steps=10)
+    assert not condition_is_ready(
+        run_dir, ref, M=2, K=2, N=2, steps=10, split="test")
+    assert not condition_is_ready(
+        tmp_path / "missing", ref, M=2, K=2, N=2, steps=10)
+
+
+def test_run_study_conditions_reuses_and_forces(tmp_path: Path) -> None:
+    root = tmp_path / "study"
+    manifest = _make_manifest(root, n_members=2)
+    _write_run_condition(root, "sde_tau0.01", "sde", 0.01)
+    calls: list[tuple[str, str, float]] = []
+
+    def stub(_manifest, run_dir, sampler, tau, _params):
+        name = Path(run_dir).name
+        calls.append((name, sampler, tau))
+        _write_run_condition(root, name, sampler, tau, split="valid")
+        assert _manifest is not None
+
+    out_dir = tmp_path / "out"
+    doc = run_study_conditions(
+        manifest=manifest,
+        study_root=root,
+        out_dir=out_dir,
+        conditions=["sde:0.01", "sde:0.1"],
+        num_samples=2,
+        max_proteins=2,
+        steps=10,
+        split="valid",
+        seed=42,
+        execute=stub,
+    )
+    assert calls == [("sde_tau0.1", "sde", 0.1)]
+    assert [c["status"] for c in doc["conditions"]] == ["reused", "ran"]
+    assert doc["format"] == "foldit-study-report-run-manifest-v1"
+    assert doc["args"]["num_samples"] == 2
+    assert doc["args"]["split"] == "valid"
+    assert doc["prerequisites"]["n_members"] == 2
+    assert "git_commit" in doc and "args" in doc
+    manifest_path = out_dir / "study_manifest.json"
+    assert manifest_path.is_file()
+    assert json.loads(manifest_path.read_text())["conditions"][0][
+        "status"] == "reused"
+
+    forced = run_study_conditions(
+        manifest=manifest,
+        study_root=root,
+        out_dir=out_dir,
+        conditions=["sde:0.01"],
+        num_samples=2,
+        max_proteins=2,
+        steps=10,
+        split="valid",
+        seed=42,
+        force=True,
+        execute=stub,
+    )
+    assert [c["status"] for c in forced["conditions"]] == ["ran"]
+    assert calls[-1] == ("sde_tau0.01", "sde", 0.01)
+
+
+def test_conditions_for_taus() -> None:
+    assert sa.conditions_for_taus([0.01, 0.5, 1.0, 1.5]) == [
+        "sde:0.01", "sde:0.5", "sde:1", "sde:1.5"]
+    with pytest.raises(ValueError):
+        sa.conditions_for_taus([])
+    with pytest.raises(ValueError):
+        sa.conditions_for_taus([-1.0])
+
+
+def test_study_analysis_run_cli_forwards_taus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return {"format": "stub"}
+
+    monkeypatch.setattr(sa, "run_study_conditions", fake_run)
+    manifest = tmp_path / "manifest.json"
+    study_root = tmp_path / "study"
+    sa.main([
+        "run", "--manifest", str(manifest),
+        "--study-root", str(study_root),
+        "--taus", "0.01", "0.5", "1.0", "1.5",
+        "--num-samples", "4", "--max-proteins", "12",
+    ])
+    assert seen["conditions"] == [
+        "sde:0.01", "sde:0.5", "sde:1", "sde:1.5"]
+    assert seen["split"] == "valid"
+    assert seen["num_samples"] == 4
+    assert seen["max_proteins"] == 12
+    assert seen["manifest"] == manifest
+    assert seen["study_root"] == study_root

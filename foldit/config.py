@@ -149,12 +149,23 @@ class Config:
                 "model.n_enc_layers and model.n_dec_layers must be > 0")
 
 
+def is_eval_split(cfg: Config, split: str) -> bool:
+    """True for the held-out evaluation splits (``val_split``, ``test``)."""
+    d = cfg.data
+    test_split = str(getattr(d, "test_split", "test") or "test")
+    return split in {str(d.val_split), "test", test_split}
+
+
 def resolve_split_filters(cfg: Config, split: str) -> Dict[str, Any]:
-    """Effective dataset filters for ``split`` (shared by data + cache)."""
+    """Effective dataset filters for ``split`` (shared by data + cache).
+
+    Held-out evaluation splits (``val_split`` and ``test_split``) share the
+    monomer evaluation filters; ``train`` keeps the training filters.
+    """
     d = cfg.data
     max_len = int(d.max_len)
     monomers_only = bool(d.monomers_only)
-    if split == d.val_split:
+    if is_eval_split(cfg, split):
         if d.val_monomers_only is not None:
             monomers_only = bool(d.val_monomers_only)
         if d.val_max_len is not None:

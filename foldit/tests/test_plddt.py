@@ -27,6 +27,7 @@ from foldit.plddt import (
     _apply_ndim_rope,
     _lr_for_step,
     _rollout_batch_data,
+    _resolve_plddt_archive_paths,
     build_plddt_diagnostics,
     calibration_stats,
     evaluate_rollout_set,
@@ -462,3 +463,22 @@ def test_build_plddt_diagnostics_writes_canonical_summary(
         assert set(arrays.files) == set(DIAG_RELIABILITY_ARRAYS)
         assert arrays["id_internal_val_mask"].tolist() == [
             True, True, False, False]
+
+
+def test_resolve_plddt_archive_paths_supports_single_and_direct(
+    tmp_path: Path,
+) -> None:
+    multi = tmp_path / "ensemble"
+    (multi / "model_00").mkdir(parents=True)
+    (multi / "model_01").mkdir(parents=True)
+    (multi / "model_00" / "samples.npz").write_bytes(b"a")
+    (multi / "model_01" / "samples.npz").write_bytes(b"b")
+    found = _resolve_plddt_archive_paths(multi)
+    assert [path.parent.name for path in found] == ["model_00", "model_01"]
+
+    single = tmp_path / "single_model_k250"
+    single.mkdir()
+    direct = single / "samples.npz"
+    direct.write_bytes(b"c")
+    assert _resolve_plddt_archive_paths(single) == [direct]
+    assert _resolve_plddt_archive_paths(direct) == [direct]

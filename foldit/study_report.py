@@ -1,12 +1,13 @@
 """Condensed five-section SSY317 paper report (pure CPU presentation layer).
 
 ``report`` mode regenerates ``study_report.html`` and
-``study_summary.json`` / ``study_summary.csv`` from the completed
-per-condition artifacts (zero GPU work).  ``run`` mode delegates condition
-execution to :mod:`foldit.study_analysis` and then builds the report.
+``study_summary.json`` / ``study_summary.csv`` from completed per-condition
+artifacts (zero GPU work).  Sweep execution lives in
+``python -m foldit.study_analysis run``; this module is strictly read-only.
 
-Only the eight SDE temperatures are rendered.  Artifacts are read
-split-agnostically from the configured study root.
+Only the SDE temperatures requested via ``--conditions`` are rendered; the
+legacy ODE condition is ignored.  Artifacts are read split-agnostically
+from the configured study root.
 """
 
 from __future__ import annotations
@@ -41,7 +42,6 @@ from .study_analysis import (
     ConditionAnalysis,
     load_study_conditions,
     parse_condition_ref,
-    run_study_conditions,
 )
 from .utils import get_path, number, read_json, write_json
 
@@ -372,8 +372,19 @@ def _sde_composite_figure(
     from plotly.subplots import make_subplots
 
     taus = [a.ref.tau for a in analyses]
-    tick_vals = [0.01, 0.1, 0.3, 1.0, 3.0]
-    tick_text = ["0.01", "0.1", "0.3", "1", "3"]
+    tau_lo, tau_hi = min(taus), max(taus)
+    base_ticks = (
+        (0.01, "0.01"), (0.1, "0.1"), (0.3, "0.3"),
+        (1.0, "1"), (3.0, "3"),
+    )
+    in_range = [
+        (value, text) for value, text in base_ticks
+        if tau_lo / 1.6 <= value <= tau_hi * 1.6
+    ]
+    if not in_range:
+        in_range = [(tau, _tau_text(tau)) for tau in sorted(set(taus))]
+    tick_vals = [value for value, _text in in_range]
+    tick_text = [text for _value, text in in_range]
     fig = make_subplots(
         rows=2, cols=2, horizontal_spacing=0.10,
         vertical_spacing=0.20,
@@ -584,8 +595,9 @@ def _sde_summary_table(
         a.ranking.get("protein_spearman_vs_tm") for a in flat])
     auroc_flat = _mean([
         a.ranking.get("auroc_protein_tm50") for a in flat])
+    tau_min = _tau_text(min(a.ref.tau for a in analyses))
     return render_summary_table(
-        "Table 2 — Compact 8-Row SDE τ-Sweep Reference",
+        f"Table 2 — Compact {len(analyses)}-Row SDE τ-Sweep Reference",
         [
             "τ", "TM Medoid", "Hard lDDT-Cα", "Global Ale (Å²)",
             "Global Epi (Å²)", "Collinearity ρ (pooled res)",
@@ -601,7 +613,7 @@ def _sde_summary_table(
             f"coverage. Five-fold CV-calibrated NLL at τ* = "
             f"{_tau_text(locked_tau)} is {fmt(cal_nll, 3)}. Across-protein "
             f"ρ ≈ {fmt(rho_flat, 2)} / AUROC ≈ {fmt(auroc_flat, 2)} are "
-            "flat across τ ∈ [0.01, 1.0]."),
+            f"flat across τ ∈ [{tau_min}, {_tau_text(locked_tau)}]."),
         highlight_rows=highlight,
     )
 
@@ -613,7 +625,8 @@ def _build_section_two(
     table = _sde_summary_table(analyses, locked_tau, split)
     return render_section(
         "sde-dynamics",
-        f"2 · SDE Temperature Dynamics ({split}, 8 SDE temperatures)",
+        f"2 · SDE Temperature Dynamics "
+        f"({split}, {len(analyses)} SDE temperatures)",
         figure_card(
             figure, div_id="fig-sde-composite",
             note=(
@@ -1806,7 +1819,7 @@ def build_study_report(
     subtitle = (
         f"M={scope.M} · K={scope.K} · N={scope.N} · "
         f"S={scope.meta.get('steps')} · split={scope.meta.get('split')} · "
-        f"8 SDE τ · locked τ*={_tau_text(locked_tau)}"
+        f"{len(analyses)} SDE τ · locked τ*={_tau_text(locked_tau)}"
     )
     js_src = resolve_plotlyjs(out_dir_path, plotly_js, depth=0)
     nav = [
@@ -1917,21 +1930,6 @@ def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-
-    run_p = sub.add_parser(
-        "run", help="Execute or reuse SDE conditions, then build report")
-    _add_report_arguments(run_p)
-    run_p.add_argument("--manifest", type=Path, required=True)
-    run_p.add_argument("--num-samples", type=int, default=25)
-    run_p.add_argument("--max-proteins", type=int, default=None)
-    run_p.add_argument("--split", default=None)
-    run_p.add_argument("--steps", type=int, default=200)
-    run_p.add_argument("--seed", type=int, default=42)
-    run_p.add_argument("--cutoff", type=float, default=15.0)
-    run_p.add_argument("--n-boot", type=int, default=500)
-    run_p.add_argument("--m-ablation", type=int, default=10)
-    run_p.add_argument("--force", action="store_true")
-
     report_p = sub.add_parser(
         "report", help="Regenerate the report on CPU from completed artifacts")
     _add_report_arguments(report_p)
@@ -1941,23 +1939,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command == "run":
-        refs = _parse_refs(args.conditions)
-        run_study_conditions(
-            manifest=args.manifest,
-            study_root=args.study_root,
-            out_dir=args.out,
-            conditions=[ref.condition for ref in refs],
-            num_samples=args.num_samples,
-            max_proteins=args.max_proteins,
-            split=args.split,
-            steps=args.steps,
-            seed=args.seed,
-            cutoff=args.cutoff,
-            n_boot=args.n_boot,
-            m_ablation=args.m_ablation,
-            force=args.force,
-        )
+    if args.command != "report":
+        parser.error(f"Unknown command: {args.command}")
     outputs = build_study_report(
         study_root=args.study_root,
         out_dir=args.out,
