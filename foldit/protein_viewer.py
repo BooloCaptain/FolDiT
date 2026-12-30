@@ -47,19 +47,6 @@ METHOD_LABELS = {
     "mc_dropout": "Locked-Mask MC Dropout",
     "nmr": "NMR Bundle",
 }
-METHOD_COLORS = {
-    "deep_ensemble": "#2b6cb0",
-    "single_model": "#c0392b",
-    "mc_dropout": "#dd6b20",
-    "nmr": "#718096",
-}
-METHOD_DARK = {
-    "deep_ensemble": "#1a4f8f",
-    "single_model": "#8e2a1f",
-    "mc_dropout": "#a85a1a",
-    "nmr": "#4a5568",
-}
-
 MAX_SAMPLE_BACKBONES = 22
 CUTOFF = 15.0
 
@@ -121,6 +108,7 @@ class CaseData:
     plddt_summary: dict[str, Any] = field(default_factory=dict)
     nmr_local_var: np.ndarray | None = None
     nmr_rmsf: np.ndarray | None = None
+    nmr_models: int | None = None
     rigid_core_mask: np.ndarray | None = None
     flexible_mask: np.ndarray | None = None
     split: str | None = None
@@ -441,9 +429,19 @@ def _load_nmr(
         global_ale=float("nan"),
         epi_share_pct=float("nan"),
     )
+    global_var = float("nan")
+    if models.shape[0] > 1:
+        distances = np.linalg.norm(
+            models[:, :, None, :] - models[:, None, :, :], axis=-1)
+        within = distances.var(axis=0, ddof=1)
+        upper = np.triu_indices(models.shape[1], k=1)
+        if upper[0].size:
+            global_var = float(np.nanmean(within[upper]))
     extra = {
         "nmr_local_var": nmr_var,
         "nmr_rmsf": np.asarray(rmsf, dtype=np.float64),
+        "nmr_global_var": global_var,
+        "nmr_local_var_mean": float(np.nanmean(nmr_var)),
         "rigid_core_mask": np.asarray(core_mask, dtype=bool),
         "flexible_mask": np.asarray(flex_mask, dtype=bool),
         "n_models": int(models.shape[0]),
@@ -604,9 +602,15 @@ def load_case_data(
     views: dict[str, MethodView] = {}
     nmr_var: np.ndarray | None = None
     nmr_rmsf: np.ndarray | None = None
+    nmr_global_var = float("nan")
+    nmr_local_var_mean = float("nan")
     if nmr_extra is not None:
         nmr_var = np.asarray(nmr_extra["nmr_local_var"], dtype=np.float64)
         nmr_rmsf = np.asarray(nmr_extra["nmr_rmsf"], dtype=np.float64)
+        nmr_global_var = float(
+            nmr_extra.get("nmr_global_var", float("nan")))
+        nmr_local_var_mean = float(
+            nmr_extra.get("nmr_local_var_mean", float("nan")))
     for key in METHOD_ORDER:
         raw = raw_methods.get(key)
         if raw is None:
@@ -664,17 +668,36 @@ def load_case_data(
                 else raw.local_ale
             )
             within_rho = _safe_spearman(predictor, nmr_var)
+        within_rho_ale = float("nan")
+        within_rho_epi = float("nan")
+        if nmr_var is not None:
+            if (raw.local_ale is not None
+                    and raw.local_ale.size == nmr_var.size):
+                within_rho_ale = _safe_spearman(
+                    raw.local_ale, nmr_var)
+            if (raw.local_epi is not None
+                    and raw.local_epi.size == nmr_var.size):
+                within_rho_epi = _safe_spearman(
+                    raw.local_epi, nmr_var)
+        global_ale_value = raw.global_ale
+        local_ale_value = local_ale_mean
+        if key == "nmr" and nmr_extra is not None:
+            global_ale_value = nmr_global_var
+            local_ale_value = nmr_local_var_mean
+            tm_medoid = float("nan")
         summary = {
             "tm_mean": tm_mean,
             "tm_medoid": tm_medoid,
             "tm_oracle": tm_oracle,
             "hard_lddt": hard_lddt,
             "global_epi": raw.global_epi,
-            "global_ale": raw.global_ale,
+            "global_ale": global_ale_value,
             "epi_share_pct": raw.epi_share_pct,
             "local_epi": local_epi_mean,
-            "local_ale": local_ale_mean,
+            "local_ale": local_ale_value,
             "within_rho": within_rho,
+            "within_rho_ale": within_rho_ale,
+            "within_rho_epi": within_rho_epi,
         }
         views[key] = MethodView(
             key=key,
@@ -708,6 +731,9 @@ def load_case_data(
             if pred is None:
                 continue
             unc = 1.0 - np.asarray(pred, dtype=np.float64)
+            if nmr_var is not None and unc.size == nmr_var.size:
+                plddt_summary[f"{head}_rho_nmr"] = _safe_spearman(
+                    unc, nmr_var)
             plddt_summary[f"{head}_mean"] = plddt_raw.get(f"{head}_mean")
             plddt_summary[f"{head}_rho"] = _safe_spearman(
                 unc, primary_true_error)
@@ -729,6 +755,9 @@ def load_case_data(
         plddt_summary=plddt_summary,
         nmr_local_var=nmr_var,
         nmr_rmsf=nmr_rmsf,
+        nmr_models=(
+            int(raw_methods["nmr"].all_draws.shape[0])
+            if "nmr" in raw_methods else None),
         rigid_core_mask=(
             np.asarray(nmr_extra["rigid_core_mask"], dtype=bool)
             if nmr_extra is not None else None),
@@ -803,10 +832,13 @@ def _color_profile(
             and case.nmr_local_var.size == view.medoid.shape[0]
         ):
             values = case.nmr_local_var
+            cmin = 0.0
     elif key == "local_epistemic":
         values = view.local_epi
+        cmin = 0.0
     elif key == "local_aleatoric":
         values = view.local_ale
+        cmin = 0.0
     elif key == "epi_share":
         values = view.epi_share
         cmin, cmax = 0.0, 100.0
@@ -841,6 +873,86 @@ def _color_profile(
     return np.asarray(values, dtype=np.float64), title, cmin, cmax
 
 
+def _color_colorscale(key: str) -> str:
+    """Return the old-report colorscale convention for a color key."""
+    if key in {"nmr_local_var", "local_epistemic", "local_aleatoric"}:
+        return "Magma"
+    return "RdYlBu_r"
+
+
+def _scaled_marker_sizes(
+    values: np.ndarray,
+    cmin: float,
+    cmax: float,
+    *,
+    base: float = 5.0,
+    span: float = 16.0,
+) -> np.ndarray:
+    """Map finite metric values onto visible 3D marker sizes."""
+    arr = np.asarray(values, dtype=np.float64)
+    span_value = float(cmax) - float(cmin)
+    if not np.isfinite(span_value) or span_value <= 0:
+        span_value = 1.0
+    norm = np.where(
+        np.isfinite(arr), (arr - float(cmin)) / span_value, 0.0)
+    norm = np.clip(norm, 0.0, 1.0)
+    return base + span * norm
+
+
+def _gradient_chain_trace(
+    go: Any,
+    coords: np.ndarray,
+    residue_indices: np.ndarray,
+    *,
+    cmin: float,
+    cmax: float,
+    opacity: float,
+    width: float,
+    marker_size: float,
+    show_colorbar: bool,
+    show_markers: bool = True,
+    marker_line: dict[str, Any] | None = None,
+    name: str = "",
+    showlegend: bool = False,
+) -> Any:
+    """Build an N→C gradient Scatter3d trace."""
+    idx = np.asarray(residue_indices, dtype=np.float64)
+    line = dict(
+        color=idx, colorscale="Viridis", cmin=cmin, cmax=cmax,
+        width=width)
+    marker: dict[str, Any] = {
+        "size": marker_size,
+        "color": idx,
+        "colorscale": "Viridis",
+        "cmin": cmin,
+        "cmax": cmax,
+        "showscale": show_colorbar,
+    }
+    if marker_line is not None:
+        marker["line"] = marker_line
+    if show_colorbar:
+        marker["colorbar"] = dict(
+            title=dict(text="Residue index (N → C)", side="top"),
+            orientation="h", x=0.5, xanchor="center", y=-0.05,
+            yanchor="top", len=0.45, thickness=12,
+            thicknessmode="pixels")
+    trace_kwargs: dict[str, Any] = {
+        "x": coords[:, 0],
+        "y": coords[:, 1],
+        "z": coords[:, 2],
+        "mode": "lines+markers" if show_markers else "lines",
+        "line": line,
+        "name": name,
+        "showlegend": showlegend,
+        "opacity": opacity,
+        "hoverinfo": "skip",
+        "visible": False,
+    }
+    if show_markers:
+        trace_kwargs["marker"] = marker
+    return go.Scatter3d(**trace_kwargs)
+
+
 def _method_color_keys(case: CaseData, view: MethodView) -> list[str]:
     keys = [
         "true_error", "nmr_local_var", "local_epistemic",
@@ -860,58 +972,66 @@ def _render_3d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
         view = case.methods.get(key)
         if view is None:
             continue
-        color = METHOD_COLORS[key]
-        dark = METHOD_DARK[key]
-        backbone_indices: list[int] = []
+        labels = np.asarray(view.residue_labels, dtype=np.float64)
+        seq_min = float(labels.min())
+        seq_max = float(labels.max())
+        if seq_max <= seq_min:
+            seq_max = seq_min + 1.0
+        sequence_indices: list[int] = []
         for coords in view.samples:
-            fig.add_trace(go.Scatter3d(
-                x=coords[:, 0], y=coords[:, 1], z=coords[:, 2],
-                mode="lines",
-                line=dict(color=color, width=1.6),
-                opacity=0.32, showlegend=False, hoverinfo="skip",
-                visible=False,
+            fig.add_trace(_gradient_chain_trace(
+                go, coords, labels,
+                cmin=seq_min, cmax=seq_max, opacity=0.38,
+                width=1.3, marker_size=0.0,
+                show_colorbar=False, show_markers=False,
             ))
-            backbone_indices.append(trace_index)
+            sequence_indices.append(trace_index)
             trace_index += 1
-        fig.add_trace(go.Scatter3d(
-            x=view.medoid[:, 0], y=view.medoid[:, 1],
-            z=view.medoid[:, 2],
-            mode="lines",
-            line=dict(color=dark, width=6),
-            name=view.label, legendgroup=key,
-            showlegend=True, visible=False, hoverinfo="skip",
-        ))
-        backbone_indices.append(trace_index)
-        trace_index += 1
         color_traces: dict[str, int] = {}
-        color_labels: dict[str, str] = {}
         for color_key in _method_color_keys(case, view):
-            profile = _color_profile(case, view, color_key)
-            if profile is None:
-                continue
-            values, title, cmin, cmax = profile
-            fig.add_trace(go.Scatter3d(
-                x=view.medoid[:, 0], y=view.medoid[:, 1],
-                z=view.medoid[:, 2],
-                mode="markers",
-                marker=dict(
-                    size=4.5, color=values, colorscale="Viridis",
-                    cmin=cmin, cmax=cmax, showscale=True,
-                    colorbar=dict(
-                        title=dict(text=title, side="top"),
-                        thickness=12, len=0.62,
+            if color_key == "sequence":
+                fig.add_trace(_gradient_chain_trace(
+                    go, view.medoid, labels,
+                    cmin=seq_min, cmax=seq_max, opacity=1.0,
+                    width=4.0, marker_size=6.0,
+                    show_colorbar=True,
+                    marker_line=dict(color="white", width=0.5),
+                ))
+            else:
+                profile = _color_profile(case, view, color_key)
+                if profile is None:
+                    continue
+                values, title, cmin, cmax = profile
+                sizes = _scaled_marker_sizes(
+                    values, cmin, cmax, base=5.0, span=16.0)
+                fig.add_trace(go.Scatter3d(
+                    x=view.medoid[:, 0], y=view.medoid[:, 1],
+                    z=view.medoid[:, 2],
+                    mode="lines+markers",
+                    line=dict(color="#555555", width=2.5),
+                    marker=dict(
+                        size=sizes, color=values,
+                        colorscale=_color_colorscale(color_key),
+                        cmin=cmin, cmax=cmax, showscale=True,
+                        colorbar=dict(
+                            title=dict(text=title, side="top"),
+                            orientation="h", x=0.5, xanchor="center",
+                            y=-0.05, yanchor="top", len=0.45,
+                            thickness=12, thicknessmode="pixels",
+                        ),
+                        line=dict(width=0),
                     ),
-                    line=dict(color="white", width=0.4),
-                ),
-                text=[str(int(label)) for label in view.residue_labels],
-                hovertemplate=(
-                    f"{view.label}<br>residue %{{text}}"
-                    f"<br>{title}=%{{marker.color:.4f}}<extra></extra>"),
-                name=f"{view.label} · {title}",
-                legendgroup=key, showlegend=False, visible=False,
-            ))
+                    text=[
+                        str(int(label)) for label in view.residue_labels
+                    ],
+                    hovertemplate=(
+                        f"{view.label}<br>residue %{{text}}"
+                        f"<br>{title}=%{{marker.color:.4f}}"
+                        "<extra></extra>"),
+                    name=f"{view.label} · {title}",
+                    legendgroup=key, showlegend=False, visible=False,
+                ))
             color_traces[color_key] = trace_index
-            color_labels[color_key] = title
             trace_index += 1
         default_color = (
             "true_error" if "true_error" in color_traces
@@ -922,7 +1042,7 @@ def _render_3d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
         )
         state_methods[key] = {
             "label": view.label,
-            "backbone_traces": backbone_indices,
+            "sequence_traces": sequence_indices,
             "color_traces": color_traces,
             "colors": [
                 [color_key, COLOR_LABELS[color_key]]
@@ -935,23 +1055,27 @@ def _render_3d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
         fig.add_trace(go.Scatter3d(
             x=case.truth[:, 0], y=case.truth[:, 1],
             z=case.truth[:, 2],
-            mode="lines",
-            line=dict(color="#2d3748", width=5, dash="dash"),
-            name="Ground Truth", legendgroup="ground_truth",
-            showlegend=True, visible=False, hoverinfo="skip",
+            mode="lines+markers",
+            line=dict(color="lightgray", width=3),
+            marker=dict(size=4, color="lightgray"),
+            name="Ground Truth ghost", legendgroup="ground_truth",
+            showlegend=True, opacity=0.85, visible=False,
+            hoverinfo="skip",
         ))
         gt_trace = trace_index
         trace_index += 1
     fig.update_layout(
-        height=560,
-        margin=dict(l=8, r=8, t=28, b=48),
+        height=620,
+        margin=dict(l=10, r=10, t=24, b=118),
         paper_bgcolor="white",
         scene=dict(
             xaxis_visible=False, yaxis_visible=False, zaxis_visible=False,
             aspectmode="data",
-            camera=dict(eye=dict(x=1.0, y=0.95, z=0.9)),
+            camera=dict(eye=dict(x=1.0, y=1.0, z=1.0)),
         ),
-        legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.04),
+        legend=dict(
+            orientation="h", x=0.5, xanchor="center", y=-0.20,
+            yanchor="top"),
         uirevision="case-viewer",
     )
     method_order = [key for key in METHOD_ORDER if key in state_methods]
@@ -994,44 +1118,37 @@ def _build_1d_traces(case: CaseData) -> tuple[list[dict[str, Any]], list]:
 
     primary_true: np.ndarray | None = None
     primary_ca: np.ndarray | None = None
-    for key in METHOD_ORDER:
-        view = case.methods.get(key)
-        if view is None:
-            continue
-        if primary_true is None and view.true_error is not None:
-            primary_true = view.true_error
-        if primary_ca is None and view.ca_error is not None:
-            primary_ca = view.ca_error
-    add("True Error (1 − Hard lDDT)", primary_true, "#1c2430",
-        group="truth", width=2.3)
-    add("Aligned Cα Error (Å)", primary_ca, "#718096",
-        group="truth_secondary", yaxis="y2", dash="dot", width=1.6)
-    add("NMR Local Variance", case.nmr_local_var, "#2b6cb0",
-        group="nmr", dash="dot", width=1.8)
-    add("NMR RMSF (Å)", case.nmr_rmsf, "#1b5fbe",
-        group="nmr_secondary", yaxis="y2", dash="dot", width=1.4)
-    for key in METHOD_ORDER:
-        view = case.methods.get(key)
-        if view is None or key == "nmr":
-            continue
-        prefix = {
-            "deep_ensemble": "Deep",
-            "single_model": "Single",
-            "mc_dropout": "MC",
-        }[key]
-        if view.local_epi is not None:
-            add(f"{prefix} Local Epi", view.local_epi,
-                METHOD_COLORS[key], group=f"pred_{key}", width=2.0)
-        if view.local_ale is not None:
-            add(f"{prefix} Local Ale", view.local_ale,
-                METHOD_DARK[key], group=f"pred_{key}", dash="dash",
-                width=1.6)
-    if case.plddt_sf1 is not None:
-        add("1 − pLDDT SF1", 1.0 - np.asarray(case.plddt_sf1, float),
-            "#805ad5", group="plddt", dash="dot", width=1.8)
-    if case.plddt_sf2 is not None:
-        add("1 − pLDDT SF2", 1.0 - np.asarray(case.plddt_sf2, float),
-            "#2f855a", group="plddt", dash="dot", width=1.8)
+    deep = case.methods.get("deep_ensemble")
+    if deep is not None:
+        primary_true = deep.true_error
+        primary_ca = deep.ca_error
+    if primary_true is None or primary_ca is None:
+        for key in METHOD_ORDER:
+            view = case.methods.get(key)
+            if view is None:
+                continue
+            if primary_true is None and view.true_error is not None:
+                primary_true = view.true_error
+            if primary_ca is None and view.ca_error is not None:
+                primary_ca = view.ca_error
+    error_color = "#1c2430"
+    nmr_color = "#2f855a"
+    deep_color = "#2b6cb0"
+    add("True Error (1 − Hard lDDT)", primary_true, error_color,
+        group="truth", width=2.2)
+    add("Aligned Cα Error (Å)", primary_ca, error_color,
+        group="truth", yaxis="y2", dash="dash", width=1.8)
+    add("NMR Local Variance", case.nmr_local_var, nmr_color,
+        group="nmr", width=2.0)
+    add("NMR RMSF (Å)", case.nmr_rmsf, nmr_color,
+        group="nmr", yaxis="y2", dash="dash", width=1.8)
+    if deep is not None:
+        if deep.local_epi is not None:
+            add("Deep Local Epi", deep.local_epi, deep_color,
+                group="pred_deep_ensemble", width=2.0)
+        if deep.local_ale is not None:
+            add("Deep Local Ale", deep.local_ale, deep_color,
+                group="pred_deep_ensemble", dash="dash", width=1.8)
     return traces, meta
 
 
@@ -1072,30 +1189,27 @@ def _render_1d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
         legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.22),
     )
     presets: dict[str, list[int]] = {}
-    truth_groups = {"truth", "truth_secondary"}
     present = {item["group"] for item in meta}
-    groups: list[tuple[str, set[str], str | None]] = [
-        ("Truth + Deep Ensemble",
-         truth_groups | {"pred_deep_ensemble"}, "pred_deep_ensemble"),
-        ("Truth + Single-Model",
-         truth_groups | {"pred_single_model"}, "pred_single_model"),
-        ("Truth + MC Dropout",
-         truth_groups | {"pred_mc_dropout"}, "pred_mc_dropout"),
-        ("pLDDT Calibration", truth_groups | {"plddt"}, "plddt"),
-        ("NMR Flexibility",
-         truth_groups | {"nmr", "nmr_secondary", "pred_deep_ensemble"},
-         "nmr"),
-        ("All methods", present, None),
-    ]
-    for label, wanted, required in groups:
-        if required is not None and required not in present:
-            continue
+    truth_groups = {"truth"}
+
+    def add_preset(label: str, wanted: set[str]) -> None:
         indices = [
             idx for idx, item in enumerate(meta)
             if item["group"] in wanted
         ]
         if indices:
             presets[label] = indices
+
+    if "nmr" in present and "pred_deep_ensemble" in present:
+        add_preset("All three groups", present)
+    add_preset(
+        "Error + Deep Ensemble", truth_groups | {"pred_deep_ensemble"})
+    if "nmr" in present:
+        add_preset("Error + NMR", truth_groups | {"nmr"})
+    if "nmr" in present and "pred_deep_ensemble" in present:
+        add_preset("NMR + Deep Ensemble", {"nmr", "pred_deep_ensemble"})
+    if not presets:
+        add_preset("All traces", present)
     state = {
         "trace_count": len(traces),
         "presets": presets,
@@ -1110,49 +1224,116 @@ def _render_1d_figure(case: CaseData) -> tuple[Any, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _summary_rows(case: CaseData) -> list[list[str]]:
+def _num_text(value: Any, digits: int = 3) -> str | None:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(numeric):
+        return None
+    return f"{numeric:.{digits}f}"
+
+
+def _pct_text(value: Any, digits: int = 1) -> str | None:
+    text = _num_text(value, digits)
+    return f"{text}%" if text is not None else None
+
+
+def _join_parts(parts: Sequence[str | None]) -> str:
+    if all(part is None for part in parts):
+        return "—"
+    return " / ".join(part if part is not None else "—" for part in parts)
+
+
+def _summary_table(case: CaseData) -> str:
+    nmr_target = case.nmr_local_var is not None
     rows: list[list[str]] = []
     for key in METHOD_ORDER:
         view = case.methods.get(key)
         if view is None:
             continue
         summary = view.summary
+        tm_cell = _join_parts([
+            _num_text(summary.get("tm_mean"), 3),
+            _num_text(summary.get("tm_medoid"), 3),
+            _num_text(summary.get("tm_oracle"), 3),
+        ])
+        hard_cell = _num_text(summary.get("hard_lddt"), 3) or "—"
+        global_cell = _join_parts([
+            _num_text(summary.get("global_epi"), 3),
+            _num_text(summary.get("global_ale"), 3),
+            _pct_text(summary.get("epi_share_pct"), 1),
+        ])
+        local_cell = _join_parts([
+            _num_text(summary.get("local_epi"), 3),
+            _num_text(summary.get("local_ale"), 3),
+        ])
+        if nmr_target:
+            if key == "nmr":
+                rho_cell = "—"
+            else:
+                rho_cell = _join_parts([
+                    _num_text(summary.get("within_rho_ale"), 3),
+                    _num_text(summary.get("within_rho_epi"), 3),
+                ])
+        else:
+            rho_cell = _num_text(summary.get("within_rho"), 3) or "—"
         rows.append([
-            view.label,
-            f"{fmt(summary.get('tm_mean'), 3)} / "
-            f"{fmt(summary.get('tm_medoid'), 3)} / "
-            f"{fmt(summary.get('tm_oracle'), 3)}",
-            fmt(summary.get("hard_lddt"), 3),
-            f"{fmt(summary.get('global_epi'), 3)} / "
-            f"{fmt(summary.get('global_ale'), 3)} / "
-            f"{fmt(summary.get('epi_share_pct'), 1)}%",
-            f"{fmt(summary.get('local_epi'), 3)} / "
-            f"{fmt(summary.get('local_ale'), 3)}",
-            "—",
-            fmt(summary.get("within_rho"), 3),
+            view.label, tm_cell, hard_cell, global_cell, local_cell,
+            "—", rho_cell,
         ])
     if case.plddt_summary:
         for head, label in (("sf1", "pLDDT SF1"), ("sf2", "pLDDT SF2")):
             if f"{head}_mean" not in case.plddt_summary:
                 continue
+            if nmr_target:
+                rho_value = case.plddt_summary.get(f"{head}_rho_nmr")
+            else:
+                rho_value = case.plddt_summary.get(f"{head}_rho")
             rows.append([
-                label,
-                "— / — / —",
-                "—",
-                "— / — / —",
-                "— / —",
-                fmt(case.plddt_summary.get(f"{head}_mean"), 3),
-                fmt(case.plddt_summary.get(f"{head}_rho"), 3),
+                label, "—", "—", "—", "—",
+                _num_text(case.plddt_summary.get(f"{head}_mean"), 3)
+                or "—",
+                _num_text(rho_value, 3) or "—",
             ])
-    return rows
+    rho_header = (
+        "Within-Chain ρ (vs. NMR var)" if nmr_target
+        else "Within-Chain ρ (vs. 1−lDDT)")
+    headers = [
+        "Method", "TM Mean / Medoid / Oracle", "Hard lDDT",
+        "Global Epi / Ale / Share (%)", "Local Epi / Ale",
+        "Mean pLDDT", rho_header,
+    ]
+    keep = [0] + [
+        idx for idx in range(1, len(headers))
+        if any(row[idx] != "—" for row in rows)
+    ]
+    headers = [headers[idx] for idx in keep]
+    rows = [[row[idx] for idx in keep] for row in rows]
+    if nmr_target:
+        note = (
+            "Within-chain ρ is reported against experimental NMR local "
+            "variance as Ale ρ / Epi ρ when --nmr is supplied. NMR Bundle "
+            "Global/Local Variance entries are experimental conformational "
+            "variance (Å²). pLDDT rows use 1 − pLDDT. Columns with no "
+            "populated values are omitted dynamically.")
+    else:
+        note = (
+            "ρ is the within-chain Spearman correlation between the "
+            "primary uncertainty predictor (local epistemic; local "
+            "aleatoric for Single-Model) and per-residue 1 − Hard lDDT. "
+            "pLDDT rows use 1 − pLDDT. Columns with no populated values "
+            "are omitted dynamically.")
+    return render_summary_table(
+        "Per-Method Case Summary", headers, rows, note=note)
 
 
 def _metadata_html(case: CaseData) -> str:
     main_view = next(
         (case.methods[key] for key in METHOD_ORDER
          if key in case.methods), None)
-    tm_mean = (
-        main_view.summary.get("tm_mean") if main_view is not None
+    tm_medoid = (
+        main_view.summary.get("tm_medoid") if main_view is not None
         else float("nan")
     )
     hard_lddt = (
@@ -1160,19 +1341,17 @@ def _metadata_html(case: CaseData) -> str:
         else float("nan")
     )
     rg_over = _geometry_rg_over_l13(case.truth)
-    badges = [
-        f"ID <b>{case.protein}</b>",
-        f"Chain <b>{case.chain or '—'}</b>",
-        f"L = <b>{case.length}</b>",
-    ]
-    if case.split:
-        badges.append(f"Split/rung <b>{case.split}</b>")
+    badges: list[str] = []
     if np.isfinite(rg_over):
         badges.append(f"Rg/L^(1/3) = <b>{rg_over:.2f} Å</b>")
+    if np.isfinite(tm_medoid):
+        badges.append(f"TM Medoid = <b>{tm_medoid:.3f}</b>")
     if np.isfinite(hard_lddt):
-        badges.append(f"True Hard lDDT = <b>{hard_lddt:.3f}</b>")
-    if np.isfinite(tm_mean):
-        badges.append(f"TM Mean = <b>{tm_mean:.3f}</b>")
+        badges.append(f"Hard lDDT-Cα = <b>{hard_lddt:.3f}</b>")
+    if case.nmr_models:
+        badges.append(f"NMR models = <b>{case.nmr_models}</b>")
+    if not badges:
+        return ""
     return (
         '<p style="margin:4px 0 12px">'
         + "".join(f'<span class="badge">{item}</span>' for item in badges)
@@ -1204,7 +1383,9 @@ def _viewer_script(
         "    var color = colorSelect ? colorSelect.value : info.default_color;\n"
         "    if (!(color in info.color_traces)) { color = info.default_color; }\n"
         "    var visible = new Array(CASE_STATE.threeD.trace_count).fill(false);\n"
-        "    info.backbone_traces.forEach(function (idx) { visible[idx] = true; });\n"
+        "    var seq = color === 'sequence';\n"
+        "    var members = seq ? (info.sequence_traces || []) : [];\n"
+        "    members.forEach(function (idx) { visible[idx] = true; });\n"
         "    if (info.color_traces[color] !== undefined) {\n"
         "      visible[info.color_traces[color]] = true;\n"
         "    }\n"
@@ -1291,25 +1472,7 @@ def render_case_html(
     """Render the standalone case-study HTML page."""
     fig3d, state3d = _render_3d_figure(case)
     fig1d, state1d = _render_1d_figure(case)
-    summary_table = render_summary_table(
-        "Per-Method Case Summary",
-        [
-            "Method",
-            "TM Mean / Medoid / Oracle",
-            "Hard lDDT",
-            "Global Epi / Ale / Share (%)",
-            "Local Epi / Ale",
-            "Mean pLDDT",
-            "Within-Chain ρ",
-        ],
-        _summary_rows(case),
-        note=(
-            "ρ is the within-chain Spearman correlation between the "
-            "primary uncertainty predictor (local epistemic; local "
-            "aleatoric for Single-Model) and per-residue 1 − Hard lDDT "
-            "(or experimental NMR local variance when no ground truth "
-            "exists).  pLDDT rows use 1 − pLDDT."),
-    )
+    summary_table = _summary_table(case)
     method_options = "".join(
         f'<option value="{key}">{state3d["methods"][key]["label"]}'
         "</option>"
@@ -1357,9 +1520,10 @@ def render_case_html(
     card_1d = figure_card(
         fig1d, div_id="fig-case-1d",
         note=(
-            "Residue-index synchronized ground-truth error or "
-            "experimental NMR flexibility versus predicted local "
-            "uncertainties."),
+            "Residue-index synchronized diagnostic in three color-coded "
+            "groups: ground-truth error, NMR flexibility, and Deep "
+            "Ensemble uncertainty. Solid and dashed lines of the same "
+            "color distinguish the paired metrics."),
     )
     title_text = title or f"{case.protein} · Chain {case.chain}"
     method_names = ", ".join(

@@ -186,6 +186,7 @@ def test_load_case_data_partial_and_nmr_only(tmp_path: Path) -> None:
     assert nmr_only.chain == "A"
     assert nmr_only.nmr_rmsf is not None
     assert nmr_only.flexible_mask is not None
+    assert nmr_only.nmr_models == 4
 
 
 def test_render_3d_and_1d_toggles(tmp_path: Path) -> None:
@@ -204,25 +205,36 @@ def test_render_3d_and_1d_toggles(tmp_path: Path) -> None:
     assert state3d["gt_trace"] >= 0
     for key in ("deep_ensemble", "single_model", "mc_dropout", "nmr"):
         info = state3d["methods"][key]
-        assert info["backbone_traces"]
+        assert info["sequence_traces"]
         assert info["color_traces"]
         assert info["default_color"] in info["color_traces"]
         colors = {pair[0] for pair in info["colors"]}
         assert "sequence" in colors
-    deep_colors = {
-        pair[0] for pair in state3d["methods"]["deep_ensemble"]["colors"]
-    }
+        member_trace = fig3d.data[info["sequence_traces"][0]]
+        assert member_trace.mode == "lines"
+        assert not member_trace.marker.size
+    deep = state3d["methods"]["deep_ensemble"]
+    deep_colors = {pair[0] for pair in deep["colors"]}
     assert {"true_error", "local_epistemic", "local_aleatoric",
             "epi_share", "plddt_sf1", "plddt_sf2"} <= deep_colors
+    seq_trace = fig3d.data[deep["color_traces"]["sequence"]]
+    assert seq_trace.mode == "lines+markers"
+    assert seq_trace.marker.showscale is True
     fig1d, state1d = _render_1d_figure(case)
     assert len(fig1d.data) == state1d["trace_count"]
     names = {trace["name"] for trace in fig1d.data}
-    assert "True Error (1 − Hard lDDT)" in names
-    assert "Deep Local Epi" in names
-    assert "Single Local Ale" in names
-    assert "1 − pLDDT SF1" in names
+    assert names == {
+        "True Error (1 − Hard lDDT)",
+        "Aligned Cα Error (Å)",
+        "NMR Local Variance",
+        "NMR RMSF (Å)",
+        "Deep Local Epi",
+        "Deep Local Ale",
+    }
+    assert {trace.line.color for trace in fig1d.data} == {
+        "#1c2430", "#2f855a", "#2b6cb0"}
     assert state1d["presets"]
-    assert "pLDDT Calibration" in state1d["presets"]
+    assert "All three groups" in state1d["presets"]
     html = render_case_html(case)
     assert "<!DOCTYPE html>" in html
     assert html.count("Plotly.newPlot") == 2
@@ -231,6 +243,40 @@ def test_render_3d_and_1d_toggles(tmp_path: Path) -> None:
         "truth-toggle", "preset-select", "CASE_STATE",
     ):
         assert marker in html
+    # Quantitative metadata chips only; identifiers stay in title/subtitle.
+    assert "ID <b>" not in html
+    assert "Chain <b>" not in html
+    assert "L = <b>" not in html
+    assert "Split/rung <b>" not in html
+    assert "Rg/L^(1/3) = <b>" in html
+    assert "TM Medoid = <b>" in html
+    assert "Hard lDDT-Cα = <b>" in html
+    assert "NMR models = <b>4</b>" in html
+    # NMR target uses experimental NMR variance rho and clean placeholders.
+    assert "Within-Chain ρ (vs. NMR var)" in html
+    assert "Within-Chain ρ (vs. 1−lDDT)" not in html
+    deep_summary = case.methods["deep_ensemble"].summary
+    rho_text = (
+        f"{deep_summary['within_rho_ale']:.3f} / "
+        f"{deep_summary['within_rho_epi']:.3f}")
+    assert rho_text in html
+    assert "Mean pLDDT" in html
+    assert "— / —" not in html
+    assert "—%" not in html
+    nmr_summary = case.methods["nmr"].summary
+    assert np.isfinite(nmr_summary["global_ale"])
+    assert np.isfinite(nmr_summary["local_ale"])
+    assert nmr_summary["tm_medoid"] != nmr_summary["tm_medoid"]
+
+    nmr_only = load_case_data("1A5R", nmr=paths["nmr"])
+    nmr_html = render_case_html(nmr_only)
+    assert "NMR models = <b>4</b>" in nmr_html
+    assert "NMR Bundle" in nmr_html
+    assert "Mean pLDDT" not in nmr_html
+    assert "TM Mean / Medoid / Oracle" not in nmr_html
+    assert "Hard lDDT" not in nmr_html
+    assert "— / —" not in nmr_html
+    assert "—%" not in nmr_html
 
 
 def test_build_protein_case_writes_standalone_html(tmp_path: Path) -> None:
@@ -252,3 +298,7 @@ def test_build_protein_case_writes_standalone_html(tmp_path: Path) -> None:
     assert "plotly.min.js" in text
     assert (tmp_path / "cases" / "plotly.min.js").is_file()
     assert "toImageButtonOptions" in text
+    assert "Within-Chain ρ (vs. 1−lDDT)" in text
+    assert "Within-Chain ρ (vs. NMR var)" not in text
+    assert "— / —" not in text
+    assert "—%" not in text
