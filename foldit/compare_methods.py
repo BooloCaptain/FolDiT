@@ -67,6 +67,22 @@ BOOTSTRAP_METRICS: tuple[str, ...] = (
     "auroc_res_lddt60",
     "local_nll",
 )
+OOD_BOOTSTRAP_N_BOOT = 500
+OOD_BOOTSTRAP_SEED = 42
+
+
+def bootstrap_auroc_ci(
+    reference_scores: Sequence[float],
+    other_scores: Sequence[float],
+    *,
+    n_boot: int = OOD_BOOTSTRAP_N_BOOT,
+    seed: int = OOD_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Stratified 95% bootstrap AUROC CI, matching shift_ladder."""
+    from .shift_ladder import bootstrap_auroc_ci as _impl
+
+    return _impl(
+        reference_scores, other_scores, n_boot=n_boot, seed=seed)
 
 
 @dataclass
@@ -1178,6 +1194,7 @@ def build_plddt_diagnostics_summary(
             "near_ood_failed_n": inquiry1.get("near_ood_failed_n"),
             "ood_auroc": inquiry1.get("ood_auroc") or {},
             "ood_auroc_full": inquiry1.get("ood_auroc_full") or {},
+            "ood_auroc_ci": inquiry1.get("ood_auroc_ci") or {},
         },
         "reranking": {
             "deep_breakdown_model00_vs_others": inquiry2.get(

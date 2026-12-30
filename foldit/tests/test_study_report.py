@@ -19,7 +19,7 @@ from foldit.study_analysis import (
     run_study_conditions,
     validate_prerequisites,
 )
-from foldit.study_report import build_study_report
+from foldit.study_report import _shift_contrast_figure, build_study_report
 from foldit.uncertainty import decompose_uncertainty
 
 DEFAULT_LENGTHS = (8, 10, 12)
@@ -673,6 +673,20 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                     },
                 },
             },
+            "ood_auroc_ci": {
+                "id_all": {
+                    "plddt_sf1": {
+                        "ID_vs_NearOOD_Solved": {
+                            "auroc": 0.55, "ci": [0.48, 0.62]},
+                        "ID_vs_NearOOD": {
+                            "auroc": 0.62, "ci": [0.54, 0.70]},
+                        "ID_vs_DeNovo": {
+                            "auroc": 0.50, "ci": [0.42, 0.58]},
+                        "ID_vs_Shuffled": {
+                            "auroc": 0.998, "ci": [0.995, 1.0]},
+                    },
+                },
+            },
         },
         "reranking": {
             "single_model_reranking": {
@@ -947,6 +961,23 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert not (out / "failure_autopsy.json").exists()
     assert not (out / "failure_autopsy.csv").exists()
     assert outputs["plotly_js"].is_file()
+
+
+def test_shift_contrast_plddt_bars_have_error_ci(
+    tmp_path: Path,
+) -> None:
+    study_root, shift_dir, baselines_dir, plddt_dir = (
+        _build_fixture_tree(tmp_path))
+    del study_root, plddt_dir
+    shift_summary = json.loads(
+        (shift_dir / "shift_ladder_summary.json").read_text())
+    diag = json.loads(
+        (baselines_dir / "plddt_diagnostics" / "summary.json").read_text())
+    fig = _shift_contrast_figure(shift_summary, diag)
+    plddt_trace = next(t for t in fig.data if t.name == "pLDDT SF1")
+    assert plddt_trace.error_y is not None
+    assert plddt_trace.error_y.array is not None
+    assert any(float(v) > 0.0 for v in plddt_trace.error_y.array)
 
 
 def test_study_report_is_reproducible(tmp_path: Path) -> None:

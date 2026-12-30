@@ -72,6 +72,11 @@ REPLAY_EVAL_EVERY = 250
 REPLAY_WARMUP_STEPS = 300
 REPLAY_MIN_SELECT_STEP = 500
 REPLAY_GRAD_CLIP = 2.0
+REPLAY_SELECTION_METRIC = "id_ce"
+REPLAY_SELECTION_LABELS = {
+    "id_ce": "id_diag_ce50_nats",
+    "valid_ce": "valid_ce50_nats",
+}
 VALID_SPLIT_SIZE = 174
 ID_SUBSET_SIZE = 174
 
@@ -470,14 +475,21 @@ def build_plddt_head(config: Mapping[str, Any]) -> nn.Module:
     )
 
 
-def load_plddt_head(head_dir: Path | str, device: torch.device
-                    ) -> tuple[nn.Module, dict[str, Any]]:
+def load_plddt_head(
+    head_dir: Path | str,
+    device: torch.device,
+    *,
+    checkpoint: Path | str | None = None,
+) -> tuple[nn.Module, dict[str, Any]]:
     resolve = resolve_head_dir(head_dir)
     with open(resolve / "config.json") as fh:
         config = json.load(fh)
     head = build_plddt_head(config)
+    state_path = (
+        Path(checkpoint) if checkpoint is not None
+        else resolve / "best.pt")
     state = torch.load(
-        resolve / "best.pt", map_location="cpu", weights_only=False)
+        state_path, map_location="cpu", weights_only=False)
     if isinstance(state, Mapping) and "state_dict" in state:
         state = state["state_dict"]
     head.load_state_dict(state, strict=True)
@@ -1932,9 +1944,13 @@ def select_best_history_row(
     history: Sequence[Mapping[str, Any]],
     *,
     min_step: int = REPLAY_MIN_SELECT_STEP,
-    metric: str = "valid_ce",
+    metric: str = REPLAY_SELECTION_METRIC,
 ) -> dict[str, Any] | None:
-    """Select lowest ``metric`` row whose step is >= ``min_step``."""
+    """Select lowest ``metric`` row whose step is >= ``min_step``.
+
+    By default this selects the disjoint ``id_diag`` 50-bin CE, never the
+    OOD ``valid`` split.
+    """
     eligible = [
         dict(row) for row in history
         if int(row.get("step", -1)) >= int(min_step)
@@ -1969,6 +1985,7 @@ def train_plddt_head_onthefly(
     id_k: int = 2,
     eval_every: int = REPLAY_EVAL_EVERY,
     min_select_step: int = REPLAY_MIN_SELECT_STEP,
+    selection_metric: str = REPLAY_SELECTION_METRIC,
     seed: int = DEFAULT_SEED,
     d_model: int = DEFAULT_D_MODEL,
     n_heads: int = DEFAULT_N_HEADS,
@@ -1986,6 +2003,11 @@ def train_plddt_head_onthefly(
 
     if int(rollout_batches) < 1 or int(steps_per_batch) < 1:
         raise ValueError("rollout_batches and steps_per_batch must be > 0")
+    if selection_metric not in REPLAY_SELECTION_LABELS:
+        raise ValueError(
+            f"Unknown selection_metric {selection_metric!r}; expected one "
+            f"of {sorted(REPLAY_SELECTION_LABELS)}")
+    selection_label = REPLAY_SELECTION_LABELS[selection_metric]
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
@@ -2198,12 +2220,16 @@ def train_plddt_head_onthefly(
                         f"id_ce={id_metrics['ce_nats']:.4f} "
                         f"id_mae={id_metrics['mae']:.4f}",
                         flush=True)
+                select_value = (
+                    val_metrics["ce_nats"]
+                    if selection_metric == "valid_ce"
+                    else id_metrics["ce_nats"])
                 if (
                     step >= int(min_select_step)
-                    and np.isfinite(val_metrics["ce_nats"])
-                    and val_metrics["ce_nats"] < best_ce - 1e-9
+                    and np.isfinite(select_value)
+                    and select_value < best_ce - 1e-9
                 ):
-                    best_ce = float(val_metrics["ce_nats"])
+                    best_ce = float(select_value)
                     best_step = int(step)
                     best_row = dict(row)
                     torch.save(
@@ -2218,19 +2244,22 @@ def train_plddt_head_onthefly(
     torch.save(last_state, out_dir / "last.pt")
     if best_step < 0:
         fallback_row = select_best_history_row(
-            history, min_step=int(min_select_step))
+            history, min_step=int(min_select_step),
+            metric=selection_metric)
         best_row = fallback_row
         best_step = int(fallback_row["step"]) if fallback_row else total_steps
         best_ce = (
-            float(fallback_row["valid_ce"])
+            float(fallback_row[selection_metric])
             if fallback_row and np.isfinite(
-                float(fallback_row.get("valid_ce", float("nan"))))
+                float(fallback_row.get(
+                    selection_metric, float("nan"))))
             else float("inf"))
         torch.save(last_state, out_dir / "best.pt")
     final_cfg = dict(base_cfg)
     final_cfg.update({
         "n_params": int(count_parameters(head)),
-        "selection_metric": "valid_ce50_nats",
+        "selection_metric": selection_label,
+        "selection_metric_key": selection_metric,
         "best_step": int(best_step),
         "history_best": best_row,
         "training": {
@@ -2249,6 +2278,7 @@ def train_plddt_head_onthefly(
             "grad_clip": float(grad_clip),
             "eval_every": int(eval_every),
             "min_select_step": int(min_select_step),
+            "selection_metric": selection_label,
             "loss": "per_protein_masked_50bin_cross_entropy",
             "n_train": len(train_recs),
             "n_valid": len(valid_recs),
@@ -2325,7 +2355,8 @@ def train_plddt_head_onthefly(
             "plddt_train_size": len(train_recs),
             "valid_eval_size": len(valid_recs),
             "id_diag_size": len(id_diag_recs),
-            "selection_metric": "valid_ce50_nats",
+            "selection_metric": selection_label,
+            "selection_metric_key": selection_metric,
             "min_select_step": int(min_select_step),
         },
         "stats": stats,
@@ -2411,6 +2442,7 @@ def train_plddt_head_onthefly(
             "grad_clip": float(grad_clip),
             "eval_every": int(eval_every),
             "min_select_step": int(min_select_step),
+            "selection_metric": selection_label,
             "loss": "per_protein_masked_50bin_cross_entropy",
             "n_train": len(train_recs),
             "n_valid": len(valid_recs),
@@ -2435,14 +2467,22 @@ def train_plddt_head_onthefly(
                 id_rollouts["mask_no_match_nan_count"]),
         },
         "best_step": int(best_step),
-        "best_valid_ce_nats": float(best_ce),
-        "best_val_ce_nats": float(best_ce),
+        "best_selection_metric": selection_label,
+        "best_selection_ce_nats": float(best_ce),
+        "best_id_ce_nats": (
+            float(best_row["id_ce"]) if best_row else float("nan")),
+        "best_valid_ce_nats": (
+            float(best_row["valid_ce"]) if best_row else float("nan")),
+        "best_val_ce_nats": (
+            float(best_row["valid_ce"]) if best_row else float("nan")),
         "best_valid_row": best_row,
         "best_valid_mae": (
             float(best_row["valid_mae"]) if best_row else float("nan")),
         "best_val_mae_step": int(best_step),
         "best_val_mae": (
             float(best_row["valid_mae"]) if best_row else float("nan")),
+        "best_valid_mae_step": int(best_step),
+        "best_valid_mae_row": best_row,
     }
     _write_json(out_dir / "train_manifest.json", manifest)
     return {
@@ -2451,7 +2491,10 @@ def train_plddt_head_onthefly(
         "history": history,
         "best_step": int(best_step),
         "best_row": best_row,
-        "best_val_ce": float(best_ce),
+        "best_selection_ce": float(best_ce),
+        "best_val_ce": (
+            float(best_row["valid_ce"]) if best_row else float("nan")),
+        "selection_metric": selection_label,
         "n_params": int(count_parameters(head)),
     }
 
@@ -2500,6 +2543,7 @@ def evaluate_plddt_heads(
     *,
     out_dir: Path | str | None = None,
     checkpoint_path: Path | str | None = None,
+    head_checkpoint: Path | str | None = None,
     device: torch.device | None = None,
     chunk_size: int = 25,
     max_proteins: int | None = None,
@@ -2524,7 +2568,8 @@ def evaluate_plddt_heads(
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-    head, head_cfg = load_plddt_head(plddt_root, device)
+    head, head_cfg = load_plddt_head(
+        plddt_root, device, checkpoint=head_checkpoint)
     if checkpoint_path is None:
         for rel in (
             "train_manifest.json",
@@ -2969,6 +3014,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--eval-every", type=int, default=REPLAY_EVAL_EVERY)
     otf_p.add_argument(
         "--min-select-step", type=int, default=REPLAY_MIN_SELECT_STEP)
+    otf_p.add_argument(
+        "--selection-metric", choices=tuple(REPLAY_SELECTION_LABELS),
+        default=REPLAY_SELECTION_METRIC,
+        help="Checkpoint selection metric (default: disjoint id_diag CE)")
     otf_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     otf_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
     otf_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
@@ -2986,6 +3035,7 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--archives-dir", type=Path, required=True)
     eval_p.add_argument("--out-dir", type=Path, default=None)
     eval_p.add_argument("--checkpoint", type=Path, default=None)
+    eval_p.add_argument("--head-checkpoint", type=Path, default=None)
     eval_p.add_argument("--chunk-size", type=int, default=25)
     eval_p.add_argument("--max-proteins", type=int, default=None)
     eval_p.add_argument("--split", default="valid")
@@ -3042,6 +3092,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             val_k=args.val_k, id_k=args.id_k,
             eval_every=args.eval_every,
             min_select_step=args.min_select_step,
+            selection_metric=args.selection_metric,
             seed=args.seed, d_model=args.d_model,
             n_heads=args.n_heads, n_layers=args.n_layers,
             ffn_hidden=args.ffn_hidden, parsed_dir=args.parsed_dir,
@@ -3059,6 +3110,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         summary = evaluate_plddt_heads(
             cfg, args.out_root, args.archives_dir,
             out_dir=args.out_dir, checkpoint_path=args.checkpoint,
+            head_checkpoint=args.head_checkpoint,
             chunk_size=args.chunk_size,
             max_proteins=args.max_proteins, split=args.split)
         print(

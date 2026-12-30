@@ -713,6 +713,8 @@ def _shift_contrast_figure(
     subsets = get_path(shift_summary, "ood_auroc", "near_ood_subsets") or {}
     diag_auroc = get_path(
         diag, "shift_ladder", "ood_auroc", "id_all") or {}
+    plddt_ci_map = get_path(
+        diag, "shift_ladder", "ood_auroc_ci", "id_all", "plddt_sf1") or {}
     plddt_keys = (
         "ID_vs_NearOOD_Solved", "ID_vs_NearOOD", "ID_vs_DeNovo",
         "ID_vs_Shuffled",
@@ -742,6 +744,30 @@ def _shift_contrast_figure(
         number((diag_auroc.get("plddt_sf1") or {}).get(key))
         for key in plddt_keys
     ]
+
+    def _error_y(
+        values: list[float],
+        ci_blocks: list[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        plus: list[float] = []
+        minus: list[float] = []
+        for value, block in zip(values, ci_blocks, strict=True):
+            ci = block.get("ci") if isinstance(block, Mapping) else None
+            if isinstance(ci, (list, tuple)) and len(ci) >= 2:
+                lo, hi = number(ci[0]), number(ci[1])
+                if np.isfinite(lo) and np.isfinite(hi) and np.isfinite(value):
+                    plus.append(max(hi - value, 0.0))
+                    minus.append(max(value - lo, 0.0))
+                else:
+                    plus.append(0.0)
+                    minus.append(0.0)
+            else:
+                plus.append(0.0)
+                minus.append(0.0)
+        return dict(
+            type="data", array=plus, arrayminus=minus,
+            color="#4a5568", thickness=1.2, width=3)
+
     for score_key, name, color in (
         ("epistemic_share", "Deep Epi Share", "#2b6cb0"),
         ("global_epistemic", "Deep Global Epi", "#63b3ed"),
@@ -750,27 +776,18 @@ def _shift_contrast_figure(
     ):
         if score_key == "plddt_sf1":
             values = plddt_series
+            ci_blocks = [
+                plddt_ci_map.get(key) or {} for key in plddt_keys
+            ]
         else:
             values = [
                 number((block.get(score_key) or {}).get("auroc"))
                 for block in blocks
             ]
-        error_y = None
-        if score_key != "plddt_sf1":
-            plus: list[float] = []
-            minus: list[float] = []
-            for block, value in zip(blocks, values, strict=True):
-                ci = (block.get(score_key) or {}).get("ci") or []
-                if isinstance(ci, (list, tuple)) and len(ci) >= 2:
-                    lo, hi = number(ci[0]), number(ci[1])
-                    plus.append(max(hi - value, 0.0))
-                    minus.append(max(value - lo, 0.0))
-                else:
-                    plus.append(0.0)
-                    minus.append(0.0)
-            error_y = dict(
-                type="data", array=plus, arrayminus=minus,
-                color="#4a5568", thickness=1.2, width=3)
+            ci_blocks = [
+                block.get(score_key) or {} for block in blocks
+            ]
+        error_y = _error_y(values, ci_blocks)
         fig.add_trace(go.Bar(
             x=pair_labels, y=values, name=name, marker_color=color,
             error_y=error_y,
@@ -1723,6 +1740,7 @@ def build_study_report(
     plddt_path = (
         Path(plddt_dir) if plddt_dir is not None
         else study_root_path.parent / "plddt_sf1_replay_m00_tau1.0"
+        / "eval_last"
     )
     plddt_opt = plddt_path if plddt_path.is_dir() else None
     cases_path = (

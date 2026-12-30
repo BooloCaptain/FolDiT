@@ -338,6 +338,13 @@ def _write_plddt_diag_sources(diag: Path) -> None:
                 "DeNovo_vs_Shuffled": 0.997,
             },
         },
+        "ood_auroc_ci": {
+            "id_all": {
+                "plddt_sf1": {
+                    "ID_vs_NearOOD": {"auroc": 0.615, "ci": [0.55, 0.68]},
+                },
+            },
+        },
     }))
     (diag / "inquiry2_same_vs_cross_reranking.json").write_text(json.dumps({
         "within_protein_rank_correlations": {
@@ -365,7 +372,21 @@ def test_build_plddt_diagnostics_summary_artifact(
         "ID_vs_Shuffled"] == 0.998
     assert summary["shift_ladder"][
         "id_overlap_with_train_split"]["n_overlap"] == 2
+    assert summary["shift_ladder"]["ood_auroc_ci"]["id_all"][
+        "plddt_sf1"]["ID_vs_NearOOD"]["ci"] == [0.55, 0.68]
     assert load_plddt_diagnostics_summary(baselines) == summary
+
+
+def test_bootstrap_auroc_ci_matches_stratified_interval() -> None:
+    from foldit.compare_methods import bootstrap_auroc_ci
+
+    ref = [0.1, 0.2, 0.3, 0.35, 0.4, 0.45]
+    other = [0.6, 0.65, 0.7, 0.8, 0.85, 0.9]
+    block = bootstrap_auroc_ci(ref, other, n_boot=50, seed=7)
+    assert block["auroc"] == 1.0
+    lo, hi = block["ci"]
+    assert 0.5 <= lo <= hi <= 1.0
+    assert block["n_reference"] == 6 and block["n_other"] == 6
 
 
 def test_load_distance_method_computes_nll_and_unbiased_fields(

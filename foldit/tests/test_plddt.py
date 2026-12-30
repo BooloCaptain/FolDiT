@@ -508,15 +508,20 @@ def test_select_replay_records_excludes_id_clusters() -> None:
 
 def test_post_warmup_checkpoint_selection_gating() -> None:
     history = [
-        {"step": 250, "valid_ce": 0.5},
-        {"step": 500, "valid_ce": 2.0},
-        {"step": 750, "valid_ce": 1.8},
-        {"step": 1000, "valid_ce": 2.1},
+        {"step": 250, "valid_ce": 0.5, "id_ce": 1.9},
+        {"step": 500, "valid_ce": 1.2, "id_ce": 2.8},
+        {"step": 750, "valid_ce": 2.0, "id_ce": 2.2},
+        {"step": 1000, "valid_ce": 1.8, "id_ce": 2.0},
     ]
+    # Default selection uses disjoint id_diag CE, never OOD valid CE.
     row = select_best_history_row(history, min_step=500)
-    assert row is not None and row["step"] == 750
+    assert row is not None and row["step"] == 1000
+    assert row["id_ce"] == 2.0
     early = select_best_history_row(history, min_step=250)
     assert early is not None and early["step"] == 250
+    legacy = select_best_history_row(
+        history, min_step=500, metric="valid_ce")
+    assert legacy is not None and legacy["step"] == 500
 
 
 def test_lr_schedule_warmup_and_cosine_endpoints() -> None:
