@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 from .metrics import (
     auroc,
@@ -35,7 +34,6 @@ from .metrics import (
     risk_coverage_curve,
     spearman,
 )
-from .plddt import calibration_stats
 from .schema import (
     load_samples_archive,
     off_diagonal_upper_mean,
@@ -67,24 +65,6 @@ BOOTSTRAP_METRICS: tuple[str, ...] = (
     "auroc_res_lddt60",
     "local_nll",
 )
-OOD_BOOTSTRAP_N_BOOT = 500
-OOD_BOOTSTRAP_SEED = 42
-
-
-def bootstrap_auroc_ci(
-    reference_scores: Sequence[float],
-    other_scores: Sequence[float],
-    *,
-    n_boot: int = OOD_BOOTSTRAP_N_BOOT,
-    seed: int = OOD_BOOTSTRAP_SEED,
-) -> dict[str, Any]:
-    """Stratified 95% bootstrap AUROC CI, matching shift_ladder."""
-    from .shift_ladder import bootstrap_auroc_ci as _impl
-
-    return _impl(
-        reference_scores, other_scores, n_boot=n_boot, seed=seed)
-
-
 @dataclass
 class MethodEval:
     key: str
@@ -367,18 +347,22 @@ def load_distance_method(
     )
 
 
-def _find_plddt_npz(plddt_dir: Path) -> tuple[Path, Path | None]:
+def _find_plddt_npz(
+    plddt_dir: Path, split: str = "valid"
+) -> tuple[Path, Path | None]:
     plddt_dir = Path(plddt_dir)
-    candidates = (
-        plddt_dir / "eval_valid" / "plddt_valid.npz",
-        plddt_dir / "plddt_valid.npz",
-    )
+    filename = f"plddt_{split}.npz"
+    candidates = [
+        plddt_dir / filename,
+        plddt_dir / f"eval_{split}" / filename,
+    ]
+    if split == "valid":
+        candidates.append(plddt_dir / "plddt_valid.npz")
     for path in candidates:
         if path.is_file():
             summary = path.parent / "plddt_eval_summary.json"
             return path, summary if summary.is_file() else None
-    raise FileNotFoundError(
-        f"No plddt_valid.npz found under {plddt_dir}")
+    raise FileNotFoundError(f"No {filename} found under {plddt_dir}")
 
 
 def load_plddt_methods(
@@ -388,9 +372,10 @@ def load_plddt_methods(
     ref_chains: Sequence[str],
     ref_lengths: Sequence[int],
     ref_valid: np.ndarray,
+    split: str = "valid",
 ) -> dict[str, MethodEval]:
     plddt_dir = Path(plddt_dir)
-    npz_path, summary_path = _find_plddt_npz(plddt_dir)
+    npz_path, summary_path = _find_plddt_npz(plddt_dir, split=split)
     with np.load(npz_path, allow_pickle=False) as data:
         arrays = {key: np.asarray(data[key]) for key in data.files}
     ids = [str(x) for x in arrays["ids"]]
@@ -408,14 +393,15 @@ def load_plddt_methods(
         with open(summary_path) as fh:
             summary_doc = json.load(fh)
     out: dict[str, MethodEval] = {}
+    head = "sf1"
     specs = (
-        ("sf1", "k1", "plddt_sf1_k1",
+        ("k1", "plddt_sf1_k1",
          "Frozen-Trunk pLDDT SF1 (K=1)", "pLDDT SF1 K=1", 1),
-        ("sf1", "k25", "plddt_sf1_k25",
+        ("k25", "plddt_sf1_k25",
          "Frozen-Trunk pLDDT SF1 (K=25 mean)",
          "pLDDT SF1 K=25", 25),
     )
-    for head, variant, key, label, short_label, n_draws in specs:
+    for variant, key, label, short_label, n_draws in specs:
         plddt_prot = np.asarray(
             arrays[f"{head}_plddt_prot_{variant}"],
             dtype=np.float64)
@@ -426,39 +412,19 @@ def load_plddt_methods(
         hard_lddt_res = np.asarray(
             arrays[f"hard_lddt_res_{variant}"], dtype=np.float64)
         tm = np.asarray(arrays[f"tm_{variant}"], dtype=np.float64)
-        if variant == "k25" and f"{head}_k25_selected_tm" in arrays:
+        if variant == "k25":
             selected_tm = np.asarray(
                 arrays[f"{head}_k25_selected_tm"], dtype=np.float64)
         else:
             selected_tm = tm.copy()
         residue_unc = np.where(valid, 1.0 - plddt_res, np.nan)
         residue_lddt = np.where(valid, hard_lddt_res, np.nan)
-        calibration: dict[str, Any] = {}
         cal_from_summary = (
             ((summary_doc.get("calibration") or {}).get(head) or {})
             .get(variant))
-        if isinstance(cal_from_summary, Mapping):
-            calibration = dict(cal_from_summary)
-        else:
-            res_stats = calibration_stats(
-                plddt_res, hard_lddt_res, valid, n_bins=10)
-            prot_stats = calibration_stats(
-                plddt_prot, hard_lddt_prot, None, n_bins=10)
-            ce_key = f"{head}_ce50_{variant}"
-            ce_arr = (
-                np.asarray(arrays[ce_key], dtype=np.float64)
-                if ce_key in arrays else np.array([np.nan]))
-            finite_ce = ce_arr[np.isfinite(ce_arr)]
-            calibration = {
-                "residue": res_stats,
-                "protein": prot_stats,
-                "ce50_nats_mean": (
-                    float(finite_ce.mean()) if finite_ce.size
-                    else float("nan")),
-                "ce50_nats_median": (
-                    float(np.median(finite_ce)) if finite_ce.size
-                    else float("nan")),
-            }
+        calibration = (
+            dict(cal_from_summary)
+            if isinstance(cal_from_summary, Mapping) else {})
         extra_arrays = {
             "plddt_protein": plddt_prot,
             "hard_lddt_protein": hard_lddt_prot,
@@ -1006,6 +972,7 @@ def compare_methods(
     n_boot: int = 1000,
     seed: int = 42,
     tau: float = 1.0,
+    split: str = "valid",
 ) -> dict[str, Any]:
     deep_paths = _discover_archives(Path(deep_ensemble_dir))
     single_paths = _discover_archives(Path(single_model_dir))
@@ -1035,7 +1002,7 @@ def compare_methods(
     ref = methods["deep_ensemble"]
     methods.update(load_plddt_methods(
         plddt_dir, ref_ids=ref.ids, ref_chains=ref.chains,
-        ref_lengths=ref.lengths, ref_valid=ref.valid))
+        ref_lengths=ref.lengths, ref_valid=ref.valid, split=split))
     entries: dict[str, Any] = {}
     for key in METHOD_KEYS:
         if key in methods:
@@ -1056,7 +1023,8 @@ def compare_methods(
         single_paths[0].parent)
     plddt_summary_path = None
     try:
-        _, plddt_summary_path = _find_plddt_npz(Path(plddt_dir))
+        _, plddt_summary_path = _find_plddt_npz(
+            Path(plddt_dir), split=split)
     except FileNotFoundError:
         plddt_summary_path = None
     plddt_summary: dict[str, Any] = {}
@@ -1088,7 +1056,7 @@ def compare_methods(
             "thresholds": [float(c) for c in thresholds],
         },
         "scope": {
-            "N": int(len(ref.ids)), "split": "valid",
+            "N": int(len(ref.ids)), "split": str(split),
             "n_residues": int(
                 entries["deep_ensemble"]["summary"]["n_residues"]),
         },
@@ -1124,146 +1092,6 @@ def compare_methods(
     return summary_doc
 
 
-# ---------------------------------------------------------------------------
-# pLDDT diagnostics summary packaging (Steps 3 follow-up -> study report)
-# ---------------------------------------------------------------------------
-
-PLDDT_DIAGNOSTICS_NAMES = (
-    "summary.json", "plddt_diagnostics_summary.json")
-
-
-def plddt_diagnostics_summary_path(
-    baselines_dir: Path | str,
-) -> Path | None:
-    """Return the first existing diagnostics summary under ``baselines_dir``."""
-    root = Path(baselines_dir) / "plddt_diagnostics"
-    for name in PLDDT_DIAGNOSTICS_NAMES:
-        path = root / name
-        if path.is_file():
-            return path
-    direct = Path(baselines_dir) / "plddt_diagnostics_summary.json"
-    return direct if direct.is_file() else None
-
-
-def load_plddt_diagnostics_summary(
-    baselines_dir: Path | str,
-) -> dict[str, Any] | None:
-    path = plddt_diagnostics_summary_path(baselines_dir)
-    if path is None:
-        return None
-    with open(path) as fh:
-        return json.load(fh)
-
-
-def build_plddt_diagnostics_summary(
-    diagnostics_dir: Path | str,
-    *,
-    out_path: Path | str | None = None,
-    write_alias: bool = True,
-) -> dict[str, Any]:
-    """Assemble the schema-stable pLDDT diagnostics summary JSON.
-
-    Reads the SF1 shift-ladder and reranking diagnostics JSONs produced under
-    ``diagnostics_dir`` and writes ``summary.json`` (plus the identical
-    ``plddt_diagnostics_summary.json`` alias) so the study report can consume
-    a single stable artifact for ``valid`` or ``test``.
-    """
-    diag = Path(diagnostics_dir)
-
-    def _load(name: str) -> dict[str, Any]:
-        path = diag / name
-        if not path.is_file():
-            return {}
-        with open(path) as fh:
-            payload = json.load(fh)
-        return payload if isinstance(payload, dict) else {}
-
-    inquiry1 = _load("inquiry1_shift_ladder_plddt.json")
-    if not inquiry1:
-        raise FileNotFoundError(
-            f"Missing inquiry1_shift_ladder_plddt.json under {diag}")
-    inquiry2 = _load("inquiry2_same_vs_cross_reranking.json")
-    summary: dict[str, Any] = {
-        "format": "foldit-plddt-diagnostics-summary-v2",
-        "created_at": _utcnow(),
-        "shift_ladder": {
-            "rungs": inquiry1.get("rungs") or {},
-            "id_overlap_with_train_split": inquiry1.get(
-                "id_overlap_with_train_split") or {},
-            "near_ood_solved_n": inquiry1.get("near_ood_solved_n"),
-            "near_ood_failed_n": inquiry1.get("near_ood_failed_n"),
-            "ood_auroc": inquiry1.get("ood_auroc") or {},
-            "ood_auroc_full": inquiry1.get("ood_auroc_full") or {},
-            "ood_auroc_ci": inquiry1.get("ood_auroc_ci") or {},
-        },
-        "reranking": {
-            "deep_breakdown_model00_vs_others": inquiry2.get(
-                "deep_breakdown_model00_vs_others") or {},
-            "within_protein_rank_correlations": inquiry2.get(
-                "within_protein_rank_correlations") or {},
-            "single_model_reranking": inquiry2.get(
-                "single_model_reranking") or {},
-        },
-    }
-    target = Path(out_path) if out_path is not None else \
-        diag / "summary.json"
-    target.write_text(
-        json.dumps(_json_safe(summary), indent=2), encoding="utf-8")
-    if write_alias and out_path is None:
-        alias = diag / "plddt_diagnostics_summary.json"
-        alias.write_text(
-            json.dumps(_json_safe(summary), indent=2), encoding="utf-8")
-    return summary
-
-
-# ---------------------------------------------------------------------------
-# Single-model baseline runner (Phase 1, GPU)
-# ---------------------------------------------------------------------------
-
-
-def run_single_model_baseline(
-    cfg: Any,
-    checkpoint_path: Path | str,
-    out_dir: Path | str,
-    *,
-    num_samples: int = 250,
-    sampler: str = "sde",
-    tau: float = 1.0,
-    eta: float = 0.05,
-    sample_steps: int = 200,
-    split: str = "valid",
-    max_proteins: int | None = 174,
-    seed: int = 42,
-    batch_size: int = 8,
-) -> Path:
-    """Seeded single-model K=250 evaluate run into ``out_dir``."""
-    from .evaluate import evaluate
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    np_state = np.random.get_state()
-    torch_state = torch.random.get_rng_state()
-    cuda_states = (
-        torch.cuda.get_rng_state_all()
-        if torch.cuda.is_available() and torch.cuda.is_initialized()
-        else None)
-    try:
-        np.random.seed(int(seed))
-        torch.manual_seed(int(seed))
-        evaluate(
-            cfg, checkpoint_path=str(checkpoint_path), split=split,
-            num_samples=int(num_samples), sampler=sampler, tau=float(tau),
-            eta=float(eta), sample_steps=int(sample_steps),
-            max_proteins=max_proteins, output_dir=str(out_dir),
-            save_samples=True, seed=int(seed), batch_size=int(batch_size))
-    finally:
-        np.random.set_state(np_state)
-        torch.random.set_rng_state(torch_state)
-        if cuda_states is not None:
-            torch.cuda.set_rng_state_all(cuda_states)
-    return out_dir / "samples.npz"
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deep-ensemble", type=Path, required=True)
@@ -1276,6 +1104,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tau", type=float, default=1.0)
+    parser.add_argument("--split", default="valid")
     return parser
 
 
@@ -1285,7 +1114,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     compare_methods(
         args.deep_ensemble, args.single_model, args.mc_dropout, args.plddt,
         args.out, cutoff=args.cutoff, var_floor=args.var_floor,
-        n_boot=args.n_boot, seed=args.seed, tau=args.tau)
+        n_boot=args.n_boot, seed=args.seed, tau=args.tau,
+        split=args.split)
 
 
 if __name__ == "__main__":

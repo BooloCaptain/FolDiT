@@ -10,10 +10,8 @@ import numpy as np
 from foldit.calibration import run_calibration
 from foldit.compare_methods import (
     METHOD_KEYS,
-    build_plddt_diagnostics_summary,
     compare_methods,
     load_distance_method,
-    load_plddt_diagnostics_summary,
     paired_bootstrap,
 )
 
@@ -296,97 +294,6 @@ def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
     assert np.isclose(
         plddt_vs_deep["delta"],
         sf1["protein_e_aurc"] - deep["protein_e_aurc"], atol=1e-9)
-
-
-def _write_plddt_diag_sources(diag: Path) -> None:
-    diag.mkdir(parents=True, exist_ok=True)
-    (diag / "inquiry1_shift_ladder_plddt.json").write_text(json.dumps({
-        "rungs": {
-            "id": {"n": 4, "sf1": {}},
-            "near_ood": {
-                "n": 4,
-                "sf1": {
-                    "signed_bias_residue": 0.1112,
-                    "ece10_residue": 0.1112},
-            },
-            "denovo": {
-                "n": 2,
-                "sf1": {
-                    "signed_bias_residue": 0.1695,
-                    "ece10_residue": 0.1695},
-            },
-            "shuffled": {"n": 3, "sf1": {}},
-        },
-        "id_overlap_with_train_split": {
-            "n_overlap": 2, "n_disjoint": 2,
-            "sf1": {"disjoint": {
-                "signed_bias_residue": 0.0084,
-                "ece10_residue": 0.0086}},
-        },
-        "near_ood_solved_n": 2,
-        "near_ood_failed_n": 1,
-        "ood_auroc": {},
-        "ood_auroc_full": {
-            "plddt_sf1": {
-                "ID_vs_NearOOD": 0.615,
-                "ID_vs_NearOOD_Solved": 0.551,
-                "ID_vs_NearOOD_Failed": 0.810,
-                "ID_vs_DeNovo": 0.500,
-                "ID_vs_Shuffled": 0.998,
-                "NearOOD_vs_DeNovo": 0.400,
-                "NearOOD_vs_Shuffled": 0.981,
-                "DeNovo_vs_Shuffled": 0.997,
-            },
-        },
-        "ood_auroc_ci": {
-            "id_all": {
-                "plddt_sf1": {
-                    "ID_vs_NearOOD": {"auroc": 0.615, "ci": [0.55, 0.68]},
-                },
-            },
-        },
-    }))
-    (diag / "inquiry2_same_vs_cross_reranking.json").write_text(json.dumps({
-        "within_protein_rank_correlations": {
-            "sf1": {
-                "single_model_k250": {"rho_tm": {"mean": 0.050}},
-                "deep_ensemble_250": {"rho_tm": {"mean": 0.091}},
-            },
-        },
-    }))
-
-
-def test_build_plddt_diagnostics_summary_artifact(
-    tmp_path: Path,
-) -> None:
-    baselines = tmp_path / "baselines"
-    diag = baselines / "plddt_diagnostics"
-    _write_plddt_diag_sources(diag)
-    summary = build_plddt_diagnostics_summary(diag)
-    assert summary["format"] == "foldit-plddt-diagnostics-summary-v2"
-    assert set(summary) == {
-        "format", "created_at", "shift_ladder", "reranking"}
-    assert (diag / "summary.json").is_file()
-    assert (diag / "plddt_diagnostics_summary.json").is_file()
-    assert summary["shift_ladder"]["ood_auroc_full"]["plddt_sf1"][
-        "ID_vs_Shuffled"] == 0.998
-    assert summary["shift_ladder"][
-        "id_overlap_with_train_split"]["n_overlap"] == 2
-    assert summary["shift_ladder"]["ood_auroc_ci"]["id_all"][
-        "plddt_sf1"]["ID_vs_NearOOD"]["ci"] == [0.55, 0.68]
-    assert load_plddt_diagnostics_summary(baselines) == summary
-
-
-def test_bootstrap_auroc_ci_matches_stratified_interval() -> None:
-    from foldit.compare_methods import bootstrap_auroc_ci
-
-    ref = [0.1, 0.2, 0.3, 0.35, 0.4, 0.45]
-    other = [0.6, 0.65, 0.7, 0.8, 0.85, 0.9]
-    block = bootstrap_auroc_ci(ref, other, n_boot=50, seed=7)
-    assert block["auroc"] == 1.0
-    lo, hi = block["ci"]
-    assert 0.5 <= lo <= hi <= 1.0
-    assert block["n_reference"] == 6 and block["n_other"] == 6
 
 
 def test_load_distance_method_computes_nll_and_unbiased_fields(

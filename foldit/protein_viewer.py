@@ -141,22 +141,23 @@ def _match_index(
     return candidates[0]
 
 
-def _find_plddt_npz(plddt_dir: Path | str) -> Path:
+def _find_plddt_npz(
+    plddt_dir: Path | str, split: str = "valid"
+) -> Path:
     root = Path(plddt_dir)
     if root.is_file():
         return root
-    candidates = (
-        root / "eval_valid" / "plddt_valid.npz",
-        root / "plddt_valid.npz",
-        root / "single_model_k250_eval" / "plddt_valid.npz",
-    )
+    filename = f"plddt_{split}.npz"
+    candidates = [
+        root / filename,
+        root / f"eval_{split}" / filename,
+    ]
+    if split == "valid":
+        candidates.append(root / "plddt_valid.npz")
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    found = sorted(root.rglob("plddt_valid.npz"))
-    if found:
-        return found[0]
-    raise FileNotFoundError(f"No plddt_valid.npz under {root}")
+    raise FileNotFoundError(f"No {filename} under {root}")
 
 
 def _uncertainty_fields(
@@ -452,8 +453,10 @@ def _load_plddt(
     plddt_dir: Path | str,
     protein: str,
     chain: str | None,
+    *,
+    split: str = "valid",
 ) -> dict[str, Any]:
-    path = _find_plddt_npz(plddt_dir)
+    path = _find_plddt_npz(plddt_dir, split)
     with np.load(path, allow_pickle=False) as data:
         files = set(data.files)
         ids = [str(x) for x in data["ids"]]
@@ -471,17 +474,15 @@ def _load_plddt(
             return values[: mask.shape[0]][mask]
 
         def _res(prefix: str) -> np.ndarray | None:
-            for suffix in ("_k25", "_k1"):
-                key = f"{prefix}_plddt_res{suffix}"
-                if key in files:
-                    return _select_res(data[key][idx])
+            key = f"{prefix}_plddt_res_k25"
+            if key in files:
+                return _select_res(data[key][idx])
             return None
 
         def _prot(prefix: str) -> float:
-            for suffix in ("_k25", "_k1"):
-                key = f"{prefix}_plddt_prot{suffix}"
-                if key in files:
-                    return float(np.asarray(data[key])[idx])
+            key = f"{prefix}_plddt_prot_k25"
+            if key in files:
+                return float(np.asarray(data[key])[idx])
             return float("nan")
 
         sf1 = _res("sf1")
@@ -572,7 +573,9 @@ def load_case_data(
         nmr_raw, nmr_extra = _load_nmr(nmr)
         raw_methods["nmr"] = nmr_raw
     plddt_data = (
-        _load_plddt(plddt, protein, chain) if plddt is not None else None
+        _load_plddt(
+            plddt, protein, chain, split=split or "valid")
+        if plddt is not None else None
     )
     if not raw_methods:
         raise ValueError(

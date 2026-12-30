@@ -8,13 +8,13 @@ bias, and a SwiGLU MLP (``w2`` with bias). Logits are produced by
 ``Linear -> LayerNorm -> SiLU -> Linear`` into 50 equal-width lDDT bins
 (centres 0.01, 0.03, ..., 0.99).
 
-Training supports both a fixed train-only rollout cache (``train``) and
-on-the-fly rollouts from the frozen trunk (``train-onthefly``) with a rolling
-FIFO replay buffer (``plddt_sf1_replay``). Both use pure per-protein mean
-50-bin cross-entropy with the SimpleFold ``mask_no_match`` validity filter
+Training runs on-the-fly rollouts from the frozen trunk (``train-onthefly``)
+with a rolling FIFO replay buffer (``plddt_sf1_replay``), pure per-protein
+mean 50-bin cross-entropy and the SimpleFold ``mask_no_match`` validity filter
 (residues without a neighbour within 15 A are excluded through
-``valid & isfinite(lddt_true)``). The ``test`` split is never read, cached or
-evaluated.
+``valid & isfinite(lddt_true)``). ``eval`` writes split-labelled pLDDT
+summaries and ``diagnostics`` writes the canonical shift-ladder diagnostics.
+The ``test`` split is never read, cached or evaluated during training.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .metrics import per_residue_lddt_hard, spearman
+from .metrics import auroc, per_residue_lddt_hard, spearman
 from .utils import read_json as _read_json
 from .utils import utcnow as _utcnow
 from .utils import write_json as _write_json
@@ -49,13 +49,8 @@ FFN_MULTIPLE = 256
 DEFAULT_FFN_HIDDEN: int | None = None
 DEFAULT_ROPE_AXES = 4
 SF1_ROPE_BASE = 100.0
-DEFAULT_EPOCHS = 30
-DEFAULT_BATCH_SIZE = 16
 DEFAULT_LR = 1e-4
-DEFAULT_WEIGHT_DECAY = 1e-2
 DEFAULT_SEED = 42
-COHORT_SIZE = 4000
-INTERNAL_VAL_SIZE = 400
 MIN_LEN = 30
 MAX_LEN = 128
 MAX_MISSING_FRAC = 0.10
@@ -72,13 +67,8 @@ REPLAY_EVAL_EVERY = 250
 REPLAY_WARMUP_STEPS = 300
 REPLAY_MIN_SELECT_STEP = 500
 REPLAY_GRAD_CLIP = 2.0
-REPLAY_SELECTION_METRIC = "id_ce"
-REPLAY_SELECTION_LABELS = {
-    "id_ce": "id_diag_ce50_nats",
-    "valid_ce": "valid_ce50_nats",
-}
-VALID_SPLIT_SIZE = 174
-ID_SUBSET_SIZE = 174
+REPLAY_SELECTION_KEY = "id_ce"
+REPLAY_SELECTION_LABEL = "id_diag_ce50_nats"
 
 
 def swiglu_hidden_dim(
@@ -447,21 +437,7 @@ class PlddtHeadSF1(nn.Module):
         return expected_plddt(self(h_flow, valid, pos), self.bin_centers)
 
 
-def resolve_head_dir(head_dir: Path | str) -> Path:
-    """Resolve a head directory (direct or legacy ``sf1_seq`` subdirectory)."""
-    root = Path(head_dir)
-    if (root / "config.json").is_file() and (root / "best.pt").is_file():
-        return root
-    candidate = root / "sf1_seq"
-    if (candidate / "config.json").is_file():
-        return candidate
-    return root
-
-
 def build_plddt_head(config: Mapping[str, Any]) -> nn.Module:
-    kind = str(config.get("head", "sf1")).lower()
-    if kind != "sf1":
-        raise ValueError(f"Unknown pLDDT head kind: {kind!r}")
     ffn_hidden = config.get("ffn_hidden")
     return PlddtHeadSF1(
         flow_dim=int(config.get("flow_dim", 512)),
@@ -481,13 +457,12 @@ def load_plddt_head(
     *,
     checkpoint: Path | str | None = None,
 ) -> tuple[nn.Module, dict[str, Any]]:
-    resolve = resolve_head_dir(head_dir)
-    with open(resolve / "config.json") as fh:
+    root = Path(head_dir)
+    with open(root / "config.json") as fh:
         config = json.load(fh)
     head = build_plddt_head(config)
     state_path = (
-        Path(checkpoint) if checkpoint is not None
-        else resolve / "best.pt")
+        Path(checkpoint) if checkpoint is not None else root / "best.pt")
     state = torch.load(
         state_path, map_location="cpu", weights_only=False)
     if isinstance(state, Mapping) and "state_dict" in state:
@@ -524,111 +499,6 @@ def _passes_monomer_filters(rec: Mapping[str, Any]) -> bool:
 
 def _sequence_hash(seq: str) -> str:
     return hashlib.sha1(seq.encode("utf-8", errors="replace")).hexdigest()
-
-
-def select_cohort_records(
-    train_records: Sequence[Mapping[str, Any]],
-    valid_records: Sequence[Mapping[str, Any]],
-    present_hashes: set[str] | None,
-    *,
-    seed: int = DEFAULT_SEED,
-    n_total: int = COHORT_SIZE,
-    n_val: int = INTERNAL_VAL_SIZE,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Split train monomers into cluster-disjoint internal train/val sets."""
-    valid_kept = [r for r in valid_records if _passes_monomer_filters(r)]
-    valid_ids = {
-        (str(r["file"]), str(r.get("chain", ""))) for r in valid_kept
-    }
-    valid_seqs = {str(r["seq"]) for r in valid_kept}
-    candidates: list[dict[str, Any]] = []
-    for raw in train_records:
-        if not _passes_monomer_filters(raw):
-            continue
-        rec = dict(raw)
-        key = (str(rec["file"]), str(rec.get("chain", "")))
-        seq = str(rec["seq"])
-        if key in valid_ids or seq in valid_seqs:
-            continue
-        if present_hashes is not None and _sequence_hash(seq) not in (
-            present_hashes
-        ):
-            continue
-        candidates.append(rec)
-    candidates.sort(key=lambda r: (
-        str(r["file"]), str(r.get("chain", ""))))
-    if len(candidates) < int(n_total):
-        raise ValueError(
-            f"Only {len(candidates)} train monomers pass filters; need "
-            f"{n_total}")
-
-    def cluster_key(rec: Mapping[str, Any]) -> str:
-        return str(
-            rec.get("cluster") or f"{rec['file']}|{rec.get('chain', '')}")
-
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for rec in candidates:
-        groups.setdefault(cluster_key(rec), []).append(rec)
-    cluster_names = sorted(groups)
-    singletons = [
-        c for c in cluster_names if len(groups[c]) == 1]
-    if len(singletons) < int(n_val):
-        raise ValueError(
-            f"Only {len(singletons)} singleton clusters; need {n_val}")
-    rng = np.random.default_rng(int(seed))
-    order = rng.permutation(len(singletons))
-    val_clusters = [singletons[int(i)] for i in order[:int(n_val)]]
-    val_cluster_set = set(val_clusters)
-    val_records_selected = sorted(
-        [groups[c][0] for c in val_clusters],
-        key=lambda r: (str(r["file"]), str(r.get("chain", ""))),
-    )
-    train_pool = [
-        r for r in candidates if cluster_key(r) not in val_cluster_set]
-    n_train = int(n_total) - int(n_val)
-    if len(train_pool) < n_train:
-        raise ValueError(
-            f"Train pool {len(train_pool)} < requested {n_train}")
-    train_order = rng.permutation(len(train_pool))
-    train_records_selected = sorted(
-        [train_pool[int(i)] for i in train_order[:n_train]],
-        key=lambda r: (str(r["file"]), str(r.get("chain", ""))),
-    )
-    train_clusters = {cluster_key(r) for r in train_records_selected}
-    overlap_clusters = train_clusters & val_cluster_set
-    if overlap_clusters:
-        raise ValueError(
-            f"Cluster overlap between internal train/val: "
-            f"{sorted(overlap_clusters)[:3]}")
-    for split_name, selected in (
-        ("internal_val", val_records_selected),
-        ("train", train_records_selected),
-    ):
-        ids = {
-            (str(r["file"]), str(r.get("chain", ""))) for r in selected}
-        seqs = {str(r["seq"]) for r in selected}
-        if (ids & valid_ids) or (seqs & valid_seqs):
-            raise ValueError(
-                f"{split_name} cohort overlaps valid ids/sequences")
-    stats = {
-        "n_candidates": len(candidates),
-        "n_singleton_clusters": len(singletons),
-        "n_total": len(train_records_selected) + len(val_records_selected),
-        "n_train": len(train_records_selected),
-        "n_internal_val": len(val_records_selected),
-        "n_unique_clusters_train": len(train_clusters),
-        "n_unique_clusters_internal_val": len(val_cluster_set),
-        "cluster_overlap_count": 0,
-        "valid_id_overlap": 0,
-        "valid_sequence_overlap": 0,
-        "test_split_read": False,
-        "seed": int(seed),
-        "length_histogram_train": dict(sorted(Counter(
-            int(r["length"]) for r in train_records_selected).items())),
-        "length_histogram_internal_val": dict(sorted(Counter(
-            int(r["length"]) for r in val_records_selected).items())),
-    }
-    return train_records_selected, val_records_selected, stats
 
 
 def _cluster_key(rec: Mapping[str, Any]) -> str:
@@ -764,93 +634,9 @@ def select_replay_records(
     return train_selected, valid_kept, id_selected, stats
 
 
-def select_onthefly_records(
-    train_records: Sequence[Mapping[str, Any]],
-    valid_records: Sequence[Mapping[str, Any]],
-    present_hashes: set[str] | None,
-    prior_val_records: Sequence[Mapping[str, Any]],
-    *,
-    seed: int = DEFAULT_SEED,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Reuse the prior 400 internal-val monomers; use all remaining train."""
-    candidates, valid_seqs = _candidate_train_pool(
-        train_records, valid_records, present_hashes)
-    by_key = {
-        (str(r["file"]), str(r.get("chain", ""))): r for r in candidates}
-    val_records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for raw in prior_val_records:
-        key = (str(raw["file"]), str(raw.get("chain", "")))
-        if key in seen:
-            continue
-        seen.add(key)
-        rec = by_key.get(key)
-        if rec is None:
-            raise ValueError(
-                f"Prior internal-val monomer {key} is missing from the "
-                "current train candidate pool")
-        if "length" in raw and int(raw["length"]) != int(rec["length"]):
-            raise ValueError(
-                f"Length mismatch for prior internal-val {key}: "
-                f"{raw['length']} vs {rec['length']}")
-        val_records.append(rec)
-    if len(val_records) != INTERNAL_VAL_SIZE:
-        raise ValueError(
-            f"Expected {INTERNAL_VAL_SIZE} prior internal-val monomers, "
-            f"got {len(val_records)}")
-    val_clusters = {_cluster_key(r) for r in val_records}
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for rec in candidates:
-        groups.setdefault(_cluster_key(rec), []).append(rec)
-    for cluster in val_clusters:
-        if len(groups.get(cluster, [])) != 1:
-            raise ValueError(
-                f"Prior internal-val cluster {cluster} is not singleton")
-    train_records = sorted(
-        [r for r in candidates if _cluster_key(r) not in val_clusters],
-        key=lambda r: (str(r["file"]), str(r.get("chain", ""))),
-    )
-    val_keys = {
-        (str(r["file"]), str(r.get("chain", ""))) for r in val_records}
-    train_keys = {
-        (str(r["file"]), str(r.get("chain", ""))) for r in train_records}
-    if train_keys & val_keys:
-        raise ValueError("Train and internal-val keys overlap")
-    valid_kept = [
-        r for r in valid_records if _passes_monomer_filters(r)]
-    valid_ids = {
-        (str(r["file"]), str(r.get("chain", ""))) for r in valid_kept}
-    train_seqs = {str(r["seq"]) for r in train_records}
-    val_seqs = {str(r["seq"]) for r in val_records}
-    if (
-        (train_keys | val_keys) & valid_ids
-        or (train_seqs | val_seqs) & valid_seqs
-    ):
-        raise ValueError("On-the-fly split overlaps valid ids/sequences")
-    stats = {
-        "n_candidates": len(candidates),
-        "n_train": len(train_records),
-        "n_internal_val": len(val_records),
-        "n_unique_clusters_train": len({
-            _cluster_key(r) for r in train_records}),
-        "n_unique_clusters_internal_val": len(val_clusters),
-        "cluster_overlap_count": 0,
-        "train_val_id_overlap": 0,
-        "train_val_sequence_overlap": 0,
-        "valid_id_overlap": 0,
-        "valid_sequence_overlap": 0,
-        "test_split_read": False,
-        "seed": int(seed),
-        "length_histogram_train": dict(sorted(Counter(
-            int(r["length"]) for r in train_records).items())),
-        "length_histogram_internal_val": dict(sorted(Counter(
-            int(r["length"]) for r in val_records).items())),
-    }
-    return train_records, val_records, stats
-
-
 # ---------------------------------------------------------------------------
-# Rollout cache (train-only, K=1 rollouts + t=1 trunk latents)
+# Curriculum batch assembly (train-only).  ``_sidecar_coords_mask`` and
+# ``_build_cache_batch_items`` are shared by on-the-fly rollout evaluation.
 # ---------------------------------------------------------------------------
 
 
@@ -897,430 +683,6 @@ def _build_cache_batch_items(
     return items
 
 
-def build_rollout_cache(
-    cfg: Any,
-    checkpoint_path: Path | str,
-    out_root: Path | str,
-    *,
-    parsed_dir: Path | str | None = None,
-    esm_cache_dir: Path | str | None = None,
-    seed: int = DEFAULT_SEED,
-    n_total: int = COHORT_SIZE,
-    n_val: int = INTERNAL_VAL_SIZE,
-    batch_size: int = 32,
-    force: bool = False,
-    device: torch.device | None = None,
-) -> dict[str, Any]:
-    """Generate/refresh the train-only rollout cache (coords + h_enc/h_flow)."""
-    from .cache import cache_pool_name, open_cache_reader
-    from .data import collate_fn
-    from .evaluate import load_model_from_checkpoint
-    from .flow import sample, zero_com
-
-    out_root = Path(out_root)
-    cache_dir = out_root / "rollout_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    parsed_root = Path(parsed_dir or cfg.data.parsed_dir)
-    esm_root = Path(esm_cache_dir or cfg.cache.dir)
-    if device is None:
-        device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu")
-    train_pool = cache_pool_name(cfg, "train")
-    reader = open_cache_reader(str(esm_root), train_pool, drop_pages=False)
-    present = set(reader.meta.get("entries", {}).keys())
-    train_meta = _read_json(parsed_root / "train_meta.json")
-    valid_meta = _read_json(parsed_root / "valid_meta.json")
-    train_recs, val_recs, stats = select_cohort_records(
-        train_meta["records"], valid_meta["records"], present,
-        seed=int(seed), n_total=int(n_total), n_val=int(n_val))
-    selected = [
-        (rec, "internal_val") for rec in val_recs
-    ] + [(rec, "train") for rec in train_recs]
-    offsets: list[tuple[int, int]] = []
-    cursor = 0
-    for rec, _split in selected:
-        length = int(rec["length"])
-        offsets.append((cursor, length))
-        cursor += length
-    total_rows = cursor
-    records_manifest: list[dict[str, Any]] = []
-    for idx, ((rec, split_name), (off, length)) in enumerate(
-        zip(selected, offsets, strict=True)
-    ):
-        records_manifest.append({
-            "index": idx,
-            "file": str(rec["file"]),
-            "chain": str(rec.get("chain", "")),
-            "split": split_name,
-            "length": int(length),
-            "offset": int(off),
-            "cluster": rec.get("cluster"),
-            "missing_frac": float(rec["missing_frac"]),
-            "n_chains_biounit": int(rec["n_chains_biounit"]),
-            "offset_parsed": int(rec["offset"]),
-        })
-    manifest_path = cache_dir / "rollout_manifest.json"
-    manifest = {
-        "format": "foldit-plddt-rollout-cache-v2",
-        "created_at": _utcnow(),
-        "checkpoint": str(checkpoint_path),
-        "split": "train",
-        "cache_pool": train_pool,
-        "seed": int(seed),
-        "n_total": len(records_manifest),
-        "total_rows": int(total_rows),
-        "t_eps": None,
-        "selection_stats": stats,
-        "files": {
-            "coords_pred": "coords_pred.bin",
-            "lddt_true": "lddt_true.bin",
-            "valid": "valid.bin",
-            "h_enc": "h_enc.bin",
-            "h_flow": "h_flow.bin",
-        },
-        "dtypes": {
-            "coords_pred": "float32",
-            "lddt_true": "float32",
-            "valid": "uint8",
-            "h_enc": "float16",
-            "h_flow": "float16",
-        },
-        "stages": {"coords": False, "latents": False},
-        "records": records_manifest,
-    }
-    _write_json(manifest_path, manifest)
-    coords_path = cache_dir / "coords_pred.bin"
-    lddt_path = cache_dir / "lddt_true.bin"
-    valid_path = cache_dir / "valid.bin"
-    enc_path = cache_dir / "h_enc.bin"
-    flow_path = cache_dir / "h_flow.bin"
-
-    def _complete(path: Path, bytes_expected: int) -> bool:
-        return path.is_file() and path.stat().st_size == bytes_expected
-
-    coords_bytes = total_rows * 3 * 4
-    lddt_bytes = total_rows * 4
-    valid_bytes = total_rows
-    stage_coords_ok = (
-        not force
-        and _complete(coords_path, coords_bytes)
-        and _complete(lddt_path, lddt_bytes)
-        and _complete(valid_path, valid_bytes))
-    if not stage_coords_ok:
-        print("[PLDDT:cache] stage A: K=1 rollouts (200-step SDE, τ=1.0)")
-        torch.manual_seed(int(seed))
-        model = load_model_from_checkpoint(
-            cfg, str(checkpoint_path), device)
-        use_amp = (
-            device.type == "cuda" and bool(cfg.training.amp))
-        coords_tmp = coords_path.with_suffix(".bin.tmp")
-        lddt_tmp = lddt_path.with_suffix(".bin.tmp")
-        valid_tmp = valid_path.with_suffix(".bin.tmp")
-        with open(coords_tmp, "wb") as f_coords, \
-                open(lddt_tmp, "wb") as f_lddt, \
-                open(valid_tmp, "wb") as f_valid:
-            with torch.no_grad():
-                for start in range(0, len(selected), int(batch_size)):
-                    batch_slice = selected[start:start + int(batch_size)]
-                    batch_recs = [r for r, _ in batch_slice]
-                    items = _build_cache_batch_items(
-                        cfg, parsed_root, "train", batch_recs, reader)
-                    batch = collate_fn(items, cfg.data.pad_multiple)
-                    esm_emb = batch["esm_emb"].view(
-                        torch.bfloat16).to(device)
-                    valid = batch["mask_1d"].to(device)
-                    with torch.autocast(
-                        device_type=device.type, dtype=torch.bfloat16,
-                        enabled=use_amp,
-                    ):
-                        tokens = model.encode_sequence(esm_emb, valid)
-                    pred = sample(
-                        model, tokens, valid, cfg, num_samples=1,
-                        sampler="sde", tau=1.0, eta=0.05, steps=200)
-                    pred_np = pred.float().cpu().numpy()[:, 0]
-                    for b, rec in enumerate(batch_recs):
-                        length = int(rec["length"])
-                        cp = pred_np[b, :length].astype(np.float32)
-                        mask = batch["mask_1d"][b, :length].numpy()
-                        cp = np.where(mask[:, None] > 0, cp, 0.0)
-                        true = batch["coords"][b, :length].numpy()
-                        lddt_raw = np.asarray(
-                            per_residue_lddt_hard(
-                                cp, true, mask,
-                                cutoff=float(cfg.flow.lddt_cutoff),
-                                thresholds=tuple(
-                                    float(c)
-                                    for c in cfg.flow.lddt_thresholds)),
-                            dtype=np.float64)
-                        valid_lddt = (mask > 0) & np.isfinite(lddt_raw)
-                        lddt = np.where(
-                            valid_lddt, lddt_raw, 0.0).astype(np.float32)
-                        f_coords.write(
-                            cp.astype("<f4", copy=False).tobytes())
-                        f_lddt.write(
-                            lddt.astype("<f4", copy=False).tobytes())
-                        f_valid.write(
-                            valid_lddt.astype(np.uint8).tobytes())
-                    print(
-                        f"[PLDDT:cache] rollouts "
-                        f"{min(start + int(batch_size), len(selected))}"
-                        f"/{len(selected)}")
-        coords_tmp.replace(coords_path)
-        lddt_tmp.replace(lddt_path)
-        valid_tmp.replace(valid_path)
-        del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-    dim = int(cfg.model.d_model)
-    enc_bytes = total_rows * dim * 2
-    flow_bytes = total_rows * dim * 2
-    stage_latents_ok = (
-        not force
-        and _complete(enc_path, enc_bytes)
-        and _complete(flow_path, flow_bytes))
-    if not stage_latents_ok:
-        print("[PLDDT:cache] stage B: t=1.0 latent forward pass")
-        model = load_model_from_checkpoint(
-            cfg, str(checkpoint_path), device)
-        use_amp = (
-            device.type == "cuda" and bool(cfg.training.amp))
-        enc_tmp = enc_path.with_suffix(".bin.tmp")
-        flow_tmp = flow_path.with_suffix(".bin.tmp")
-        with open(coords_path, "rb") as f_cp, \
-                open(valid_path, "rb") as f_v, \
-                open(enc_tmp, "wb") as f_enc, \
-                open(flow_tmp, "wb") as f_flow:
-            with torch.no_grad():
-                for start in range(0, len(selected), int(batch_size)):
-                    batch_slice = selected[start:start + int(batch_size)]
-                    batch_recs = [r for r, _ in batch_slice]
-                    offs = [
-                        offsets[start + j] for j in range(len(batch_recs))]
-                    lengths = [length for _off, length in offs]
-                    items = []
-                    for (off, length), rec in zip(
-                        offs, batch_recs, strict=True):
-                        f_cp.seek(off * 3 * 4)
-                        cp = np.frombuffer(
-                            f_cp.read(length * 3 * 4), dtype=np.float32
-                        ).reshape(length, 3).copy()
-                        f_v.seek(off)
-                        v = np.frombuffer(
-                            f_v.read(length), dtype=np.uint8).copy()
-                        rows = reader.rows(_sequence_hash_rec(rec))
-                        items.append({
-                            "coords": cp,
-                            "mask_1d": v.astype(np.float32),
-                            "segment_ids": np.zeros(length, dtype=np.int64),
-                            "length": length,
-                            "esm_emb": np.asarray(rows, copy=True),
-                        })
-                    batch = collate_fn(items, cfg.data.pad_multiple)
-                    esm_emb = batch["esm_emb"].view(
-                        torch.bfloat16).to(device)
-                    valid = batch["mask_1d"].to(device)
-                    with torch.autocast(
-                        device_type=device.type, dtype=torch.bfloat16,
-                        enabled=use_amp,
-                    ):
-                        tokens = model.encode_sequence(esm_emb, valid)
-                    cp_t = batch["coords"].to(device)
-                    x1 = zero_com(
-                        cp_t.float().nan_to_num(0.0), valid) / \
-                        float(cfg.data.coord_scale)
-                    t_ones = torch.ones(
-                        len(batch_recs), device=device)
-                    with torch.autocast(
-                        device_type=device.type, dtype=torch.bfloat16,
-                        enabled=use_amp,
-                    ):
-                        _out, lat = model(
-                            tokens, x1, t_ones, valid,
-                            return_latents=True)
-                    h_enc = lat["enc"].float().cpu().numpy()
-                    h_flow = lat["flow"].float().cpu().numpy()
-                    for b, length in enumerate(lengths):
-                        f_enc.write(
-                            h_enc[b, :length].astype(
-                                np.float16).tobytes())
-                        f_flow.write(
-                            h_flow[b, :length].astype(
-                                np.float16).tobytes())
-                    print(
-                        f"[PLDDT:cache] latents "
-                        f"{min(start + int(batch_size), len(selected))}"
-                        f"/{len(selected)}")
-        enc_tmp.replace(enc_path)
-        flow_tmp.replace(flow_path)
-        del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-    manifest["stages"] = {"coords": True, "latents": True}
-    manifest["finished_at"] = _utcnow()
-    _write_json(manifest_path, manifest)
-    print(f"[PLDDT:cache] wrote cache to {cache_dir}")
-    return manifest
-
-
-def _sequence_hash_rec(rec: Mapping[str, Any]) -> str:
-    return _sequence_hash(str(rec["seq"]))
-
-
-# ---------------------------------------------------------------------------
-# Rollout cache loading and batching
-# ---------------------------------------------------------------------------
-
-
-def load_rollout_cache(cache_dir: Path | str) -> dict[str, Any]:
-    cache_dir = Path(cache_dir)
-    meta = _read_json(cache_dir / "rollout_manifest.json")
-    total = int(meta["total_rows"])
-    files = meta["files"]
-    dtypes = meta["dtypes"]
-    enc_path = cache_dir / files["h_enc"]
-    flow_path = cache_dir / files["h_flow"]
-    enc_dim = int(enc_path.stat().st_size // (max(total, 1) * 2))
-    flow_dim = int(flow_path.stat().st_size // (max(total, 1) * 2))
-    arrays = {
-        "coords_pred": np.memmap(
-            cache_dir / files["coords_pred"], dtype=np.float32, mode="r",
-            shape=(total, 3)),
-        "lddt_true": np.memmap(
-            cache_dir / files["lddt_true"], dtype=np.float32, mode="r",
-            shape=(total,)),
-        "valid": np.memmap(
-            cache_dir / files["valid"], dtype=np.uint8, mode="r",
-            shape=(total,)),
-        "h_enc": np.memmap(
-            cache_dir / files["h_enc"], dtype=np.float16, mode="r",
-            shape=(total, enc_dim)),
-        "h_flow": np.memmap(
-            cache_dir / files["h_flow"], dtype=np.float16, mode="r",
-            shape=(total, flow_dim)),
-    }
-    splits: dict[str, list[dict[str, Any]]] = {}
-    for rec in meta.get("records", []):
-        splits.setdefault(str(rec["split"]), []).append(rec)
-    for recs in splits.values():
-        recs.sort(key=lambda r: int(r.get("index", 0)))
-    return {
-        "dir": cache_dir,
-        "meta": meta,
-        "arrays": arrays,
-        "splits": splits,
-        "enc_dim": enc_dim,
-        "flow_dim": flow_dim,
-        "dtypes": dtypes,
-    }
-
-
-def collide_rollout_batch(
-    data: Mapping[str, Any],
-    records: Sequence[Mapping[str, Any]],
-    indices: Sequence[int],
-) -> dict[str, torch.Tensor]:
-    arrays = data["arrays"]
-    B = len(indices)
-    lengths = [int(records[i]["length"]) for i in indices]
-    Lmax = max(lengths) if lengths else 1
-    enc_dim = int(data["enc_dim"])
-    flow_dim = int(data["flow_dim"])
-    coords = np.zeros((B, Lmax, 3), dtype=np.float32)
-    lddt = np.zeros((B, Lmax), dtype=np.float32)
-    valid = np.zeros((B, Lmax), dtype=np.float32)
-    h_enc = np.zeros((B, Lmax, enc_dim), dtype=np.float16)
-    h_flow = np.zeros((B, Lmax, flow_dim), dtype=np.float16)
-    for b, idx in enumerate(indices):
-        rec = records[int(idx)]
-        off = int(rec["offset"])
-        length = int(rec["length"])
-        coords[b, :length] = arrays["coords_pred"][off:off + length]
-        lddt[b, :length] = arrays["lddt_true"][off:off + length]
-        valid[b, :length] = (
-            arrays["valid"][off:off + length].astype(np.float32))
-        h_enc[b, :length] = arrays["h_enc"][off:off + length]
-        h_flow[b, :length] = arrays["h_flow"][off:off + length]
-    return {
-        "coords": torch.from_numpy(coords),
-        "lddt": torch.from_numpy(lddt),
-        "valid": torch.from_numpy(valid),
-        "h_enc": torch.from_numpy(h_enc),
-        "h_flow": torch.from_numpy(h_flow),
-    }
-
-
-def _head_logits(
-    head: nn.Module, batch: Mapping[str, torch.Tensor],
-    device: torch.device,
-) -> torch.Tensor:
-    valid = batch["valid"].to(device).float()
-    h_flow = batch["h_flow"].to(device).float()
-    return head(h_flow, valid)
-
-
-def _evaluate_head_split(
-    head: nn.Module,
-    data: Mapping[str, Any],
-    records: Sequence[Mapping[str, Any]],
-    *,
-    device: torch.device,
-    batch_size: int = 16,
-) -> dict[str, Any]:
-    head.eval()
-    sum_abs = 0.0
-    sum_sq = 0.0
-    ce_sum = 0.0
-    ce_rows = 0
-    n_res = 0
-    pred_list: list[np.ndarray] = []
-    true_list: list[np.ndarray] = []
-    with torch.no_grad():
-        for start in range(0, len(records), int(batch_size)):
-            idxs = list(range(start, min(start + int(batch_size),
-                                          len(records))))
-            batch = collide_rollout_batch(data, records, idxs)
-            logits = _head_logits(head, batch, device)
-            valid = batch["valid"].to(device)
-            lddt = batch["lddt"].to(device)
-            pred = expected_plddt(logits, head.bin_centers)
-            mask = finite_lddt_mask(valid, lddt)
-            count = int(mask.sum().item())
-            if count == 0:
-                continue
-            diff = (pred - lddt)[mask]
-            sum_abs += float(diff.abs().sum().item())
-            sum_sq += float((diff ** 2).sum().item())
-            nll = cross_entropy_per_residue(logits, lddt)
-            mask_f = mask.to(nll.dtype)
-            per_row = (nll * mask_f).sum(dim=1) / mask_f.sum(
-                dim=1).clamp_min(1.0)
-            has = mask.any(dim=1)
-            ce_sum += float(per_row[has].sum().item())
-            ce_rows += int(has.sum().item())
-            n_res += count
-            pred_list.append(pred[mask].detach().cpu().numpy())
-            true_list.append(lddt[mask].detach().cpu().numpy())
-    if n_res == 0:
-        return {
-            "ce_nats": float("nan"),
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "spearman": float("nan"),
-            "n_residues": 0,
-        }
-    pred_all = np.concatenate(pred_list) if pred_list else np.zeros(0)
-    true_all = np.concatenate(true_list) if true_list else np.zeros(0)
-    return {
-        "ce_nats": ce_sum / max(ce_rows, 1),
-        "mae": sum_abs / n_res,
-        "rmse": float(math.sqrt(sum_sq / n_res)),
-        "spearman": spearman(pred_all, true_all),
-        "n_residues": int(n_res),
-    }
-
-
 # ---------------------------------------------------------------------------
 # Training
 # ---------------------------------------------------------------------------
@@ -1336,7 +698,6 @@ def _head_config(
 ) -> dict[str, Any]:
     return {
         "head": "sf1",
-        "arch": "simplefold_reference_parity_v1",
         "flow_dim": int(flow_dim),
         "d_model": int(d_model),
         "n_heads": int(n_heads),
@@ -1346,154 +707,6 @@ def _head_config(
         "bin_centers": [float(v) for v in plddt_bin_centers().tolist()],
         "rope_base": float(SF1_ROPE_BASE),
         "num_axes": int(DEFAULT_ROPE_AXES),
-    }
-
-
-def train_plddt_head(
-    cache_dir: Path | str,
-    out_dir: Path | str,
-    *,
-    seed: int = DEFAULT_SEED,
-    epochs: int = DEFAULT_EPOCHS,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    lr: float = DEFAULT_LR,
-    weight_decay: float = DEFAULT_WEIGHT_DECAY,
-    d_model: int = DEFAULT_D_MODEL,
-    n_heads: int = DEFAULT_N_HEADS,
-    n_layers: int = DEFAULT_N_LAYERS,
-    ffn_hidden: int | None = DEFAULT_FFN_HIDDEN,
-    grad_clip: float = 1.0,
-    device: torch.device | None = None,
-    print_every: int = 1,
-) -> dict[str, Any]:
-    """Train the SF1 head on a fixed train-only rollout cache."""
-    data = load_rollout_cache(cache_dir)
-    train_recs = data["splits"].get("train", [])
-    val_recs = data["splits"].get("internal_val", [])
-    if not train_recs or not val_recs:
-        raise ValueError("Rollout cache is missing train/internal_val splits")
-    if device is None:
-        device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu")
-    base_cfg = _head_config(
-        int(data["flow_dim"]), d_model=d_model, n_heads=n_heads,
-        n_layers=n_layers, ffn_hidden=ffn_hidden)
-    torch.manual_seed(int(seed))
-    np.random.seed(int(seed))
-    head = build_plddt_head(base_cfg).to(device)
-    base_cfg["ffn_hidden"] = int(head.ffn_hidden)
-    optimizer = torch.optim.AdamW(
-        head.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(int(epochs), 1))
-    rng = np.random.default_rng(int(seed))
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    history: list[dict[str, Any]] = []
-    best_ce = float("inf")
-    best_epoch = -1
-    best_row: dict[str, Any] | None = None
-    for epoch in range(int(epochs)):
-        head.train()
-        order = rng.permutation(len(train_recs))
-        train_ce_sum = 0.0
-        train_n = 0
-        for start in range(0, len(order), int(batch_size)):
-            idxs = [int(i) for i in order[start:start + int(batch_size)]]
-            if not idxs:
-                continue
-            batch = collide_rollout_batch(data, train_recs, idxs)
-            logits = _head_logits(head, batch, device)
-            valid = batch["valid"].to(device)
-            lddt = batch["lddt"].to(device)
-            loss = masked_bin_cross_entropy(logits, lddt, valid)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(head.parameters(), grad_clip)
-            optimizer.step()
-            mask = finite_lddt_mask(valid, lddt)
-            n_seq = int(mask.any(dim=1).sum().item())
-            train_ce_sum += float(loss.item()) * max(n_seq, 1)
-            train_n += max(n_seq, 1)
-        scheduler.step()
-        train_ce = train_ce_sum / max(train_n, 1)
-        val_metrics = _evaluate_head_split(
-            head, data, val_recs, device=device,
-            batch_size=int(batch_size))
-        row: dict[str, Any] = {
-            "epoch": epoch + 1,
-            "lr": float(optimizer.param_groups[0]["lr"]),
-            "train_ce_nats": train_ce,
-        }
-        for key, value in val_metrics.items():
-            row[f"val_{key}"] = value
-        history.append(row)
-        if (epoch + 1) % max(int(print_every), 1) == 0 or epoch == 0:
-            print(
-                f"[PLDDT:sf1] epoch {epoch + 1}/{epochs} "
-                f"train_ce={train_ce:.4f} "
-                f"val_mae={val_metrics['mae']:.4f} "
-                f"val_rho={val_metrics['spearman']:.4f} "
-                f"val_ce={val_metrics['ce_nats']:.4f}")
-        val_ce = float(val_metrics.get("ce_nats", float("nan")))
-        if np.isfinite(val_ce) and val_ce < best_ce - 1e-9:
-            best_ce = val_ce
-            best_epoch = epoch + 1
-            best_row = dict(row)
-            torch.save(
-                {k: v.detach().cpu() for k, v in head.state_dict().items()},
-                out_dir / "best.pt")
-    if best_epoch < 0:
-        best_epoch = int(epochs)
-        best_row = history[-1] if history else None
-        torch.save(
-            {k: v.detach().cpu() for k, v in head.state_dict().items()},
-            out_dir / "best.pt")
-    final_cfg = dict(base_cfg)
-    final_cfg.update({
-        "n_params": int(count_parameters(head)),
-        "selection_metric": "internal_val_ce50_nats",
-        "best_epoch": int(best_epoch),
-        "history_best": best_row,
-        "training": {
-            "seed": int(seed),
-            "epochs": int(epochs),
-            "batch_size": int(batch_size),
-            "lr": float(lr),
-            "weight_decay": float(weight_decay),
-            "grad_clip": float(grad_clip),
-            "loss": "per_protein_masked_50bin_cross_entropy",
-            "n_train": len(train_recs),
-            "n_internal_val": len(val_recs),
-        },
-        "rollout_cache": str(Path(cache_dir)),
-    })
-    _write_json(out_dir / "config.json", final_cfg)
-    _write_json(out_dir / "train_history.json", {
-        "format": "foldit-plddt-train-history-v1",
-        "head": "sf1",
-        "created_at": _utcnow(),
-        "history": history,
-        "best_epoch": int(best_epoch),
-        "best_row": best_row,
-    })
-    csv_path = out_dir / "train_history.csv"
-    if history:
-        fieldnames: list[str] = []
-        for row in history:
-            for key in row:
-                if key not in fieldnames:
-                    fieldnames.append(key)
-        with open(csv_path, "w", newline="") as fh:
-            writer = csv.DictWriter(fh, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(history)
-    return {
-        "config": final_cfg,
-        "history": history,
-        "best_epoch": int(best_epoch),
-        "best_row": best_row,
-        "n_params": int(count_parameters(head)),
     }
 
 
@@ -1944,22 +1157,17 @@ def select_best_history_row(
     history: Sequence[Mapping[str, Any]],
     *,
     min_step: int = REPLAY_MIN_SELECT_STEP,
-    metric: str = REPLAY_SELECTION_METRIC,
 ) -> dict[str, Any] | None:
-    """Select lowest ``metric`` row whose step is >= ``min_step``.
-
-    By default this selects the disjoint ``id_diag`` 50-bin CE, never the
-    OOD ``valid`` split.
-    """
+    """Select the lowest ``id_diag`` 50-bin CE row at ``step >= min_step``."""
     eligible = [
         dict(row) for row in history
         if int(row.get("step", -1)) >= int(min_step)
-        and np.isfinite(float(row.get(metric, float("nan"))))
+        and np.isfinite(float(row.get(REPLAY_SELECTION_KEY, float("nan"))))
     ]
     if eligible:
         return min(
             eligible, key=lambda row: (
-                float(row[metric]), int(row["step"])))
+                float(row[REPLAY_SELECTION_KEY]), int(row["step"])))
     if history:
         return dict(history[-1])
     return None
@@ -1985,7 +1193,6 @@ def train_plddt_head_onthefly(
     id_k: int = 2,
     eval_every: int = REPLAY_EVAL_EVERY,
     min_select_step: int = REPLAY_MIN_SELECT_STEP,
-    selection_metric: str = REPLAY_SELECTION_METRIC,
     seed: int = DEFAULT_SEED,
     d_model: int = DEFAULT_D_MODEL,
     n_heads: int = DEFAULT_N_HEADS,
@@ -2003,11 +1210,7 @@ def train_plddt_head_onthefly(
 
     if int(rollout_batches) < 1 or int(steps_per_batch) < 1:
         raise ValueError("rollout_batches and steps_per_batch must be > 0")
-    if selection_metric not in REPLAY_SELECTION_LABELS:
-        raise ValueError(
-            f"Unknown selection_metric {selection_metric!r}; expected one "
-            f"of {sorted(REPLAY_SELECTION_LABELS)}")
-    selection_label = REPLAY_SELECTION_LABELS[selection_metric]
+    selection_label = REPLAY_SELECTION_LABEL
     if device is None:
         device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
@@ -2019,7 +1222,10 @@ def train_plddt_head_onthefly(
     reader = open_cache_reader(str(esm_root), train_pool, drop_pages=False)
     present = set(reader.meta.get("entries", {}).keys())
     train_meta = _read_json(parsed_root / "train_meta.json")
-    valid_meta = _read_json(parsed_root / "valid_meta.json")
+    valid_meta_path = parsed_root / "valid_meta.json"
+    valid_meta = (
+        _read_json(valid_meta_path) if valid_meta_path.is_file()
+        else {"records": []})
     id_records, id_meta = _load_id_subset_records(
         id_subset_source, checkpoint_path)
     train_recs, valid_recs, id_diag_recs, stats = select_replay_records(
@@ -2067,12 +1273,24 @@ def train_plddt_head_onthefly(
         _save_val_rollouts(path, rollouts)
         return path, rollouts
 
-    valid_reader = open_cache_reader(
-        str(esm_root), cache_pool_name(cfg, "valid"), drop_pages=False)
-    valid_rollout_path, valid_rollouts = _eval_rollouts(
-        "valid", valid_recs, split="valid", reader_obj=valid_reader,
-        k=int(val_k), rollout_seed=int(seed) + 1000,
-        label="valid-rollouts")
+    valid_reader = None
+    valid_rollout_path: Path | None = None
+    valid_rollouts: dict[str, Any] | None = None
+    if valid_recs:
+        try:
+            valid_reader = open_cache_reader(
+                str(esm_root), cache_pool_name(cfg, "valid"),
+                drop_pages=False)
+        except FileNotFoundError:
+            print(
+                "[PLDDT:onthefly] valid cache pool missing; valid logging "
+                "disabled", flush=True)
+            valid_recs = []
+    if valid_reader is not None:
+        valid_rollout_path, valid_rollouts = _eval_rollouts(
+            "valid", valid_recs, split="valid", reader_obj=valid_reader,
+            k=int(val_k), rollout_seed=int(seed) + 1000,
+            label="valid-rollouts")
     id_rollout_path, id_rollouts = _eval_rollouts(
         "id_diag", id_diag_recs, split="train", reader_obj=reader,
         k=int(id_k), rollout_seed=int(seed) + 2000,
@@ -2179,22 +1397,37 @@ def train_plddt_head_onthefly(
             train_ce_count += 1
             is_last = step == total_steps
             if step % eval_every == 0 or is_last:
-                val_metrics = evaluate_rollout_set(
-                    head, valid_rollouts, device=device)
+                val_metrics = (
+                    evaluate_rollout_set(
+                        head, valid_rollouts, device=device)
+                    if valid_rollouts is not None else None)
                 id_metrics = evaluate_rollout_set(
                     head, id_rollouts, device=device)
                 train_ce = train_ce_sum / max(train_ce_count, 1)
+                valid_ce = float(
+                    val_metrics["ce_nats"]
+                ) if val_metrics is not None else float("nan")
+                valid_mae = float(
+                    val_metrics["mae"]
+                ) if val_metrics is not None else float("nan")
+                valid_ece = float(
+                    val_metrics["ece"]
+                ) if val_metrics is not None else float("nan")
+                valid_pooled_rho = float(
+                    val_metrics["spearman"]
+                ) if val_metrics is not None else float("nan")
+                valid_prot_rho = float(
+                    val_metrics["protein_rho"]
+                ) if val_metrics is not None else float("nan")
                 row: dict[str, Any] = {
                     "step": int(step),
                     "fresh_rollouts_seen": int(fresh_rollouts),
                     "train_ce": float(train_ce),
-                    "valid_ce": float(val_metrics["ce_nats"]),
-                    "valid_mae": float(val_metrics["mae"]),
-                    "valid_ece": float(val_metrics["ece"]),
-                    "valid_pooled_rho": float(
-                        val_metrics["spearman"]),
-                    "valid_prot_rho": float(
-                        val_metrics["protein_rho"]),
+                    "valid_ce": valid_ce,
+                    "valid_mae": valid_mae,
+                    "valid_ece": valid_ece,
+                    "valid_pooled_rho": valid_pooled_rho,
+                    "valid_prot_rho": valid_prot_rho,
                     "id_ce": float(id_metrics["ce_nats"]),
                     "id_mae": float(id_metrics["mae"]),
                     "id_ece": float(id_metrics["ece"]),
@@ -2214,16 +1447,13 @@ def train_plddt_head_onthefly(
                         f"[PLDDT:replay] step {step}/{total_steps} "
                         f"fresh={fresh_rollouts} "
                         f"train_ce={train_ce:.4f} "
-                        f"valid_ce={val_metrics['ce_nats']:.4f} "
-                        f"valid_mae={val_metrics['mae']:.4f} "
-                        f"valid_rho={val_metrics['spearman']:.4f} "
+                        f"valid_ce={valid_ce:.4f} "
+                        f"valid_mae={valid_mae:.4f} "
+                        f"valid_rho={valid_pooled_rho:.4f} "
                         f"id_ce={id_metrics['ce_nats']:.4f} "
                         f"id_mae={id_metrics['mae']:.4f}",
                         flush=True)
-                select_value = (
-                    val_metrics["ce_nats"]
-                    if selection_metric == "valid_ce"
-                    else id_metrics["ce_nats"])
+                select_value = id_metrics["ce_nats"]
                 if (
                     step >= int(min_select_step)
                     and np.isfinite(select_value)
@@ -2244,22 +1474,21 @@ def train_plddt_head_onthefly(
     torch.save(last_state, out_dir / "last.pt")
     if best_step < 0:
         fallback_row = select_best_history_row(
-            history, min_step=int(min_select_step),
-            metric=selection_metric)
+            history, min_step=int(min_select_step))
         best_row = fallback_row
         best_step = int(fallback_row["step"]) if fallback_row else total_steps
         best_ce = (
-            float(fallback_row[selection_metric])
+            float(fallback_row[REPLAY_SELECTION_KEY])
             if fallback_row and np.isfinite(
                 float(fallback_row.get(
-                    selection_metric, float("nan"))))
+                    REPLAY_SELECTION_KEY, float("nan"))))
             else float("inf"))
         torch.save(last_state, out_dir / "best.pt")
     final_cfg = dict(base_cfg)
     final_cfg.update({
         "n_params": int(count_parameters(head)),
         "selection_metric": selection_label,
-        "selection_metric_key": selection_metric,
+        "selection_metric_key": REPLAY_SELECTION_KEY,
         "best_step": int(best_step),
         "history_best": best_row,
         "training": {
@@ -2297,13 +1526,18 @@ def train_plddt_head_onthefly(
             "num_samples": 1,
         },
         "eval_rollouts": {
-            "valid": {
-                "path": valid_rollout_path.name,
-                "K": int(val_k),
-                "seed": int(seed) + 1000,
-                "mask_no_match_nan_count": int(
-                    valid_rollouts["mask_no_match_nan_count"]),
-            },
+            "valid": (
+                {
+                    "path": (
+                        valid_rollout_path.name
+                        if valid_rollout_path is not None else None),
+                    "K": int(val_k),
+                    "seed": int(seed) + 1000,
+                    "mask_no_match_nan_count": int(
+                        valid_rollouts["mask_no_match_nan_count"]),
+                }
+                if valid_rollouts is not None else None
+            ),
             "id_diag": {
                 "path": id_rollout_path.name,
                 "K": int(id_k),
@@ -2356,7 +1590,7 @@ def train_plddt_head_onthefly(
             "valid_eval_size": len(valid_recs),
             "id_diag_size": len(id_diag_recs),
             "selection_metric": selection_label,
-            "selection_metric_key": selection_metric,
+            "selection_metric_key": REPLAY_SELECTION_KEY,
             "min_select_step": int(min_select_step),
         },
         "stats": stats,
@@ -2397,14 +1631,19 @@ def train_plddt_head_onthefly(
             "samples_per_protein": 1,
         },
         "eval_rollouts": {
-            "valid": {
-                "path": valid_rollout_path.name,
-                "K": int(val_k),
-                "seed": int(seed) + 1000,
-                "n_rollouts": int(len(valid_recs) * int(val_k)),
-                "mask_no_match_nan_count": int(
-                    valid_rollouts["mask_no_match_nan_count"]),
-            },
+            "valid": (
+                {
+                    "path": (
+                        valid_rollout_path.name
+                        if valid_rollout_path is not None else None),
+                    "K": int(val_k),
+                    "seed": int(seed) + 1000,
+                    "n_rollouts": int(len(valid_recs) * int(val_k)),
+                    "mask_no_match_nan_count": int(
+                        valid_rollouts["mask_no_match_nan_count"]),
+                }
+                if valid_rollouts is not None else None
+            ),
             "id_diag": {
                 "path": id_rollout_path.name,
                 "K": int(id_k),
@@ -2451,18 +1690,24 @@ def train_plddt_head_onthefly(
             "id_k": int(id_k),
             "seed": int(seed),
         },
-        "validation_rollouts": {
-            "path": valid_rollout_path.name,
-            "K": int(val_k),
-            "seed": int(seed) + 1000,
-            "n_rollouts": int(len(valid_recs) * int(val_k)),
-            "mask_no_match_nan_count": int(
-                valid_rollouts["mask_no_match_nan_count"]),
-        },
+        "validation_rollouts": (
+            {
+                "path": (
+                    valid_rollout_path.name
+                    if valid_rollout_path is not None else None),
+                "K": int(val_k),
+                "seed": int(seed) + 1000,
+                "n_rollouts": int(len(valid_recs) * int(val_k)),
+                "mask_no_match_nan_count": int(
+                    valid_rollouts["mask_no_match_nan_count"]),
+            }
+            if valid_rollouts is not None else None
+        ),
         "mask_no_match_nan_count": {
             "train_rollouts": int(train_nan_total),
-            "valid_rollouts": int(
-                valid_rollouts["mask_no_match_nan_count"]),
+            "valid_rollouts": (
+                int(valid_rollouts["mask_no_match_nan_count"])
+                if valid_rollouts is not None else None),
             "id_diag_rollouts": int(
                 id_rollouts["mask_no_match_nan_count"]),
         },
@@ -2526,8 +1771,8 @@ def _valid_sequences_for_archives(
         rec = lookup.get((str(pid), str(chain)))
         if rec is None:
             raise ValueError(
-                f"Valid archive protein {pid} chain {chain} is not in the "
-                "filtered valid dataset")
+                f"Archive protein {pid} chain {chain} is not in the "
+                f"filtered {split} dataset")
         if int(rec["length"]) != int(length):
             raise ValueError(
                 f"Length mismatch for {pid} chain {chain}: archive "
@@ -2549,7 +1794,7 @@ def evaluate_plddt_heads(
     max_proteins: int | None = None,
     split: str = "valid",
 ) -> dict[str, Any]:
-    """Evaluate the SF1 pLDDT head on valid incl. 250-draw reranking."""
+    """Evaluate the SF1 pLDDT head on ``split`` incl. 250-draw reranking."""
     from .cache import (cache_pool_name, open_cache_reader,
                        sequence_checksum)
     from .evaluate import load_model_from_checkpoint
@@ -2561,7 +1806,7 @@ def evaluate_plddt_heads(
     archives_dir = Path(archives_dir)
     out_dir = (
         Path(out_dir) if out_dir is not None
-        else plddt_root / "eval_valid")
+        else plddt_root / f"eval_{split}")
     out_dir.mkdir(parents=True, exist_ok=True)
     if int(chunk_size) < 25:
         raise ValueError("chunk_size must be >= 25 for K=25 mean metrics")
@@ -2571,15 +1816,9 @@ def evaluate_plddt_heads(
     head, head_cfg = load_plddt_head(
         plddt_root, device, checkpoint=head_checkpoint)
     if checkpoint_path is None:
-        for rel in (
-            "train_manifest.json",
-            "rollout_cache/rollout_manifest.json",
-        ):
-            path = plddt_root / rel
-            if path.is_file():
-                checkpoint_path = _read_json(path).get("checkpoint")
-                if checkpoint_path:
-                    break
+        manifest_path = plddt_root / "train_manifest.json"
+        if manifest_path.is_file():
+            checkpoint_path = _read_json(manifest_path).get("checkpoint")
     if checkpoint_path is None:
         raise ValueError("checkpoint_path is required")
     archive_paths = sorted(
@@ -2813,11 +2052,11 @@ def evaluate_plddt_heads(
     arrays_out: dict[str, Any] = dict(shared)
     for key, arr in per_head.items():
         arrays_out[f"sf1_{key}"] = arr
-    npz_path = out_dir / "plddt_valid.npz"
+    npz_path = out_dir / f"plddt_{split}.npz"
     np.savez_compressed(npz_path, **arrays_out)
     summary = _summarize_plddt_eval(
         arrays_out, sf1_cfg=head_cfg, archives_dir=archives_dir,
-        checkpoint=str(checkpoint_path), M=M, K=K, N=N,
+        checkpoint=str(checkpoint_path), M=M, K=K, N=N, split=split,
         mask_no_match_excluded_residues=excluded_no_match)
     _write_json(out_dir / "plddt_eval_summary.json", summary)
     return summary
@@ -2862,6 +2101,7 @@ def _summarize_plddt_eval(
     M: int,
     K: int,
     N: int,
+    split: str = "valid",
     mask_no_match_excluded_residues: int = 0,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
@@ -2870,6 +2110,7 @@ def _summarize_plddt_eval(
         "N": int(N),
         "M": int(M),
         "K": int(K),
+        "split": str(split),
         "total_draws": int(M * K),
         "archives_dir": str(archives_dir),
         "checkpoint": str(checkpoint),
@@ -2879,8 +2120,7 @@ def _summarize_plddt_eval(
             "sf1": {
                 "path": "sf1_head",
                 "n_params": sf1_cfg.get("n_params"),
-                "best_step": sf1_cfg.get(
-                    "best_step", sf1_cfg.get("best_epoch")),
+                "best_step": sf1_cfg.get("best_step"),
                 "config": dict(sf1_cfg),
             },
         },
@@ -2950,6 +2190,636 @@ def _summarize_plddt_eval(
 
 
 # ---------------------------------------------------------------------------
+# Canonical shift-ladder pLDDT diagnostics
+# ---------------------------------------------------------------------------
+
+DIAG_RELIABILITY_ARRAYS: tuple[str, ...] = (
+    "id_ids",
+    "id_chains",
+    "id_sf1_plddt_prot",
+    "id_internal_val_mask",
+    "den_ids",
+    "den_sf1_plddt_prot",
+)
+
+_DIAG_SOLVED_TM = 0.70
+_DIAG_FAILED_TM = 0.50
+
+
+def _rung_metrics(
+    plddt_res: np.ndarray,
+    plddt_prot: np.ndarray,
+    valid: np.ndarray,
+    true_res: np.ndarray,
+    true_prot: np.ndarray,
+    tm: np.ndarray,
+) -> dict[str, Any]:
+    mask = np.asarray(valid, dtype=bool)
+    p_res = np.asarray(plddt_res, dtype=np.float64)[mask]
+    t_res = np.asarray(true_res, dtype=np.float64)[mask]
+    finite = np.isfinite(p_res) & np.isfinite(t_res)
+    p_res, t_res = p_res[finite], t_res[finite]
+    diff = p_res - t_res
+    ece_res = calibration_stats(plddt_res, true_res, mask, n_bins=10)["ece"]
+    ece_prot = calibration_stats(
+        plddt_prot, true_prot, None, n_bins=10)["ece"]
+    prot_rho = spearman(
+        1.0 - np.asarray(plddt_prot, dtype=np.float64),
+        1.0 - np.asarray(tm, dtype=np.float64))
+    pooled_rho = spearman(1.0 - p_res, 1.0 - t_res)
+    widths: list[float] = []
+    for i in range(mask.shape[0]):
+        v = mask[i]
+        if not v.any():
+            continue
+        pr = np.asarray(plddt_res[i], dtype=np.float64)[v]
+        tr = np.asarray(true_res[i], dtype=np.float64)[v]
+        keep = np.isfinite(pr) & np.isfinite(tr)
+        if int(keep.sum()) >= 3:
+            widths.append(spearman(1.0 - pr[keep], 1.0 - tr[keep]))
+    finite_widths = [w for w in widths if np.isfinite(w)]
+    return {
+        "n_proteins": int(len(plddt_prot)),
+        "mean_plddt_protein": float(np.nanmean(plddt_prot)),
+        "mean_plddt_residue": (
+            float(np.nanmean(p_res)) if p_res.size else float("nan")),
+        "mean_true_lddt_protein": float(np.nanmean(true_prot)),
+        "signed_bias_residue": (
+            float(np.nanmean(diff)) if diff.size else float("nan")),
+        "mae_residue": (
+            float(np.nanmean(np.abs(diff))) if diff.size else float("nan")),
+        "rmse_residue": (
+            float(np.sqrt(np.nanmean(diff ** 2)))
+            if diff.size else float("nan")),
+        "ece10_residue": float(ece_res),
+        "ece10_protein": float(ece_prot),
+        "protein_rho_vs_1mTM": float(prot_rho),
+        "pooled_residue_rho_vs_1mLDdt": float(pooled_rho),
+        "within_chain_median_rho": (
+            float(np.median(finite_widths))
+            if finite_widths else float("nan")),
+    }
+
+
+def _truthless_rung_metrics(
+    plddt_res: np.ndarray,
+    plddt_prot: np.ndarray,
+    valid: np.ndarray,
+) -> dict[str, Any]:
+    mask = np.asarray(valid, dtype=bool)
+    vals = np.asarray(plddt_res, dtype=np.float64)[mask]
+    return {
+        "n_proteins": int(len(plddt_prot)),
+        "mean_plddt_protein": float(np.nanmean(plddt_prot)),
+        "mean_plddt_residue": (
+            float(np.nanmean(vals)) if vals.size else float("nan")),
+    }
+
+
+def _subset_rung_metrics(
+    rung: Mapping[str, Any], index: np.ndarray
+) -> dict[str, Any]:
+    idx = np.asarray(index, dtype=int)
+    return _rung_metrics(
+        np.asarray(rung["plddt_res"])[idx],
+        np.asarray(rung["plddt_prot"])[idx],
+        np.asarray(rung["valid"])[idx],
+        np.asarray(rung["true_res"])[idx],
+        np.asarray(rung["true_prot"])[idx],
+        np.asarray(rung["tm_mean"])[idx],
+    )
+
+
+def _auroc_pair(
+    ref_map: Mapping[tuple[str, str], float],
+    ref_keys: Sequence[tuple[str, str]],
+    other_map: Mapping[tuple[str, str], float],
+    other_keys: Sequence[tuple[str, str]],
+) -> float:
+    sa = np.array([ref_map[k] for k in ref_keys], dtype=np.float64)
+    sb = np.array([other_map[k] for k in other_keys], dtype=np.float64)
+    labels = np.r_[np.zeros(len(sa)), np.ones(len(sb))]
+    return float(auroc(np.r_[sa, sb], labels))
+
+
+def _mean_std(values: np.ndarray) -> dict[str, Any]:
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return {
+            "mean": None,
+            "median": None,
+            "std": None,
+            "fraction_positive": None,
+            "n": 0,
+        }
+    return {
+        "mean": float(finite.mean()),
+        "median": float(np.median(finite)),
+        "std": float(finite.std(ddof=1)) if finite.size > 1 else 0.0,
+        "fraction_positive": float((finite > 0).mean()),
+        "n": int(finite.size),
+    }
+
+
+def _within_rho(plddt250: np.ndarray, target: np.ndarray) -> np.ndarray:
+    out = np.full(plddt250.shape[0], np.nan, dtype=np.float64)
+    for i in range(plddt250.shape[0]):
+        value = spearman(plddt250[i], target[i])
+        if np.isfinite(value):
+            out[i] = value
+    return out
+
+
+def build_plddt_diagnostics(
+    rungs: Mapping[str, Mapping[str, Any]],
+    *,
+    id_train_mask: np.ndarray,
+    id_internal_val_mask: np.ndarray,
+    reranking: Mapping[str, Any],
+    out_dir: Path | str,
+) -> dict[str, Any]:
+    """Assemble canonical pLDDT diagnostics JSON + slim reliability arrays."""
+    from .shift_ladder import bootstrap_auroc_ci
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rung_names = ("id", "near_ood", "denovo", "shuffled")
+    metrics: dict[str, dict[str, Any]] = {}
+    for name in rung_names:
+        rung = rungs[name]
+        if bool(rung.get("has_truth", True)):
+            metrics[name] = _rung_metrics(
+                np.asarray(rung["plddt_res"]),
+                np.asarray(rung["plddt_prot"]),
+                np.asarray(rung["valid"]),
+                np.asarray(rung["true_res"]),
+                np.asarray(rung["true_prot"]),
+                np.asarray(rung["tm_mean"]),
+            )
+        else:
+            metrics[name] = _truthless_rung_metrics(
+                np.asarray(rung["plddt_res"]),
+                np.asarray(rung["plddt_prot"]),
+                np.asarray(rung["valid"]),
+            )
+    keys = {
+        name: list(zip(
+            [str(x) for x in rungs[name]["ids"]],
+            [str(x) for x in rungs[name]["chains"]],
+        ))
+        for name in rung_names
+    }
+    id_rung = rungs["id"]
+    train_mask = np.asarray(id_train_mask, dtype=bool)
+    val_mask = np.asarray(id_internal_val_mask, dtype=bool)
+    disjoint_mask = ~train_mask
+    split_metrics = {
+        "all": metrics["id"],
+        "internal_val": (
+            _subset_rung_metrics(id_rung, np.flatnonzero(val_mask))
+            if val_mask.any() else {}),
+        "plddt_train": (
+            _subset_rung_metrics(id_rung, np.flatnonzero(train_mask))
+            if train_mask.any() else {}),
+    }
+    plddt_map = {
+        name: {
+            (str(pid), str(chain)): 1.0 - float(prot)
+            for (pid, chain), prot in zip(
+                keys[name],
+                np.asarray(rungs[name]["plddt_prot"], dtype=np.float64),
+                strict=True,
+            )
+        }
+        for name in rung_names
+    }
+    near_tm = np.asarray(rungs["near_ood"]["tm_mean"], dtype=np.float64)
+    near_keys = keys["near_ood"]
+    solved_keys = [
+        key for key, tm in zip(near_keys, near_tm, strict=True)
+        if np.isfinite(tm) and float(tm) >= _DIAG_SOLVED_TM]
+    failed_keys = [
+        key for key, tm in zip(near_keys, near_tm, strict=True)
+        if np.isfinite(tm) and float(tm) < _DIAG_FAILED_TM]
+    pair_specs = (
+        ("ID_vs_NearOOD", "id", keys["id"], "near_ood", keys["near_ood"]),
+        ("ID_vs_NearOOD_Solved", "id", keys["id"], "near_ood",
+         solved_keys),
+        ("ID_vs_NearOOD_Failed", "id", keys["id"], "near_ood",
+         failed_keys),
+        ("ID_vs_DeNovo", "id", keys["id"], "denovo", keys["denovo"]),
+        ("ID_vs_Shuffled", "id", keys["id"], "shuffled",
+         keys["shuffled"]),
+        ("NearOOD_vs_DeNovo", "near_ood", keys["near_ood"], "denovo",
+         keys["denovo"]),
+        ("NearOOD_vs_Shuffled", "near_ood", keys["near_ood"], "shuffled",
+         keys["shuffled"]),
+        ("DeNovo_vs_Shuffled", "denovo", keys["denovo"], "shuffled",
+         keys["shuffled"]),
+    )
+    pairs: dict[str, float] = {}
+    ci_blocks: dict[str, dict[str, Any]] = {}
+    for name, ref_name, ref_keys, other_name, other_keys in pair_specs:
+        ref_scores = [plddt_map[ref_name][key] for key in ref_keys]
+        other_scores = [plddt_map[other_name][key] for key in other_keys]
+        pairs[name] = _auroc_pair(
+            plddt_map[ref_name], ref_keys,
+            plddt_map[other_name], other_keys)
+        ci_blocks[name] = bootstrap_auroc_ci(ref_scores, other_scores)
+    summary: dict[str, Any] = {
+        "format": "foldit-plddt-diagnostics-summary-v3",
+        "created_at": _utcnow(),
+        "shift_ladder": {
+            "rungs": {
+                name: {
+                    "n": len(keys[name]),
+                    "has_truth": bool(rungs[name].get("has_truth", True)),
+                    "sf1": metrics[name],
+                }
+                for name in rung_names
+            },
+            "id_overlap_with_train_split": {
+                "n_total": int(len(keys["id"])),
+                "n_internal_val": int(val_mask.sum()),
+                "n_plddt_train": int(train_mask.sum()),
+                "n_disjoint": int(disjoint_mask.sum()),
+                "sf1": split_metrics,
+            },
+            "ood_auroc": {"id_all": {"plddt_sf1": pairs}},
+            "ood_auroc_ci": {"id_all": {"plddt_sf1": ci_blocks}},
+        },
+        "reranking": {
+            "within_protein_rank_correlations": dict(
+                reranking.get("within_protein_rank_correlations") or {}),
+            "single_model_reranking": dict(
+                reranking.get("single_model_reranking") or {}),
+        },
+    }
+    arrays = {
+        "id_ids": np.asarray([str(x) for x in id_rung["ids"]]),
+        "id_chains": np.asarray([str(x) for x in id_rung["chains"]]),
+        "id_sf1_plddt_prot": np.asarray(
+            id_rung["plddt_prot"], dtype=np.float32),
+        "id_internal_val_mask": val_mask.astype(bool),
+        "den_ids": np.asarray(
+            [str(x) for x in rungs["denovo"]["ids"]]),
+        "den_sf1_plddt_prot": np.asarray(
+            rungs["denovo"]["plddt_prot"], dtype=np.float32),
+    }
+    _write_json(out_dir / "summary.json", summary)
+    np.savez_compressed(
+        out_dir / "shift_ladder_plddt_arrays.npz", **arrays)
+    return summary
+
+
+@torch.no_grad()
+def _evaluate_plddt_rung(
+    cfg: Any,
+    model_00: nn.Module,
+    head: nn.Module,
+    *,
+    name: str,
+    archive_path: Path,
+    cache_dir: Path,
+    pool: str,
+    seq_by_key: Mapping[tuple[str, str], str],
+    has_truth: bool,
+    device: torch.device,
+) -> dict[str, Any]:
+    from .cache import open_cache_reader, sequence_checksum
+    from .flow import zero_com
+
+    with np.load(archive_path, allow_pickle=False) as data:
+        coords = np.asarray(data["coords"], dtype=np.float32)
+        valid_raw = np.asarray(data["valid"], dtype=np.float32)
+        lengths = [int(x) for x in data["lengths"]]
+        ids = [str(x) for x in data["ids"]]
+        chains = [str(x) for x in data["chains"]]
+        lddt = (
+            np.asarray(data["lddt_hard"], dtype=np.float32)
+            if has_truth and "lddt_hard" in data.files else None)
+        tm_arr = (
+            np.asarray(data["tm_vs_true"], dtype=np.float32)
+            if has_truth and "tm_vs_true" in data.files else None)
+    seqs: list[str] = []
+    for pid, chain, length in zip(ids, chains, lengths, strict=True):
+        seq = seq_by_key.get((pid, chain))
+        if seq is None:
+            raise KeyError(f"{name}: missing sequence for {pid} {chain}")
+        if len(seq) != length:
+            raise ValueError(
+                f"{name}: seq length {len(seq)} != {length} for {pid}")
+        seqs.append(seq)
+    reader = open_cache_reader(str(cache_dir), pool, drop_pages=False)
+    n, k, lmax = coords.shape[0], coords.shape[1], coords.shape[2]
+    plddt_res = np.zeros((n, lmax), dtype=np.float32)
+    plddt_prot = np.zeros(n, dtype=np.float32)
+    true_res = np.zeros((n, lmax), dtype=np.float32)
+    true_prot = np.zeros(n, dtype=np.float32)
+    tm_mean = np.zeros(n, dtype=np.float32)
+    valid_eff = np.zeros((n, lmax), dtype=np.float32)
+    use_amp = device.type == "cuda" and bool(cfg.training.amp)
+    centers = plddt_bin_centers(
+        N_PLDDT_BINS, device=device, dtype=torch.float32)
+    scale = float(cfg.data.coord_scale)
+    for i in range(n):
+        length = lengths[i]
+        v_pad = valid_raw[i, :length] > 0
+        if has_truth and lddt is not None:
+            tr = np.nanmean(lddt[i], axis=0)[:length]
+            v_eff = v_pad & np.isfinite(tr)
+            true_res[i, :length] = np.where(v_eff, tr, 0.0)
+        else:
+            v_eff = v_pad
+        valid_eff[i, :length] = v_eff.astype(np.float32)
+        rows = np.asarray(
+            reader.rows(sequence_checksum(seqs[i])),
+            copy=True).astype(np.uint16)
+        esm_t = torch.from_numpy(rows).view(torch.bfloat16).to(
+            device)[None]
+        valid_1 = torch.from_numpy(
+            v_pad.astype(np.float32))[None].to(device)
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16,
+            enabled=use_amp,
+        ):
+            tokens_1 = model_00.encode_sequence(esm_t, valid_1)
+        coords_b = torch.from_numpy(
+            coords[i, :, :length, :].astype(np.float32)).to(
+            device).float()
+        valid_b = valid_1.expand(k, length)
+        tokens_b = tokens_1.expand(k, length, tokens_1.shape[-1])
+        x1 = zero_com(coords_b, valid_b) / scale
+        t_ones = torch.ones(k, device=device)
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16,
+            enabled=use_amp,
+        ):
+            _out, lat = model_00(
+                tokens_b, x1, t_ones, valid_b, return_latents=True)
+        logits = head(lat["flow"].float(), valid_b)
+        p_draw = expected_plddt(logits, centers)
+        p_mean = p_draw.mean(dim=0).cpu().numpy()
+        plddt_res[i, :length] = p_mean
+        plddt_prot[i] = (
+            float(p_mean[v_eff].mean()) if v_eff.any() else float("nan"))
+        if has_truth and tm_arr is not None:
+            true_prot[i] = (
+                float(true_res[i, :length][v_eff].mean())
+                if v_eff.any() else float("nan"))
+            tm_mean[i] = float(np.asarray(tm_arr[i]).mean())
+        if (i + 1) % 50 == 0 or i == 0:
+            print(f"[PLDDT:diagnostics] {name} {i + 1}/{n}", flush=True)
+    return {
+        "ids": ids,
+        "chains": chains,
+        "lengths": lengths,
+        "valid": valid_eff,
+        "plddt_res": plddt_res,
+        "plddt_prot": plddt_prot,
+        "has_truth": bool(has_truth),
+        "true_res": true_res,
+        "true_prot": true_prot,
+        "tm_mean": tm_mean,
+    }
+
+
+def _reranking_diagnostics(
+    *,
+    eval_npz: Path,
+    single_eval_npz: Path,
+    archives_dir: Path,
+    single_samples: Path,
+) -> dict[str, Any]:
+    with np.load(eval_npz, allow_pickle=False) as data:
+        de_sf1_250 = np.asarray(data["sf1_plddt250"], dtype=np.float64)
+        de_valid = np.asarray(data["valid"], dtype=bool)
+        de_lengths = [int(x) for x in data["lengths"]]
+    with np.load(single_eval_npz, allow_pickle=False) as data:
+        sm_sf1_250 = np.asarray(data["sf1_plddt250"], dtype=np.float64)
+        sm_valid = np.asarray(data["valid"], dtype=bool)
+    tm_models: list[np.ndarray] = []
+    lddt_models: list[np.ndarray] = []
+    for path in sorted(archives_dir.glob("model_*/samples.npz")):
+        with np.load(path, allow_pickle=False) as data:
+            tm_models.append(
+                np.asarray(data["tm_vs_true"], dtype=np.float64))
+            lddt_models.append(
+                np.asarray(data["lddt_hard"], dtype=np.float32))
+    tm_stack = np.stack(tm_models, axis=0)
+    lddt_stack = np.stack(lddt_models, axis=0)
+    m_count, n_prot, k_draws = tm_stack.shape
+    n_draws = m_count * k_draws
+    de_tm250 = tm_stack.transpose(1, 0, 2).reshape(n_prot, n_draws)
+    de_lddt250 = lddt_stack.transpose(1, 0, 2, 3).reshape(
+        n_prot, n_draws, lddt_stack.shape[-1])
+    de_lddt_mean_draw = np.zeros((n_prot, n_draws), dtype=np.float64)
+    for i in range(n_prot):
+        v = de_valid[i, :de_lengths[i]]
+        de_lddt_mean_draw[i] = (
+            de_lddt250[i, :, :de_lengths[i]][:, v].mean(axis=1))
+    with np.load(single_samples, allow_pickle=False) as data:
+        sm_tm250 = np.asarray(data["tm_vs_true"], dtype=np.float64)
+        sm_lddt250 = np.asarray(data["lddt_hard"], dtype=np.float32)
+        sm_medoid = np.asarray(data["medoid"], dtype=np.int64)
+        sm_lengths = [int(x) for x in data["lengths"]]
+    sm_lddt_mean_draw = np.zeros_like(sm_tm250)
+    sm_lddt_medoid = np.zeros(n_prot, dtype=np.float64)
+    for i in range(n_prot):
+        v = sm_valid[i, :sm_lengths[i]]
+        sm_lddt_mean_draw[i] = (
+            sm_lddt250[i, :, :sm_lengths[i]][:, v].mean(axis=1))
+        sm_lddt_medoid[i] = float(
+            sm_lddt250[i, int(sm_medoid[i]), :sm_lengths[i]][v].mean())
+    own = de_sf1_250[:, :k_draws]
+    other = de_sf1_250[:, k_draws:]
+    sm_rho_tm = _within_rho(sm_sf1_250, sm_tm250)
+    sm_rho_lddt = _within_rho(sm_sf1_250, sm_lddt_mean_draw)
+    de_rho_tm = _within_rho(de_sf1_250, de_tm250)
+    de_rho_lddt = _within_rho(de_sf1_250, de_lddt_mean_draw)
+    de_own_rho_tm = _within_rho(own, de_tm250[:, :k_draws])
+    de_own_rho_lddt = _within_rho(own, de_lddt_mean_draw[:, :k_draws])
+    de_other_rho_tm = _within_rho(other, de_tm250[:, k_draws:])
+    de_other_rho_lddt = _within_rho(other, de_lddt_mean_draw[:, k_draws:])
+    single_summary = _read_json(
+        single_eval_npz.parent / "plddt_eval_summary.json")
+    deep_summary = _read_json(
+        eval_npz.parent / "plddt_eval_summary.json")
+    single_block = single_summary["reranking"]["sf1"]
+    deep_block = deep_summary["reranking"]["sf1"]
+    rho_comparison = {
+        "sf1": {
+            "single_model_k250": {
+                "rho_tm": _mean_std(sm_rho_tm),
+                "rho_hard_lddt": _mean_std(sm_rho_lddt),
+                "summary_rank_rho_tm": single_block.get(
+                    "rank_rho_tm_mean"),
+                "summary_rank_rho_lddt": single_block.get(
+                    "rank_rho_lddt_mean"),
+            },
+            "deep_ensemble_250": {
+                "rho_tm": _mean_std(de_rho_tm),
+                "rho_hard_lddt": _mean_std(de_rho_lddt),
+                "summary_rank_rho_tm": deep_block.get(
+                    "rank_rho_tm_mean"),
+                "summary_rank_rho_lddt": deep_block.get(
+                    "rank_rho_lddt_mean"),
+            },
+            "deep_model00_25": {
+                "rho_tm": _mean_std(de_own_rho_tm),
+                "rho_hard_lddt": _mean_std(de_own_rho_lddt),
+            },
+            "deep_model01_09_225": {
+                "rho_tm": _mean_std(de_other_rho_tm),
+                "rho_hard_lddt": _mean_std(de_other_rho_lddt),
+            },
+        }
+    }
+    own25_idx = np.argmax(sm_sf1_250[:, :k_draws], axis=1)
+    single_rerank = {
+        "sf1": {
+            "tm_mean": float(sm_tm250.mean()),
+            "tm_medoid": float(
+                sm_tm250[np.arange(n_prot), sm_medoid].mean()),
+            "tm_reranked": float(single_block["tm_reranked_mean"]),
+            "tm_reranked_model00_only25": float(
+                sm_tm250[np.arange(n_prot), own25_idx].mean()),
+            "tm_oracle_250": float(sm_tm250.max(axis=1).mean()),
+            "hard_lddt_mean": float(sm_lddt_mean_draw.mean()),
+            "hard_lddt_medoid": float(sm_lddt_medoid.mean()),
+            "hard_lddt_reranked": float(
+                single_block["hard_lddt_reranked_mean"]),
+            "hard_lddt_oracle_250": float(
+                sm_lddt_mean_draw.max(axis=1).mean()),
+            "rank_rho_tm_mean": float(
+                single_block["rank_rho_tm_mean"]),
+            "rank_rho_lddt_mean": float(
+                single_block["rank_rho_lddt_mean"]),
+        }
+    }
+    return {
+        "within_protein_rank_correlations": rho_comparison,
+        "single_model_reranking": single_rerank,
+    }
+
+
+def run_plddt_diagnostics(
+    cfg: Any,
+    *,
+    checkpoint_path: Path | str,
+    head_dir: Path | str,
+    head_checkpoint: Path | str | None = None,
+    shift_dir: Path | str,
+    eval_dir: Path | str,
+    single_eval_dir: Path | str,
+    archives_dir: Path | str,
+    single_samples: Path | str,
+    train_manifest: Path | str,
+    out_dir: Path | str,
+    split: str = "valid",
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Compute and write canonical shift-ladder pLDDT diagnostics."""
+    from .cache import cache_pool_name
+    from .evaluate import load_model_from_checkpoint
+
+    shift = Path(shift_dir)
+    eval_dir = Path(eval_dir)
+    single_eval_dir = Path(single_eval_dir)
+    archives_dir = Path(archives_dir)
+    out_dir = Path(out_dir)
+    if device is None:
+        device = torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu")
+    head, _ = load_plddt_head(
+        head_dir, device, checkpoint=head_checkpoint)
+    model_00 = load_model_from_checkpoint(
+        cfg, str(checkpoint_path), device)
+    model_00.eval()
+    id_records = _read_json(shift / "id_subset_174.json")["records"]
+    id_seq = {
+        (str(r["file"]), str(r["chain"])): str(r["seq"])
+        for r in id_records}
+    rungs: dict[str, dict[str, Any]] = {}
+    rungs["id"] = _evaluate_plddt_rung(
+        cfg, model_00, head, name="id",
+        archive_path=shift / "id_train_174" / "model_00" / "samples.npz",
+        cache_dir=Path(cfg.cache.dir), pool=cache_pool_name(cfg, "train"),
+        seq_by_key=id_seq, has_truth=True, device=device)
+    den_records = _read_json(shift / "denovo_manifest.json")["records"]
+    den_seq = {
+        (str(r["pdb_id"]), str(r["chain"])): str(r["sequence"])
+        for r in den_records}
+    rungs["denovo"] = _evaluate_plddt_rung(
+        cfg, model_00, head, name="denovo",
+        archive_path=shift / "denovo_far_ood" / "model_00" / "samples.npz",
+        cache_dir=shift / "denovo_esm_cache",
+        pool="denovo_mono_L30-128_mf0.1",
+        seq_by_key=den_seq, has_truth=True, device=device)
+    shuf_records = _read_json(shift / "shuffled_50.json")["records"]
+    shuf_seq = {
+        (str(r["id"]), str(r["chain"])): str(r["shuffled_seq"])
+        for r in shuf_records}
+    rungs["shuffled"] = _evaluate_plddt_rung(
+        cfg, model_00, head, name="shuffled",
+        archive_path=(
+            shift / "shuffled_controls" / "model_00" / "samples.npz"),
+        cache_dir=shift / "shuffled_esm_cache",
+        pool="shuffled_mono_L30-128_mf0.1",
+        seq_by_key=shuf_seq, has_truth=False, device=device)
+    eval_npz = eval_dir / f"plddt_{split}.npz"
+    with np.load(eval_npz, allow_pickle=False) as data:
+        near_valid = np.asarray(data["valid"], dtype=np.float32)
+        near_true_res = np.asarray(
+            data["hard_lddt_res_k25"], dtype=np.float32)
+        valid_eff = near_valid * np.isfinite(near_true_res)
+        rungs["near_ood"] = {
+            "ids": [str(x) for x in data["ids"]],
+            "chains": [str(x) for x in data["chains"]],
+            "lengths": [int(x) for x in data["lengths"]],
+            "valid": valid_eff,
+            "plddt_res": np.asarray(
+                data["sf1_plddt_res_k25"], dtype=np.float32),
+            "plddt_prot": np.asarray(
+                data["sf1_plddt_prot_k25"], dtype=np.float32),
+            "has_truth": True,
+            "true_res": near_true_res,
+            "true_prot": np.asarray(
+                data["hard_lddt_prot_k25"], dtype=np.float32),
+            "tm_mean": np.asarray(data["tm_k25"], dtype=np.float32),
+        }
+    manifest = _read_json(train_manifest)
+    splits = manifest.get("splits") or {}
+    train_keys = {
+        (str(r["file"]), str(r["chain"]))
+        for r in splits.get("plddt_train", [])}
+    held_keys = {
+        (str(r["file"]), str(r["chain"]))
+        for r in splits.get("id_diag", [])}
+    id_keys_list = list(zip(
+        [str(x) for x in rungs["id"]["ids"]],
+        [str(x) for x in rungs["id"]["chains"]]))
+    id_internal_val_mask = np.array(
+        [key in held_keys for key in id_keys_list], dtype=bool)
+    id_train_mask = np.array(
+        [key in train_keys for key in id_keys_list], dtype=bool)
+    reranking = _reranking_diagnostics(
+        eval_npz=eval_npz,
+        single_eval_npz=single_eval_dir / f"plddt_{split}.npz",
+        archives_dir=archives_dir,
+        single_samples=Path(single_samples),
+    )
+    return build_plddt_diagnostics(
+        rungs,
+        id_train_mask=id_train_mask,
+        id_internal_val_mask=id_internal_val_mask,
+        reranking=reranking,
+        out_dir=out_dir,
+    )
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2957,34 +2827,6 @@ def _summarize_plddt_eval(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-
-    cache_p = sub.add_parser("cache", help="Build train-only rollout cache")
-    cache_p.add_argument("--config", required=True)
-    cache_p.add_argument("--checkpoint", required=True)
-    cache_p.add_argument("--out-root", type=Path, required=True)
-    cache_p.add_argument("--parsed-dir", type=Path, default=None)
-    cache_p.add_argument("--esm-cache-dir", type=Path, default=None)
-    cache_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    cache_p.add_argument("--n-total", type=int, default=COHORT_SIZE)
-    cache_p.add_argument("--n-val", type=int, default=INTERNAL_VAL_SIZE)
-    cache_p.add_argument("--batch-size", type=int, default=32)
-    cache_p.add_argument("--force", action="store_true")
-
-    train_p = sub.add_parser(
-        "train", help="Train the SF1 pLDDT head from a rollout cache")
-    train_p.add_argument("--out-root", type=Path, required=True)
-    train_p.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
-    train_p.add_argument("--batch-size", type=int,
-                         default=DEFAULT_BATCH_SIZE)
-    train_p.add_argument("--lr", type=float, default=DEFAULT_LR)
-    train_p.add_argument("--weight-decay", type=float,
-                         default=DEFAULT_WEIGHT_DECAY)
-    train_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    train_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
-    train_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
-    train_p.add_argument("--n-layers", type=int, default=DEFAULT_N_LAYERS)
-    train_p.add_argument("--ffn-hidden", type=int, default=None)
-    train_p.add_argument("--force", action="store_true")
 
     otf_p = sub.add_parser(
         "train-onthefly",
@@ -3014,10 +2856,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--eval-every", type=int, default=REPLAY_EVAL_EVERY)
     otf_p.add_argument(
         "--min-select-step", type=int, default=REPLAY_MIN_SELECT_STEP)
-    otf_p.add_argument(
-        "--selection-metric", choices=tuple(REPLAY_SELECTION_LABELS),
-        default=REPLAY_SELECTION_METRIC,
-        help="Checkpoint selection metric (default: disjoint id_diag CE)")
     otf_p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     otf_p.add_argument("--d-model", type=int, default=DEFAULT_D_MODEL)
     otf_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
@@ -3029,16 +2867,36 @@ def _build_parser() -> argparse.ArgumentParser:
     otf_p.add_argument("--print-every", type=int, default=1)
 
     eval_p = sub.add_parser(
-        "eval", help="Evaluate the SF1 pLDDT head on valid")
+        "eval", help="Evaluate the SF1 pLDDT head on a split")
     eval_p.add_argument("--config", required=True)
     eval_p.add_argument("--out-root", type=Path, required=True)
     eval_p.add_argument("--archives-dir", type=Path, required=True)
     eval_p.add_argument("--out-dir", type=Path, default=None)
-    eval_p.add_argument("--checkpoint", type=Path, default=None)
-    eval_p.add_argument("--head-checkpoint", type=Path, default=None)
+    eval_p.add_argument(
+        "--checkpoint", type=Path, default=None,
+        help="Backbone (flow trunk) checkpoint")
+    eval_p.add_argument(
+        "--head-checkpoint", type=Path, default=None,
+        help="Override pLDDT head weights (e.g. last.pt)")
     eval_p.add_argument("--chunk-size", type=int, default=25)
     eval_p.add_argument("--max-proteins", type=int, default=None)
     eval_p.add_argument("--split", default="valid")
+
+    diag_p = sub.add_parser(
+        "diagnostics",
+        help="Write canonical shift-ladder pLDDT diagnostics")
+    diag_p.add_argument("--config", required=True)
+    diag_p.add_argument("--checkpoint", type=Path, required=True)
+    diag_p.add_argument("--head-dir", type=Path, required=True)
+    diag_p.add_argument("--head-checkpoint", type=Path, default=None)
+    diag_p.add_argument("--shift-dir", type=Path, required=True)
+    diag_p.add_argument("--eval-dir", type=Path, required=True)
+    diag_p.add_argument("--single-eval-dir", type=Path, required=True)
+    diag_p.add_argument("--archives-dir", type=Path, required=True)
+    diag_p.add_argument("--single-samples", type=Path, required=True)
+    diag_p.add_argument("--train-manifest", type=Path, required=True)
+    diag_p.add_argument("--out-dir", type=Path, required=True)
+    diag_p.add_argument("--split", default="valid")
     return parser
 
 
@@ -3047,35 +2905,6 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command == "cache":
-        cfg = load_config(args.config)
-        manifest = build_rollout_cache(
-            cfg, args.checkpoint, args.out_root,
-            parsed_dir=args.parsed_dir,
-            esm_cache_dir=args.esm_cache_dir,
-            seed=args.seed, n_total=args.n_total, n_val=args.n_val,
-            batch_size=args.batch_size, force=args.force)
-        print(
-            f"[PLDDT:cache] {manifest['selection_stats']['n_train']} train "
-            f"/ {manifest['selection_stats']['n_internal_val']} internal "
-            f"val; total_rows={manifest['total_rows']}")
-        return
-    if args.command == "train":
-        cache_dir = args.out_root / "rollout_cache"
-        target = args.out_root / "sf1_seq"
-        if (target / "best.pt").is_file() and not args.force:
-            print(f"[PLDDT:train] REUSE {target}")
-            return
-        result = train_plddt_head(
-            cache_dir, target, seed=args.seed,
-            epochs=args.epochs, batch_size=args.batch_size,
-            lr=args.lr, weight_decay=args.weight_decay,
-            d_model=args.d_model, n_heads=args.n_heads,
-            n_layers=args.n_layers, ffn_hidden=args.ffn_hidden)
-        print(
-            f"[PLDDT:train] sf1 best_epoch={result['best_epoch']} "
-            f"params={result['n_params']}")
-        return
     if args.command == "train-onthefly":
         cfg = load_config(args.config)
         result = train_plddt_head_onthefly(
@@ -3092,7 +2921,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             val_k=args.val_k, id_k=args.id_k,
             eval_every=args.eval_every,
             min_select_step=args.min_select_step,
-            selection_metric=args.selection_metric,
             seed=args.seed, d_model=args.d_model,
             n_heads=args.n_heads, n_layers=args.n_layers,
             ffn_hidden=args.ffn_hidden, parsed_dir=args.parsed_dir,
@@ -3117,6 +2945,25 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"[PLDDT:eval] N={summary['N']} "
             f"SF1 rerank TM="
             f"{summary['reranking']['sf1']['tm_reranked_mean']:.4f}")
+        return
+    if args.command == "diagnostics":
+        cfg = load_config(args.config)
+        summary = run_plddt_diagnostics(
+            cfg,
+            checkpoint_path=args.checkpoint,
+            head_dir=args.head_dir,
+            head_checkpoint=args.head_checkpoint,
+            shift_dir=args.shift_dir,
+            eval_dir=args.eval_dir,
+            single_eval_dir=args.single_eval_dir,
+            archives_dir=args.archives_dir,
+            single_samples=args.single_samples,
+            train_manifest=args.train_manifest,
+            out_dir=args.out_dir,
+            split=args.split)
+        ece = summary["shift_ladder"]["rungs"]["id"]["sf1"][
+            "ece10_residue"]
+        print(f"[PLDDT:diagnostics] wrote summary.json; ID ECE={ece:.4f}")
         return
 
 

@@ -10,52 +10,12 @@ import numpy as np
 
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
-    compute_finite_k_bias,
-    discover_conditions,
+    discover_condition_dirs,
     load_condition,
-    parse_condition_spec,
+    parse_condition_ref,
+    resolve_condition_dir,
 )
 from foldit.uncertainty import decompose_uncertainty
-
-
-def test_finite_k_bias_matches_full_decomposition(tmp_path: Path) -> None:
-    rng = np.random.default_rng(5)
-    M, K, N, L = 3, 6, 3, 8
-    base = rng.normal(scale=3.0, size=(N, L, 3))
-    model_offsets = rng.normal(scale=0.6, size=(M, N, L, 3))
-    draw_noise = rng.normal(scale=0.8, size=(M, N, K, L, 3))
-    coords = (base[None, :, None] + model_offsets[:, :, None]
-              + draw_noise).astype(np.float32)
-    valid = np.ones((N, L), dtype=np.float32)
-    for m in range(M):
-        mdir = tmp_path / f"model_{m:02d}"
-        mdir.mkdir()
-        np.savez(mdir / "samples.npz", coords=coords[m], valid=valid)
-    out = compute_finite_k_bias(
-        tmp_path, k_values=[2, 4, 6], repeats=3, seed=2, cutoff=15.0)
-    assert out["k_values"] == [2, 4, 6]
-    assert out["regions"]["global"]["6"]["n_subsets"] == 1
-    assert out["regions"]["global"]["2"]["n_subsets"] == 3
-    g_unb = []
-    l_unb = []
-    for i in range(N):
-        stack = np.stack(
-            [coords[m, i].astype(np.float64) for m in range(M)])
-        scores = decompose_uncertainty(stack, cutoff=15.0)
-        g_unb.append(off_diagonal_upper_mean(scores["between_unbiased"]))
-        l_unb.append(float(np.nanmean(scores["local_between_unbiased"])))
-    assert np.isclose(
-        out["regions"]["global"]["6"]["epistemic_unbiased_mean"],
-        float(np.mean(g_unb)), atol=1e-6)
-    assert np.isclose(
-        out["regions"]["local"]["6"]["epistemic_unbiased_mean"],
-        float(np.mean(l_unb)), atol=1e-6)
-    for region in ("global", "local"):
-        plugin_small = out["regions"][region]["2"][
-            "epistemic_plugin_mean"]
-        plugin_full = out["regions"][region]["6"][
-            "epistemic_plugin_mean"]
-        assert plugin_small > plugin_full
 
 
 def _make_condition(
@@ -310,17 +270,14 @@ def _make_condition(
 def test_discover_and_load_conditions(tmp_path: Path) -> None:
     root = tmp_path / "sweep"
     _make_condition(root, "sde_tau0.3", "sde", 0.3, seed=1)
-    _make_condition(root, "ode_tau0.0", "ode", 0.0, seed=2)
-    paths = discover_conditions([root])
-    assert {p.name for p in paths} == {"ode_tau0.0", "sde_tau0.3"}
-    cond = load_condition(root / "ode_tau0.0")
-    assert cond["sampler"] == "ode" and cond["tau"] == 0.0
+    _make_condition(root, "sde_tau1.0", "sde", 1.0, seed=2)
+    available = discover_condition_dirs(root)
+    ref = parse_condition_ref("sde:0.3")
+    path = resolve_condition_dir(available, ref)
+    assert path == root / "sde_tau0.3"
     cond_sde = load_condition(root / "sde_tau0.3")
     assert cond_sde["sampler"] == "sde"
     assert cond_sde["tau"] == 0.3
     assert cond_sde["M"] == 2 and cond_sde["K"] == 4
-
-
-def test_parse_condition_spec() -> None:
-    assert parse_condition_spec("sde:0.7") == ("sde", "0.7", 0.7)
-    assert parse_condition_spec("ode:0.0") == ("ode", "0.0", 0.0)
+    cond_full = load_condition(root / "sde_tau1.0")
+    assert cond_full["sampler"] == "sde" and cond_full["tau"] == 1.0

@@ -17,6 +17,7 @@ from foldit.cache import (
 from foldit.metrics import per_residue_lddt_hard
 from foldit.model import MiniSimpleFoldDiT
 from foldit.plddt import (
+    DIAG_RELIABILITY_ARRAYS,
     N_PLDDT_BINS,
     NDimRoPE,
     PlddtHeadSF1,
@@ -26,17 +27,15 @@ from foldit.plddt import (
     _apply_ndim_rope,
     _lr_for_step,
     _rollout_batch_data,
+    build_plddt_diagnostics,
     calibration_stats,
     evaluate_rollout_set,
     expected_plddt,
     finite_lddt_mask,
     lddt_to_bin,
-    load_rollout_cache,
     masked_bin_cross_entropy,
     plddt_bin_centers,
     select_best_history_row,
-    select_cohort_records,
-    select_onthefly_records,
     select_replay_records,
     swiglu_hidden_dim,
 )
@@ -215,110 +214,6 @@ def _synthetic_train_records(n: int = 30) -> list[dict]:
     return records
 
 
-def test_cohort_selection_is_cluster_disjoint_and_leak_free() -> None:
-    train = _synthetic_train_records(30)
-    # Add a multi-member cluster and a record duplicating a valid sequence.
-    train[0]["cluster"] = "multi"
-    train[1]["cluster"] = "multi"
-    valid = [{
-        "file": "va0-1.pickle",
-        "chain": "A",
-        "n_chains_biounit": 1,
-        "class": "x",
-        "cluster": "vc0",
-        "seq": train[2]["seq"],
-        "length": train[2]["length"],
-        "missing": 0,
-        "missing_frac": 0.0,
-        "finite": True,
-        "unbroken": True,
-        "offset": 0,
-    }]
-    from foldit.plddt import _sequence_hash
-
-    present = {_sequence_hash(r["seq"]) for r in train}
-    tr_split, val_split, stats = select_cohort_records(
-        train, valid, present, seed=42, n_total=12, n_val=4)
-    assert len(tr_split) == 8
-    assert len(val_split) == 4
-    assert stats["n_train"] == 8
-    assert stats["n_internal_val"] == 4
-    assert stats["cluster_overlap_count"] == 0
-    assert stats["valid_id_overlap"] == 0
-    assert stats["valid_sequence_overlap"] == 0
-    assert stats["test_split_read"] is False
-    tr_clusters = {r["cluster"] for r in tr_split}
-    va_clusters = {r["cluster"] for r in val_split}
-    assert not (tr_clusters & va_clusters)
-    valid_seqs = {r["seq"] for r in valid}
-    valid_ids = {(r["file"], r["chain"]) for r in valid}
-    for rec in tr_split + val_split:
-        assert rec["seq"] not in valid_seqs
-        assert (rec["file"], rec["chain"]) not in valid_ids
-    again_tr, again_val, again_stats = select_cohort_records(
-        train, valid, present, seed=42, n_total=12, n_val=4)
-    assert [r["file"] for r in again_tr] == [
-        r["file"] for r in tr_split]
-    assert [r["file"] for r in again_val] == [
-        r["file"] for r in val_split]
-    assert again_stats == stats
-
-
-def test_rollout_cache_batching_roundtrip(tmp_path: Path) -> None:
-    total = 5
-    dim = 8
-    cache_dir = tmp_path / "rollout_cache"
-    cache_dir.mkdir(parents=True)
-    coords = np.arange(total * 3, dtype=np.float32).reshape(total, 3)
-    lddt = np.linspace(0.1, 0.9, total).astype(np.float32)
-    valid = np.ones(total, dtype=np.uint8)
-    h_enc = np.ones((total, dim), dtype=np.float16) * 2.0
-    h_flow = np.ones((total, dim), dtype=np.float16) * 3.0
-    coords.tofile(cache_dir / "coords_pred.bin")
-    lddt.tofile(cache_dir / "lddt_true.bin")
-    valid.tofile(cache_dir / "valid.bin")
-    h_enc.tofile(cache_dir / "h_enc.bin")
-    h_flow.tofile(cache_dir / "h_flow.bin")
-    records = [
-        {"index": 0, "split": "train", "offset": 0, "length": 2},
-        {"index": 1, "split": "train", "offset": 2, "length": 3},
-        {"index": 2, "split": "internal_val", "offset": 0, "length": 2},
-        {"index": 3, "split": "internal_val", "offset": 2, "length": 3},
-    ]
-    manifest = {
-        "total_rows": total,
-        "files": {
-            "coords_pred": "coords_pred.bin",
-            "lddt_true": "lddt_true.bin",
-            "valid": "valid.bin",
-            "h_enc": "h_enc.bin",
-            "h_flow": "h_flow.bin",
-        },
-        "dtypes": {
-            "coords_pred": "float32", "lddt_true": "float32",
-            "valid": "uint8", "h_enc": "float16", "h_flow": "float16",
-        },
-        "records": records,
-    }
-    (cache_dir / "rollout_manifest.json").write_text(json.dumps(manifest))
-    data = load_rollout_cache(cache_dir)
-    assert data["enc_dim"] == dim and data["flow_dim"] == dim
-    assert len(data["splits"]["train"]) == 2
-    assert len(data["splits"]["internal_val"]) == 2
-    from foldit.plddt import collide_rollout_batch
-
-    batch = collide_rollout_batch(
-        data, data["splits"]["train"], [0, 1])
-    assert batch["coords"].shape == (2, 3, 3)
-    assert batch["valid"].shape == (2, 3)
-    assert batch["h_enc"].shape == (2, 3, dim)
-    assert torch.allclose(batch["coords"][0, :2],
-                          torch.from_numpy(coords[:2]))
-    assert torch.allclose(batch["h_flow"][1, :3].float(),
-                          torch.from_numpy(h_flow[2:5].astype(
-                              np.float32)))
-
-
 def test_no_rbf_geometry_or_mse_term_in_heads() -> None:
     # The updated heads use pure 50-bin CE and no explicit RBF features.
     import foldit.plddt as plddt_mod
@@ -359,27 +254,6 @@ def test_masked_bin_cross_entropy_excludes_nonfinite_targets() -> None:
     loss.backward()
     assert logits.grad is not None
     assert (logits.grad[0, 2] == 0).all()
-
-
-def test_select_onthefly_records_reuses_prior_internal_val() -> None:
-    train = _synthetic_train_records(420)
-    prior = [
-        {"file": r["file"], "chain": r["chain"],
-         "length": r["length"]}
-        for r in train[:400]
-    ]
-    train_split, val_split, stats = select_onthefly_records(
-        train, [], None, prior, seed=42)
-    assert len(val_split) == 400
-    assert len(train_split) == 20
-    assert stats["n_train"] == 20
-    assert stats["n_internal_val"] == 400
-    assert stats["test_split_read"] is False
-    assert {r["file"] for r in val_split} == {
-        r["file"] for r in prior}
-    assert not (
-        {r["file"] for r in train_split}
-        & {r["file"] for r in val_split})
 
 
 def test_rollout_step_shapes_and_determinism(
@@ -508,20 +382,17 @@ def test_select_replay_records_excludes_id_clusters() -> None:
 
 def test_post_warmup_checkpoint_selection_gating() -> None:
     history = [
-        {"step": 250, "valid_ce": 0.5, "id_ce": 1.9},
-        {"step": 500, "valid_ce": 1.2, "id_ce": 2.8},
-        {"step": 750, "valid_ce": 2.0, "id_ce": 2.2},
-        {"step": 1000, "valid_ce": 1.8, "id_ce": 2.0},
+        {"step": 250, "id_ce": 1.9},
+        {"step": 500, "id_ce": 2.8},
+        {"step": 750, "id_ce": 2.2},
+        {"step": 1000, "id_ce": 2.0},
     ]
-    # Default selection uses disjoint id_diag CE, never OOD valid CE.
+    # Selection always uses the disjoint id_diag CE.
     row = select_best_history_row(history, min_step=500)
     assert row is not None and row["step"] == 1000
     assert row["id_ce"] == 2.0
     early = select_best_history_row(history, min_step=250)
     assert early is not None and early["step"] == 250
-    legacy = select_best_history_row(
-        history, min_step=500, metric="valid_ce")
-    assert legacy is not None and legacy["step"] == 500
 
 
 def test_lr_schedule_warmup_and_cosine_endpoints() -> None:
@@ -533,3 +404,61 @@ def test_lr_schedule_warmup_and_cosine_endpoints() -> None:
         _lr_for_step(warmup, total, base, **kwargs), base)
     assert np.isclose(
         _lr_for_step(total, total, base, **kwargs), 1e-6)
+
+
+def test_build_plddt_diagnostics_writes_canonical_summary(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(0)
+    n = 4
+    rungs: dict[str, dict] = {}
+    for name, has_truth in (
+        ("id", True), ("near_ood", True), ("denovo", True),
+        ("shuffled", False),
+    ):
+        valid = np.ones((n, 5), dtype=np.float32)
+        plddt_res = np.clip(
+            rng.uniform(0.6, 0.9, size=(n, 5)), 0.0, 1.0,
+        ).astype(np.float32)
+        plddt_prot = plddt_res.mean(axis=1).astype(np.float32)
+        tm = np.full(n, 0.75 if has_truth else 0.0, dtype=np.float32)
+        if name == "near_ood":
+            tm = np.array([0.8, 0.75, 0.6, 0.4], dtype=np.float32)
+        rungs[name] = {
+            "ids": [f"{name}{i}" for i in range(n)],
+            "chains": ["A"] * n,
+            "valid": valid,
+            "plddt_res": plddt_res,
+            "plddt_prot": plddt_prot,
+            "has_truth": has_truth,
+            "true_res": plddt_res.astype(np.float32),
+            "true_prot": plddt_prot.astype(np.float32),
+            "tm_mean": tm,
+        }
+    out = tmp_path / "diagnostics"
+    summary = build_plddt_diagnostics(
+        rungs,
+        id_train_mask=np.array([False, False, True, True]),
+        id_internal_val_mask=np.array([True, True, False, False]),
+        reranking={
+            "within_protein_rank_correlations": {"sf1": {}},
+            "single_model_reranking": {"sf1": {}},
+        },
+        out_dir=out,
+    )
+    assert summary["format"] == "foldit-plddt-diagnostics-summary-v3"
+    shift = summary["shift_ladder"]
+    assert set(shift["ood_auroc"]) == {"id_all"}
+    assert set(shift["ood_auroc_ci"]) == {"id_all"}
+    assert "ood_auroc_full" not in shift
+    assert "near_ood_solved_n" not in shift
+    assert "deep_breakdown_model00_vs_others" not in summary["reranking"]
+    overlap = shift["id_overlap_with_train_split"]
+    assert "n_overlap" not in overlap
+    assert set(overlap["sf1"]) == {"all", "internal_val", "plddt_train"}
+    assert (out / "summary.json").is_file()
+    assert not (out / "plddt_diagnostics_summary.json").exists()
+    with np.load(out / "shift_ladder_plddt_arrays.npz") as arrays:
+        assert set(arrays.files) == set(DIAG_RELIABILITY_ARRAYS)
+        assert arrays["id_internal_val_mask"].tolist() == [
+            True, True, False, False]

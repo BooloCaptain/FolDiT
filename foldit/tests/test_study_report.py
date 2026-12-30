@@ -12,7 +12,6 @@ import pytest
 
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
-    DEFAULT_COLD_REF,
     STUDY_CONDITIONS,
     condition_is_ready,
     parse_condition_ref,
@@ -516,7 +515,6 @@ def _make_shift_fixture(shift_dir: Path) -> None:
         id_ids=ids,
         id_chains=np.array(["A"] * 4),
         id_sf1_plddt_prot=np.array([0.90, 0.86, 0.72, 0.81]),
-        id_overlap_mask=np.array([True, True, False, False]),
         id_internal_val_mask=np.array([True, True, False, False]),
         den_ids=den_ids,
         den_sf1_plddt_prot=np.array([0.75, 0.65]),
@@ -651,7 +649,7 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                 for key in ("id", "near_ood", "denovo", "shuffled")
             },
             "id_overlap_with_train_split": {
-                "n_overlap": 2,
+                "n_total": 174,
                 "n_internal_val": 2,
                 "n_plddt_train": 0,
                 "n_disjoint": 2,
@@ -659,8 +657,7 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                     "all": {"ece10_residue": 0.0098},
                     "internal_val": {"ece10_residue": 0.0086,
                                      "signed_bias_residue": 0.0084},
-                    "disjoint": {"ece10_residue": 0.0086,
-                                 "signed_bias_residue": 0.0084},
+                    "plddt_train": {"ece10_residue": 0.009},
                 },
             },
             "ood_auroc": {
@@ -702,8 +699,6 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
         },
     }
     (diag_dir / "summary.json").write_text(json.dumps(diag))
-    (diag_dir / "plddt_diagnostics_summary.json").write_text(
-        json.dumps(diag))
 
 
 def _build_fixture_tree(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -728,15 +723,15 @@ def test_parse_condition_ref_accepts_both_forms() -> None:
     assert colon.run_name == "sde_tau0.01"
     assert colon.condition == "sde:0.01"
     assert colon.label == "SDE τ = 0.01"
-    assert parse_condition_ref("ode:0.0").is_ode
     assert parse_condition_ref("sde:1.0").tau_label == "1"
-    assert DEFAULT_COLD_REF == "sde:0.01"
     assert len(STUDY_CONDITIONS) == 8
     assert all(
         parse_condition_ref(spec).sampler == "sde"
         for spec in STUDY_CONDITIONS)
     with pytest.raises(ValueError):
         parse_condition_ref("zzz:1.0")
+    with pytest.raises(ValueError):
+        parse_condition_ref("ode:0.0")
     with pytest.raises(ValueError):
         parse_condition_ref("sde")
     with pytest.raises(ValueError):

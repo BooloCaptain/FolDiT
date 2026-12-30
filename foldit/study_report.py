@@ -5,8 +5,8 @@
 per-condition artifacts (zero GPU work).  ``run`` mode delegates condition
 execution to :mod:`foldit.study_analysis` and then builds the report.
 
-Only the eight SDE temperatures are rendered; the legacy ODE condition is
-ignored.  The ``test`` split is never read.
+Only the eight SDE temperatures are rendered.  Artifacts are read
+split-agnostically from the configured study root.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ _RUNG_SHORT = {
 }
 _RUNG_LABELS = {
     "id": "ID train subset",
-    "near_ood": "Near-OOD valid",
+    "near_ood": "Near-OOD",
     "denovo": "Post-2023 De Novo",
     "shuffled": "Shuffled",
 }
@@ -107,6 +107,12 @@ def _pair_curve(item: Any) -> tuple[list[float], list[float]]:
     cov = [float(v) for v in (source.get("coverage") or [])]
     risk = [float(v) for v in (source.get("risk") or [])]
     return cov, risk
+
+
+def _rung_label(key: str, split: str) -> str:
+    if key == "near_ood":
+        return f"Near-OOD {split}".strip()
+    return _RUNG_LABELS[key]
 
 
 def _log_tick_values(
@@ -184,10 +190,6 @@ def _id_disjoint_plddt(
     block = get_path(
         diag, "shift_ladder", "id_overlap_with_train_split", head,
         "internal_val")
-    if not isinstance(block, Mapping) or not block:
-        block = get_path(
-            diag, "shift_ladder", "id_overlap_with_train_split", head,
-            "disjoint")
     return block if isinstance(block, Mapping) else {}
 
 
@@ -224,12 +226,9 @@ def _model00_summary(run_dir: Path) -> dict[str, float]:
                     lddt = np.asarray(data["lddt_hard"], dtype=np.float64)
                     from_summary["lddt_ca_hard_mean"] = float(
                         np.nanmean(lddt))
-                tm_key = (
-                    "tm_vs_true" if "tm_vs_true" in files
-                    else "tm" if "tm" in files else None)
                 if (not np.isfinite(from_summary.get("tm_mean", np.nan))
-                        and tm_key is not None):
-                    tm = np.asarray(data[tm_key], dtype=np.float64)
+                        and "tm_vs_true" in files):
+                    tm = np.asarray(data["tm_vs_true"], dtype=np.float64)
                     from_summary["tm_mean"] = float(np.nanmean(tm))
                     medoid = (
                         np.asarray(data["medoid"]).reshape(-1)
@@ -261,6 +260,7 @@ def _build_section_one(
     shift_dir: Path,
     baselines_dir: Path,
     diag: Mapping[str, Any] | None,
+    split: str,
 ) -> str:
     id_model = _model00_summary(shift_dir / "id_train_174")
     sm_std = read_json(
@@ -274,14 +274,7 @@ def _build_section_one(
     n_held = number(id_split.get("n_internal_val"))
     n_disjoint = number(id_split.get("n_disjoint"))
     n_train_overlap = number(id_split.get("n_plddt_train"))
-    if not np.isfinite(n_held) or n_held <= 0:
-        n_held = n_disjoint
-    if not np.isfinite(n_disjoint):
-        n_disjoint = n_held
     n_total = number(id_split.get("n_total"))
-    if not np.isfinite(n_total):
-        n_total = n_disjoint + (
-            n_train_overlap if np.isfinite(n_train_overlap) else 0.0)
     n_held_text = str(int(n_held)) if np.isfinite(n_held) else "—"
     n_disjoint_text = (
         str(int(n_disjoint)) if np.isfinite(n_disjoint) else "—")
@@ -323,7 +316,7 @@ def _build_section_one(
         "Table 1 — Single-Model Backbone & pLDDT Parity Summary "
         "(model_00, τ = 1.0)",
         ["Metric", "ID train (model_00, τ = 1.0)",
-         "Near-OOD valid (model_00, τ = 1.0)"],
+         f"Near-OOD {split} (model_00, τ = 1.0)"],
         rows,
         note=(
             "ID fidelity is computed strictly from "
@@ -332,18 +325,18 @@ def _build_section_one(
             "Clash excess (< 0.003 Å/res across both splits) is omitted "
             "from the table rows. ID held-out pLDDT SF1 calibration "
             f"(n = {n_held_text}; {n_disjoint_text}/{n_total_text} "
-            f"disjoint ID chains, {n_train_text} of 174 ID proteins in "
-            "pLDDT-train): "
+            f"disjoint ID chains, {n_train_text} of {n_total_text} "
+            "ID proteins in pLDDT-train): "
             f"ECE {fmt(id_disjoint.get('ece10_residue'), 3)}, "
             f"bias {signed(id_disjoint.get('signed_bias_residue'), 3)}. "
-            "Post-hoc pLDDT reranking on valid (K = 250): SF1 "
+            f"Post-hoc pLDDT reranking on {split} (K = 250): SF1 "
             f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs. Medoid "
             f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs. Oracle-250 "
             f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)}."),
     )
     rerank_line = (
         "In-distribution pLDDT is well calibrated, while "
-        "post-hoc reranking on valid remains a bottleneck (pLDDT-reranked "
+        f"post-hoc reranking on {split} remains a bottleneck (pLDDT-reranked "
         f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs Medoid "
         f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs Oracle-250 "
         f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)})."
@@ -548,7 +541,7 @@ def _sde_composite_figure(
 
 
 def _sde_summary_table(
-    analyses: Sequence[ConditionAnalysis], locked_tau: float
+    analyses: Sequence[ConditionAnalysis], locked_tau: float, split: str
 ) -> str:
     rows: list[list[str]] = []
     highlight: list[int] = []
@@ -600,7 +593,7 @@ def _sde_summary_table(
         ],
         rows,
         note=(
-            "All values use unbiased ANOVA estimators on the valid split. "
+            f"All values use unbiased ANOVA estimators on the {split} split. "
             "Collinearity is pooled-residue ρ(local_epi, local_ale), "
             "matching Figure 1b. ★ marks the locked operating point "
             f"τ* = {_tau_text(locked_tau)}. Local NLL uses the deep-"
@@ -614,13 +607,13 @@ def _sde_summary_table(
 
 
 def _build_section_two(
-    analyses: Sequence[ConditionAnalysis], locked_tau: float
+    analyses: Sequence[ConditionAnalysis], locked_tau: float, split: str
 ) -> str:
     figure = _sde_composite_figure(analyses, locked_tau)
-    table = _sde_summary_table(analyses, locked_tau)
+    table = _sde_summary_table(analyses, locked_tau, split)
     return render_section(
         "sde-dynamics",
-        "2 · SDE Temperature Dynamics (valid, 8 SDE temperatures)",
+        f"2 · SDE Temperature Dynamics ({split}, 8 SDE temperatures)",
         figure_card(
             figure, div_id="fig-sde-composite",
             note=(
@@ -815,6 +808,7 @@ def _shift_contrast_figure(
 def _shift_summary_table(
     shift_summary: Mapping[str, Any],
     diag: Mapping[str, Any] | None,
+    split: str,
 ) -> str:
     rungs = shift_summary.get("rungs") or {}
     rows: list[list[str]] = []
@@ -834,9 +828,11 @@ def _shift_summary_table(
             plddt_cell = (
                 f"{fmt(plddt_mean, 3)} ({signed(bias, 3)})")
         else:
-            plddt_cell = fmt(plddt_mean, 3)
+            plddt_cell = (
+                f"{fmt(plddt_mean, 3)} (—)"
+                if np.isfinite(plddt_mean) else "—")
         rows.append([
-            f"{_RUNG_LABELS[key]} ({profile.get('n', '—')})",
+            f"{_rung_label(key, split)} ({profile.get('n', '—')})",
             fmt(acc.get("tm_ens_medoid"), 3) if has_truth else "—",
             fmt(acc.get("lddt_ca_hard_mean"), 3) if has_truth else "—",
             f"{fmt(epi, 3)} / {fmt(ale, 3)}",
@@ -861,9 +857,10 @@ def _shift_summary_table(
         ],
         rows,
         note=(
-            "Rungs: length-matched ID train subset, Near-OOD valid, "
-            "Post-2023 De Novo far-OOD and the unphysical shuffled "
-            "control (ground-truth-free). Global variances are per-protein "
+            "Rungs: length-matched ID train subset, "
+            f"Near-OOD {split}, Post-2023 De Novo far-OOD and the "
+            "unphysical shuffled control (ground-truth-free). "
+            "Global variances are per-protein "
             "medians of unbiased estimators (Å²); pLDDT SF1 entries show "
             "the protein-level mean and residue-level signed bias. "
             "pLDDT SF1 overconfidence on OOD is one-sided: 10-bin ECE "
@@ -877,9 +874,15 @@ def _shift_summary_table(
 def _build_section_three(
     shift_summary: Mapping[str, Any],
     diag: Mapping[str, Any] | None,
+    split: str,
 ) -> str:
     figure = _shift_contrast_figure(shift_summary, diag)
-    table = _shift_summary_table(shift_summary, diag)
+    table = _shift_summary_table(shift_summary, diag, split)
+    id_true = number(
+        _plddt_rung_block(diag, "id", "sf1").get(
+            "mean_true_lddt_protein"))
+    ens_lddt = number(get_path(
+        shift_summary, "rungs", "id", "accuracy", "lddt_ca_hard_mean"))
     return render_section(
         "shift-disentanglement",
         "3 · Distribution-Shift Disentanglement (τ = 1.0)",
@@ -889,7 +892,11 @@ def _build_section_three(
                 "Panel 2a contrasts rising deep-ensemble epistemic share "
                 "against a flat, overconfident pLDDT SF1 profile while "
                 "true Hard lDDT falls on Near-OOD and De Novo chains "
-                "(pLDDT only drops on the unphysical shuffled control). "
+                "(pLDDT only drops on the unphysical shuffled control); "
+                "the green True Hard lDDT curve scores the matched "
+                "model_00 draws by pLDDT SF1 "
+                f"({fmt(id_true, 3)} on ID) rather than the 10-member "
+                f"ensemble mean ({fmt(ens_lddt, 3)} in Table 3). "
                 "Panel 2b reports AUROC with 95% bootstrap CIs on the "
                 "four decisive shift pairs."),
         ) + table,
@@ -950,6 +957,8 @@ def _master_benchmark_table(
     deep_oracle: float,
     mc_oracle: float,
     sm_std: Mapping[str, Any],
+    split: str,
+    n_proteins: int,
 ) -> str:
     rows: list[list[str]] = []
     for key, label in _BASELINE_ROWS:
@@ -1003,7 +1012,8 @@ def _master_benchmark_table(
     else:
         tm_range = "—"
     return render_summary_table(
-        "Table 4 — Master UQ Benchmark (valid, τ = 1.0, N = 174)",
+        f"Table 4 — Master UQ Benchmark ({split}, τ = 1.0, "
+        f"N = {n_proteins})",
         [
             "Method", "TM Selected (Oracle-250)", "Protein ρ",
             "Pooled Res ρ", "Retained TM @ 80%", "AUROC (TM < 0.5)",
@@ -1208,12 +1218,16 @@ def _build_section_four(
     deep_oracle: float,
     mc_oracle: float,
     sm_std: Mapping[str, Any],
+    split: str,
+    n_proteins: int,
 ) -> str:
     table = _master_benchmark_table(
         comparison,
         deep_oracle=deep_oracle,
         mc_oracle=mc_oracle,
         sm_std=sm_std,
+        split=split,
+        n_proteins=n_proteins,
     )
     callout = render_callout(
         "Baselines — key statistical checks",
@@ -1222,7 +1236,8 @@ def _build_section_four(
     figure = _baseline_utility_figure(comparison, reliability)
     return render_section(
         "uq-baselines",
-        "4 · UQ Baselines Benchmark & Shift Overconfidence (valid, τ = 1.0)",
+        f"4 · UQ Baselines Benchmark & Shift Overconfidence ({split}, "
+        "τ = 1.0)",
         table + callout + figure_card(
             figure, div_id="fig-baseline-utility",
             note=(
@@ -1476,18 +1491,18 @@ def _build_section_five(
 # ---------------------------------------------------------------------------
 
 
-def _find_plddt_valid(
-    plddt_dir: Path | None, baselines_dir: Path
+def _find_plddt_npz(
+    plddt_dir: Path | None, split: str
 ) -> Path | None:
-    candidates: list[Path] = []
-    if plddt_dir is not None:
-        candidates.extend([
-            plddt_dir / "eval_valid" / "plddt_valid.npz",
-            plddt_dir / "plddt_valid.npz",
-        ])
-    candidates.append(
-        baselines_dir / "plddt_diagnostics"
-        / "single_model_k250_eval" / "plddt_valid.npz")
+    if plddt_dir is None:
+        return None
+    filename = f"plddt_{split}.npz"
+    candidates = [
+        plddt_dir / filename,
+        plddt_dir / f"eval_{split}" / filename,
+    ]
+    if split == "valid":
+        candidates.append(plddt_dir / "plddt_valid.npz")
     for path in candidates:
         if path.is_file():
             return path
@@ -1547,30 +1562,24 @@ def _plddt_reliability(
     baselines_dir: Path,
     plddt_dir: Path | None,
     diag: Mapping[str, Any] | None,
+    split: str,
 ) -> list[dict[str, Any]]:
-    arrays_path = (
-        baselines_dir / "plddt_diagnostics"
-        / "inquiry1_shift_ladder_plddt_arrays.npz"
+    diag_dir = baselines_dir / "plddt_diagnostics"
+    arrays_paths = (
+        diag_dir / "shift_ladder_plddt_arrays.npz",
+        diag_dir / "inquiry1_shift_ladder_plddt_arrays.npz",
     )
-    plddt_npz = _find_plddt_valid(plddt_dir, baselines_dir)
-    if not arrays_path.is_file() or plddt_npz is None:
+    arrays_path = next(
+        (path for path in arrays_paths if path.is_file()), None)
+    plddt_npz = _find_plddt_npz(plddt_dir, split)
+    if arrays_path is None or plddt_npz is None:
         return []
     regimes: list[dict[str, Any]] = []
     with np.load(arrays_path, allow_pickle=False) as arrays:
         id_ids = [str(x) for x in arrays["id_ids"]]
         id_chains = [str(x) for x in arrays["id_chains"]]
         id_pred = np.asarray(arrays["id_sf1_plddt_prot"], dtype=np.float64)
-        if "id_internal_val_mask" in arrays:
-            keep = np.asarray(
-                arrays["id_internal_val_mask"], dtype=bool)
-        else:
-            mask = np.asarray(arrays["id_overlap_mask"], dtype=bool)
-            n_overlap = int(number(get_path(
-                diag, "shift_ladder", "id_overlap_with_train_split",
-                "n_overlap"), 0))
-            if int(mask.sum()) != n_overlap:
-                mask = ~mask
-            keep = ~mask
+        keep = np.asarray(arrays["id_internal_val_mask"], dtype=bool)
         by_key, by_stem, ordered = _true_lddt_lookup(
             shift_dir / "id_train_174")
         id_true = _map_true_values(
@@ -1713,8 +1722,7 @@ def _write_summary_csv(
 
 
 def _parse_refs(conditions: Sequence[str]) -> list[Any]:
-    refs = [parse_condition_ref(spec) for spec in conditions]
-    return [ref for ref in refs if not ref.is_ode]
+    return [parse_condition_ref(spec) for spec in conditions]
 
 
 def build_study_report(
@@ -1751,6 +1759,8 @@ def build_study_report(
     analyses = load_study_conditions(study_root_path, refs)
     if not analyses:
         raise ValueError("No completed SDE conditions available")
+    scope = analyses[0]
+    split = str(scope.meta.get("split") or "")
     lock = next(
         (a for a in analyses if abs(a.ref.tau - locked_tau) <= _LOCK_TOL),
         analyses[0],
@@ -1759,8 +1769,6 @@ def build_study_report(
     sumo_doc = read_json(shift_path / "sumo1_flexibility.json")
     comparison = read_json(baselines_path / "comparison_summary.json")
     diag_path = baselines_path / "plddt_diagnostics" / "summary.json"
-    if not diag_path.is_file():
-        diag_path = baselines_path / "plddt_diagnostics_summary.json"
     diag = read_json(diag_path) if diag_path.is_file() else None
     sm_std_path = (
         baselines_path / "single_model_standardized_metrics.json")
@@ -1770,6 +1778,7 @@ def build_study_report(
         baselines_dir=baselines_path,
         plddt_dir=plddt_opt,
         diag=diag,
+        split=split,
     )
     deep_oracle = number(lock.quality.get("tm_oracle"))
     mc_oracle = _oracle_from_csv(
@@ -1780,19 +1789,20 @@ def build_study_report(
         shift_dir=shift_path,
         baselines_dir=baselines_path,
         diag=diag,
+        split=split,
     )
-    section_two = _build_section_two(analyses, locked_tau)
-    section_three = _build_section_three(shift_summary, diag)
+    section_two = _build_section_two(analyses, locked_tau, split)
+    section_three = _build_section_three(shift_summary, diag, split)
     section_four = _build_section_four(
         comparison, diag, reliability,
         deep_oracle=deep_oracle, mc_oracle=mc_oracle, sm_std=sm_std,
+        split=split, n_proteins=int(scope.N),
     )
     section_five = _build_section_five(
         sumo_doc=sumo_doc,
         cases_dir=cases_path,
         out_dir=out_dir_path,
     )
-    scope = analyses[0]
     subtitle = (
         f"M={scope.M} · K={scope.K} · N={scope.N} · "
         f"S={scope.meta.get('steps')} · split={scope.meta.get('split')} · "
@@ -1823,7 +1833,7 @@ def build_study_report(
             "K": scope.K,
             "N": scope.N,
             "steps": scope.meta.get("steps"),
-            "split": str(scope.meta.get("split") or "valid"),
+            "split": str(scope.meta.get("split") or ""),
             "locked_tau": float(locked_tau),
             "conditions": [a.ref.condition for a in analyses],
         },
@@ -1913,7 +1923,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_report_arguments(run_p)
     run_p.add_argument("--manifest", type=Path, required=True)
     run_p.add_argument("--num-samples", type=int, default=25)
-    run_p.add_argument("--max-proteins", type=int, default=174)
+    run_p.add_argument("--max-proteins", type=int, default=None)
+    run_p.add_argument("--split", default=None)
     run_p.add_argument("--steps", type=int, default=200)
     run_p.add_argument("--seed", type=int, default=42)
     run_p.add_argument("--cutoff", type=float, default=15.0)
@@ -1939,6 +1950,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             conditions=[ref.condition for ref in refs],
             num_samples=args.num_samples,
             max_proteins=args.max_proteins,
+            split=args.split,
             steps=args.steps,
             seed=args.seed,
             cutoff=args.cutoff,

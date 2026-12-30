@@ -22,7 +22,6 @@ from typing import Any
 
 import numpy as np
 
-from .calibration import _make_subsets
 from .metrics import spearman
 from .schema import read_per_protein_json
 from .utils import (
@@ -44,7 +43,6 @@ SDE_TEMPERATURES: tuple[float, ...] = (
 STUDY_CONDITIONS: tuple[str, ...] = tuple(
     f"sde:{tau:g}" for tau in SDE_TEMPERATURES
 )
-DEFAULT_COLD_REF = "sde:0.01"
 LOCKED_TAU = 1.0
 
 NLL_ENSEMBLE = "ensemble_total_unbiased"
@@ -82,16 +80,12 @@ class ConditionRef:
         return f"{self.sampler}_tau{self.tau_text}"
 
     @property
-    def is_ode(self) -> bool:
-        return self.sampler == "ode"
-
-    @property
     def tau_label(self) -> str:
-        return "ODE" if self.is_ode else f"{self.tau:g}"
+        return f"{self.tau:g}"
 
     @property
     def label(self) -> str:
-        return "ODE (τ = 0)" if self.is_ode else f"SDE τ = {self.tau:g}"
+        return f"SDE τ = {self.tau:g}"
 
     def key(self) -> tuple[str, float]:
         return (self.sampler, round(float(self.tau), 6))
@@ -109,7 +103,7 @@ def parse_condition_ref(text: str) -> ConditionRef:
             f"Condition must be 'sampler:tau' or 'sampler_tauX': {text!r}")
     sampler = sampler.strip().lower()
     tau_text = tau_text.strip()
-    if sampler not in ("ode", "sde"):
+    if sampler != "sde":
         raise ValueError(f"Unknown sampler in condition {text!r}")
     tau = float(tau_text)
     if not math.isfinite(tau) or tau < 0.0:
@@ -117,16 +111,8 @@ def parse_condition_ref(text: str) -> ConditionRef:
     return ConditionRef(sampler=sampler, tau_text=tau_text, tau=tau)
 
 
-def parse_condition_spec(spec: str) -> tuple[str, str, float]:
-    """Parse ``sampler:tau`` into ``(sampler, tau_text, tau)``."""
-    ref = parse_condition_ref(spec)
-    return ref.sampler, ref.tau_text, ref.tau
-
-
-def _condition_sort_key(cond: Mapping[str, Any]) -> tuple[int, float]:
-    if str(cond.get("sampler", "")).lower() == "ode":
-        return (0, 0.0)
-    return (1, number(cond.get("tau"), 0.0))
+def _condition_sort_key(cond: Mapping[str, Any]) -> float:
+    return number(cond.get("tau"), 0.0)
 
 
 @dataclass(frozen=True)
@@ -189,7 +175,7 @@ def _read_cal_rows(cal_dir: Path) -> list[dict[str, Any]]:
 
 def _infer_sampler_tau(run_dir: Path) -> tuple[str, float]:
     name = run_dir.name.lower()
-    sampler = "ode" if "ode" in name else "sde"
+    sampler = "sde"
     tau = 0.0
     if "tau" in name:
         tail = name.split("tau", 1)[1]
@@ -218,32 +204,6 @@ def _is_condition_dir(path: Path) -> bool:
     ).is_file()
 
 
-def discover_conditions(runs: Sequence[Path | str]) -> list[Path]:
-    """Discover completed condition directories from a root or list."""
-    dirs: list[Path] = []
-    seen: set[Path] = set()
-    for run in runs:
-        run_path = Path(run)
-        if not run_path.is_dir():
-            raise ValueError(f"Missing run directory: {run_path}")
-        if _is_condition_dir(run_path):
-            candidates = [run_path]
-        else:
-            candidates = sorted(
-                path for path in run_path.iterdir()
-                if _is_condition_dir(path)
-            )
-        for cand in candidates:
-            resolved = cand.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            dirs.append(cand)
-    if not dirs:
-        raise ValueError("No completed condition runs discovered")
-    return dirs
-
-
 def discover_condition_dirs(study_root: Path) -> dict[tuple[str, float], Path]:
     """Map ``(sampler, tau)`` to completed condition directories."""
     found: dict[tuple[str, float], Path] = {}
@@ -256,8 +216,10 @@ def discover_condition_dirs(study_root: Path) -> dict[tuple[str, float], Path]:
         ens = read_json(ens_path) if ens_path is not None else {}
         sampler = str(ens.get("sampler") or "").lower()
         tau_value = ens.get("tau")
-        if sampler not in ("ode", "sde") or tau_value is None:
+        if sampler != "sde" or tau_value is None:
             sampler, tau_value = _infer_sampler_tau(path)
+        if sampler != "sde":
+            continue
         key = (sampler, round(float(tau_value), 6))
         found.setdefault(key, path)
     return found
@@ -311,6 +273,7 @@ def load_condition(run_dir: Path) -> dict[str, Any]:
         "steps": ens.get("steps"),
         "eta": ens.get("eta"),
         "seed": ens.get("seed"),
+        "split": str(ens.get("split") or ""),
         "cutoff": float(cal.get("cutoff", 15.0)),
     }
 
@@ -630,9 +593,6 @@ def analyze_condition(ref: ConditionRef, path: Path) -> ConditionAnalysis:
     meta = dict(load_condition(path))
     summary = read_json(
         Path(path) / "calibration_report" / "calibration_summary.json")
-    ens_path = _ensemble_summary_path(Path(path))
-    ens_meta = read_json(ens_path) if ens_path is not None else {}
-    meta["split"] = str(ens_meta.get("split") or "valid")
     return ConditionAnalysis(
         ref=ref,
         path=path,
@@ -673,161 +633,6 @@ def load_study_conditions(
         key=lambda item: _condition_sort_key(
             {"sampler": item.ref.sampler, "tau": item.ref.tau}),
     )
-
-
-# ---------------------------------------------------------------------------
-# Finite-K bias verification (CPU)
-# ---------------------------------------------------------------------------
-
-
-def _local_pair_weights(
-    mean_distance: np.ndarray,
-    iu: np.ndarray,
-    ju: np.ndarray,
-    length: int,
-    cutoff: float,
-) -> np.ndarray:
-    """Weights turning pair values into a residue-averaged local mean."""
-    neighbours = mean_distance <= float(cutoff)
-    counts = np.zeros(length, dtype=np.int64)
-    if bool(neighbours.any()):
-        np.add.at(counts, iu[neighbours], 1)
-        np.add.at(counts, ju[neighbours], 1)
-    valid_res = int((counts > 0).sum())
-    weights = np.zeros(mean_distance.shape[0], dtype=np.float64)
-    if not bool(neighbours.any()) or valid_res == 0:
-        return weights
-    ci = counts[iu[neighbours]].astype(np.float64)
-    cj = counts[ju[neighbours]].astype(np.float64)
-    wi = np.divide(1.0, ci, out=np.zeros_like(ci), where=ci > 0)
-    wj = np.divide(1.0, cj, out=np.zeros_like(cj), where=cj > 0)
-    weights[neighbours] = (wi + wj) / float(valid_res)
-    return weights
-
-
-def compute_finite_k_bias(
-    run_dir: Path,
-    *,
-    k_values: Sequence[int] = (2, 3, 5, 10, 25),
-    repeats: int = 10,
-    seed: int = 42,
-    cutoff: float = 15.0,
-) -> dict[str, Any]:
-    """Finite-K subsampling curves for plug-in vs unbiased epistemic var."""
-    run_dir = Path(run_dir)
-    model_dirs = sorted(
-        path for path in run_dir.glob("model_*")
-        if path.is_dir() and (path / "samples.npz").is_file()
-    )
-    if not model_dirs:
-        raise ValueError(f"No model_* samples.npz in {run_dir}")
-    coords_list: list[np.ndarray] = []
-    valid_ref: np.ndarray | None = None
-    for mdir in model_dirs:
-        with np.load(mdir / "samples.npz", allow_pickle=False) as data:
-            coords = np.asarray(data["coords"], dtype=np.float32)
-            valid = np.asarray(data["valid"]) > 0
-        if valid_ref is None:
-            valid_ref = valid
-        coords_list.append(coords)
-    assert valid_ref is not None
-    M = len(coords_list)
-    K = int(coords_list[0].shape[1])
-    N = int(coords_list[0].shape[0])
-    k_list = [int(k) for k in k_values if 2 <= int(k) <= K]
-    if not k_list:
-        raise ValueError(f"Need 2 <= K_s <= K={K}")
-    subsets = _make_subsets(K, k_list, int(repeats), int(seed))
-    accum: dict[int, list[dict[str, list[float]]]] = {}
-    for k_s in sorted(subsets):
-        accum[k_s] = [
-            {"g_p": [], "g_u": [], "l_p": [], "l_u": [],
-             "within_p": [], "within_u": []}
-            for _ in subsets[k_s]
-        ]
-    for i in range(N):
-        valid = valid_ref[i]
-        if not bool(valid.any()):
-            continue
-        length = int(valid.sum())
-        if length < 2:
-            continue
-        iu, ju = np.triu_indices(length, 1)
-        n_pairs = len(iu)
-        dists_flat = np.empty((M, K, n_pairs), dtype=np.float64)
-        for m in range(M):
-            x = np.asarray(coords_list[m][i][:, valid], dtype=np.float64)
-            sq = ((x[:, :, None, :] - x[:, None, :, :]) ** 2).sum(-1)
-            dists = np.sqrt(np.maximum(sq, 0.0))
-            dists_flat[m] = dists[:, iu, ju]
-        for k_s, sub_list in subsets.items():
-            kf = float(k_s)
-            unbiasing = kf / (kf - 1.0) if k_s > 1 else 0.0
-            for r, subset in enumerate(sub_list):
-                idx = list(subset)
-                sub = dists_flat[:, idx, :]
-                mean_m = sub.mean(axis=1)
-                meansq_m = (sub * sub).mean(axis=1)
-                var_p_m = np.maximum(meansq_m - mean_m * mean_m, 0.0)
-                var_u_m = var_p_m * unbiasing
-                within_p = var_p_m.mean(axis=0)
-                within_u = var_u_m.mean(axis=0)
-                mean_of_means = mean_m.mean(axis=0)
-                dev = mean_m - mean_of_means[None, :]
-                sq_dev = dev * dev
-                between_p = sq_dev.mean(axis=0)
-                between_u = np.maximum(
-                    sq_dev.sum(axis=0) / max(M - 1, 1)
-                    - within_u / kf,
-                    0.0,
-                ) if M > 1 else np.zeros_like(between_p)
-                weights = _local_pair_weights(
-                    mean_of_means, iu, ju, length, cutoff)
-                bucket = accum[k_s][r]
-                bucket["g_p"].append(float(between_p.mean()))
-                bucket["g_u"].append(float(between_u.mean()))
-                bucket["l_p"].append(float(np.sum(between_p * weights)))
-                bucket["l_u"].append(float(np.sum(between_u * weights)))
-                bucket["within_p"].append(float(within_p.mean()))
-                bucket["within_u"].append(float(within_u.mean()))
-
-    regions: dict[str, dict[str, dict[str, float]]] = {
-        "global": {}, "local": {},
-    }
-    for k_s in sorted(accum):
-        n_subsets = len(accum[k_s])
-
-        def summarize(prefix: str, mean_key: str) -> dict[str, float]:
-            vals = [
-                nanmean(accum[k_s][r][mean_key])
-                for r in range(n_subsets)
-            ]
-            arr = np.asarray(vals, dtype=np.float64)
-            finite = arr[np.isfinite(arr)]
-            return {
-                "mean": float(finite.mean()) if finite.size
-                else float("nan"),
-                "std": (
-                    float(finite.std(ddof=1)) if finite.size > 1
-                    else (0.0 if finite.size else float("nan"))),
-            }
-
-        for region, pfx in (("global", "g"), ("local", "l")):
-            plug = summarize(pfx, f"{pfx}_p")
-            unb = summarize(pfx, f"{pfx}_u")
-            regions[region][str(k_s)] = {
-                "epistemic_plugin_mean": plug["mean"],
-                "epistemic_plugin_std": plug["std"],
-                "epistemic_unbiased_mean": unb["mean"],
-                "epistemic_unbiased_std": unb["std"],
-                "n_subsets": int(n_subsets),
-            }
-    return {
-        "k_values": sorted(int(k) for k in accum),
-        "repeats": int(repeats),
-        "seed": int(seed),
-        "regions": regions,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -880,10 +685,11 @@ def condition_is_ready(
     *,
     M: int,
     K: int,
-    N: int,
+    N: int | None = None,
     steps: int | None,
+    split: str | None = None,
 ) -> bool:
-    """True when a completed condition matches ``(M, K, N, sampler, tau)``."""
+    """True when a completed condition matches the requested metadata."""
     ens_path = _ensemble_summary_path(run_dir)
     cal_path = run_dir / "calibration_report" / "calibration_summary.json"
     if ens_path is None or not cal_path.is_file():
@@ -895,7 +701,7 @@ def condition_is_ready(
             return False
         if int(ens.get("K", -1)) != int(K):
             return False
-        if int(ens.get("N", -1)) != int(N):
+        if N is not None and int(ens.get("N", -1)) != int(N):
             return False
         if str(ens.get("sampler", "")).lower() != ref.sampler:
             return False
@@ -904,11 +710,14 @@ def condition_is_ready(
             return False
         if steps is not None and int(ens.get("steps", -1)) != int(steps):
             return False
+        if split is not None:
+            if str(ens.get("split") or "").lower() != str(split).lower():
+                return False
         if int(cal.get("M", -1)) != int(M):
             return False
         if int(cal.get("K", -1)) != int(K):
             return False
-        if int(cal.get("N", -1)) != int(N):
+        if N is not None and int(cal.get("N", -1)) != int(N):
             return False
     except (TypeError, ValueError):
         return False
@@ -934,12 +743,17 @@ def execute_condition(
         sys.executable, "-m", "foldit.ensemble",
         "--manifest", str(manifest),
         "--num-samples", str(int(params.get("num_samples", 25))),
-        "--max-proteins", str(int(params.get("max_proteins", 174))),
         "--seed", str(int(params.get("seed", 42))),
         "--out", str(run_dir),
         "--sampler", sampler,
         "--tau", str(tau),
     ]
+    max_proteins = params.get("max_proteins")
+    if max_proteins is not None:
+        ens_cmd.extend(["--max-proteins", str(int(max_proteins))])
+    split = params.get("split")
+    if split:
+        ens_cmd.extend(["--split", str(split)])
     steps = params.get("steps")
     if steps is not None:
         ens_cmd.extend(["--sample-steps", str(int(steps))])
@@ -965,8 +779,9 @@ def run_study_conditions(
     out_dir: Path | str,
     conditions: Sequence[str] = STUDY_CONDITIONS,
     num_samples: int = 25,
-    max_proteins: int = 174,
+    max_proteins: int | None = None,
     steps: int | None = 200,
+    split: str | None = None,
     seed: int = 42,
     cutoff: float = 15.0,
     n_boot: int = 500,
@@ -987,8 +802,10 @@ def run_study_conditions(
     params: dict[str, Any] = {
         "manifest": str(manifest) if manifest is not None else None,
         "num_samples": int(num_samples),
-        "max_proteins": int(max_proteins),
+        "max_proteins": (
+            int(max_proteins) if max_proteins is not None else None),
         "steps": int(steps) if steps is not None else None,
+        "split": str(split) if split is not None else None,
         "seed": int(seed),
         "cutoff": float(cutoff),
         "n_boot": int(n_boot),
@@ -1006,7 +823,7 @@ def run_study_conditions(
         run_dir = study_root / ref.run_name
         ready = condition_is_ready(
             run_dir, ref, M=n_members, K=num_samples, N=max_proteins,
-            steps=steps)
+            steps=steps, split=split)
         record: dict[str, Any] = {
             "condition": ref.condition,
             "run": ref.run_name,
@@ -1026,7 +843,7 @@ def run_study_conditions(
             executor(manifest, run_dir, ref.sampler, ref.tau, params)
             if not condition_is_ready(
                 run_dir, ref, M=n_members, K=num_samples, N=max_proteins,
-                steps=steps,
+                steps=steps, split=split,
             ):
                 raise RuntimeError(
                     f"Condition did not produce matching artifacts: "
