@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
-    compute_failure_autopsy,
     compute_finite_k_bias,
     discover_conditions,
     load_condition,
@@ -321,109 +319,6 @@ def test_discover_and_load_conditions(tmp_path: Path) -> None:
     assert cond_sde["sampler"] == "sde"
     assert cond_sde["tau"] == 0.3
     assert cond_sde["M"] == 2 and cond_sde["K"] == 4
-
-
-def _make_autopsy_condition(tmp_path: Path) -> Path:
-    run_dir = tmp_path / "sde_tau0.01"
-    cal_dir = run_dir / "calibration_report"
-    cal_dir.mkdir(parents=True)
-    ids = [
-        "3g2b-1.pickle", "7vz2-1.pickle", "good-1.pickle",
-        "near-1.pickle",
-    ]
-    chains = ["A"] * len(ids)
-    L = 6
-    scalings = [3.0, 2.6, 1.5, 1.4]
-    true = np.zeros((len(ids), L, 3), dtype=np.float32)
-    t = np.arange(L, dtype=np.float64)
-    for i, scale in enumerate(scalings):
-        true[i] = np.stack(
-            [scale * t, np.zeros(L), np.zeros(L)], axis=-1)
-    specs = [
-        (0.10, 0.10, 0.88, 0.50),
-        (0.20, 0.09, 0.90, 0.08),
-        (0.85, 2.00, 0.80, 0.95),
-        (0.80, 2.40, 0.78, -0.20),
-    ]
-    rows = []
-    for i, (tm, epi, hard, rho) in enumerate(specs):
-        rows.append({
-            "id": ids[i], "chain": chains[i], "length": L,
-            "tm_mean": tm, "tm_ens_medoid": tm,
-            "tm_mirror_inv_mean": tm,
-            "lddt_ca_hard_mean": hard,
-            "rmsd_angstrom": 2.0 + i,
-            "global_epistemic_unbiased": epi,
-            "global_aleatoric_unbiased": 0.05,
-            "prot_mirror_flip_rate_pct": 4.0 * i,
-            "within_spearman_epistemic_lddt": rho,
-            "global_epistemic_plugin": epi,
-            "local_epistemic_unbiased": epi / 10.0,
-            "local_aleatoric_unbiased": 0.02,
-            "index": i,
-        })
-    with open(cal_dir / "calibration_per_protein.csv", "w",
-              newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
-    valid = np.ones((len(ids), L), dtype=np.float32)
-    for m in range(2):
-        mdir = run_dir / f"model_{m:02d}"
-        mdir.mkdir()
-        np.savez(
-            mdir / "samples.npz",
-            coords=np.repeat(true[:, None], 3, axis=1),
-            valid=valid,
-            true=true,
-            ids=np.array(ids),
-            chains=np.array(chains),
-            lengths=np.full(len(ids), L, dtype=np.int64),
-            lddt_hard=np.full(
-                (len(ids), 3, L), 0.80 + 0.01 * m,
-                dtype=np.float32),
-        )
-    (run_dir / "ensemble_summary.json").write_text(json.dumps({
-        "M": 2, "K": 3, "N": len(ids), "sampler": "sde",
-        "tau": 0.01, "steps": 10, "eta": 0.05, "seed": 42,
-    }))
-    return run_dir
-
-
-def test_compute_failure_autopsy_geometry(tmp_path: Path) -> None:
-    run_dir = _make_autopsy_condition(tmp_path)
-    autopsy = compute_failure_autopsy(run_dir)
-    L = 6
-    expected_rg = 3.0 * math.sqrt((L * L - 1) / 12.0)
-    expected_dnc = 3.0 * (L - 1)
-    record = next(
-        r for r in autopsy["proteins"] if r["id"] == "3g2b-1.pickle")
-    assert math.isclose(record["rg"], expected_rg, rel_tol=1e-5)
-    assert math.isclose(record["d_nc"], expected_dnc, rel_tol=1e-5)
-    assert math.isclose(
-        record["rg_over_L13"], expected_rg / (L ** (1.0 / 3.0)),
-        rel_tol=1e-5)
-    assert autopsy["n_proteins"] == 4
-    assert autopsy["medians"]["median_rg"] > 0
-    assert autopsy["medians"]["median_d_nc"] > 0
-    assert (
-        autopsy["top_overconfident_low_tm"][0]["id"]
-        == "3g2b-1.pickle")
-    assert (
-        autopsy["top_underconfident"][0]["id"] == "near-1.pickle")
-    assert (
-        autopsy["bottom_within_chain_rho"][0]["id"]
-        == "near-1.pickle")
-    assert autopsy["bottom_within_chain_rho"][0][
-        "res_hard_lddt_iqr"] == 0.0
-    diag = autopsy["compactness_diagnostic"]
-    assert diag["n_chains"] == 4
-    for key in (
-        "spearman_rg_vs_tm_err", "spearman_rg_vs_rank_gap",
-        "pearson_rg_vs_tm_err", "pearson_rg_vs_rank_gap",
-    ):
-        assert key in diag
-    assert compute_failure_autopsy(run_dir) == autopsy
 
 
 def test_parse_condition_spec() -> None:

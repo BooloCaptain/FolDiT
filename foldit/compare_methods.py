@@ -8,8 +8,8 @@ Consumes the completed ``valid`` split (``tau = 1.0``) artifacts:
 * Frozen-Trunk pLDDT heads ``SF1`` and ``SF2`` (K=1 and K=25 mean) outputs
 
 Computes standardized per-method metrics, selective-prediction / ROC curves,
-paired protein-level bootstrap differences and extended-chain failure rows,
-writing ``comparison_summary.json`` and ``comparison_summary.csv``.  The
+and paired protein-level bootstrap differences, writing
+``comparison_summary.json`` and ``comparison_summary.csv``.  The
 module is split-independent: pass the ``test`` split directories in Step 4.
 """
 
@@ -48,7 +48,6 @@ from .utils import discover_archives as _discover_archives
 from .utils import json_safe as _json_safe
 from .utils import local_neighbor_mean as _local_neighbor_mean
 from .utils import pairwise_distances as _pairwise_distances
-from .utils import rank_ascending as _rank_ascending
 from .utils import utcnow as _utcnow
 
 METHOD_KEYS: tuple[str, ...] = (
@@ -861,77 +860,6 @@ def paired_bootstrap(
 
 
 # ---------------------------------------------------------------------------
-# Extended-chain failure rows
-# ---------------------------------------------------------------------------
-
-
-def build_failure_rows(
-    methods: Mapping[str, MethodEval],
-    *,
-    target_ids: Sequence[str] = ("3g2b-1", "7vz2-1"),
-    n_rows: int = 5,
-) -> list[dict[str, Any]]:
-    deep = methods["deep_ensemble"]
-    N = len(deep.ids)
-    gap = _rank_ascending(1.0 - deep.protein_tm) - _rank_ascending(
-        deep.protein_unc)
-    order = sorted(
-        range(N),
-        key=lambda i: (
-            -gap[i] if np.isfinite(gap[i]) else 0.0, deep.ids[i]))
-    selected: list[int] = []
-    for target in target_ids:
-        t = str(target).lower()
-        for i, pid in enumerate(deep.ids):
-            stem = Path(str(pid)).stem.lower()
-            if t in stem or t in str(pid).lower():
-                if i not in selected:
-                    selected.append(i)
-                break
-    for i in order:
-        if len(selected) >= int(n_rows):
-            break
-        if i not in selected:
-            selected.append(i)
-    rows: list[dict[str, Any]] = []
-    for i in selected[:int(n_rows)]:
-        row: dict[str, Any] = {
-            "id": deep.ids[i],
-            "chain": deep.chains[i],
-            "length": int(deep.valid[i].sum()),
-            "tm_mean": float(deep.protein_tm[i]),
-            "hard_lddt": float(deep.protein_hard_lddt[i]),
-            "rank_gap": (
-                float(gap[i]) if np.isfinite(gap[i]) else None),
-            "methods": {},
-        }
-        for key, method in methods.items():
-            unc = float(method.protein_unc[i])
-            rank_pct = (
-                float((method.protein_unc <= unc).mean())
-                if np.isfinite(unc) else float("nan"))
-            entry: dict[str, Any] = {
-                "uncertainty": unc,
-                "uncertainty_percentile": rank_pct,
-                "flagged": bool(np.isfinite(rank_pct) and rank_pct >= 0.75),
-                "tm_mean": float(method.protein_tm[i]),
-                "hard_lddt": float(method.protein_hard_lddt[i]),
-            }
-            arrays = (method.extra or {}).get("arrays") or {}
-            for comp in (
-                "global_epistemic", "global_aleatoric",
-                "local_epistemic", "local_aleatoric", "plddt_protein",
-            ):
-                arr = arrays.get(comp)
-                if isinstance(arr, np.ndarray) and arr.shape == (N,):
-                    val = float(arr[i])
-                    entry[comp] = val if np.isfinite(val) else None
-            row["methods"][key] = entry
-        rows.append(row)
-    return rows
-
-
-# ---------------------------------------------------------------------------
 # Single-model standardized metrics persistence
 # ---------------------------------------------------------------------------
 
@@ -1125,7 +1053,6 @@ def compare_methods(
             ("plddt_sf2_vs_sf1_k25", "plddt_sf2_k25", "plddt_sf1_k25"),
         ),
         n_boot=int(n_boot), seed=int(seed))
-    failures = build_failure_rows(methods)
     single_std = write_single_model_standardized(
         methods["single_model"], entries["single_model"]["summary"],
         Path(out_dir) / "single_model_standardized_metrics.json",
@@ -1177,10 +1104,6 @@ def compare_methods(
         "methods": method_entries,
         "random_oracle_curves": random_oracle,
         "paired_bootstrap": paired,
-        "failures": {
-            "rows": failures,
-            "targets": ["3g2b-1", "7vz2-1"],
-        },
         "plddt": {
             "summary": plddt_summary,
             "reranking": plddt_summary.get("reranking"),

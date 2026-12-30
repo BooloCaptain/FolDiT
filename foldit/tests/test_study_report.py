@@ -19,10 +19,7 @@ from foldit.study_analysis import (
     run_study_conditions,
     validate_prerequisites,
 )
-from foldit.study_report import (
-    _pick_compact_globular_failure,
-    build_study_report,
-)
+from foldit.study_report import build_study_report
 from foldit.uncertainty import decompose_uncertainty
 
 DEFAULT_LENGTHS = (8, 10, 12)
@@ -598,33 +595,6 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                     "delta": 0.07, "ci": [0.03, 0.11]},
             },
         }
-    failure_specs = (
-        ("3g2b-1.pickle", "A", 20, 0.2, 0.8, set()),
-        ("7vz2-1.pickle", "A", 22, 0.21, 0.81, {"single_model"}),
-        (
-            "4x8w-3.pickle", "H", 18, 0.03, 0.25,
-            set(method_keys),
-        ),
-    )
-    failure_rows = []
-    for ident, chain, length, tm, hard, flagged_keys in failure_specs:
-        failure_rows.append({
-            "id": ident,
-            "chain": chain,
-            "length": length,
-            "tm_mean": tm,
-            "hard_lddt": hard,
-            "methods": {
-                key: {
-                    "global_epistemic": 0.2,
-                    "global_aleatoric": 0.3,
-                    "uncertainty": 0.2,
-                    "plddt_protein": 0.8,
-                    "flagged": key in flagged_keys,
-                }
-                for key in method_keys
-            },
-        })
     comparison = {
         "format": "foldit-comparison-summary-v1",
         "methods": methods,
@@ -639,10 +609,6 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             },
         },
         "paired_bootstrap": paired,
-        "failures": {
-            "rows": failure_rows,
-            "targets": ["3g2b-1", "7vz2-1"],
-        },
         "plddt": {},
     }
     (baselines_dir / "comparison_summary.json").write_text(
@@ -882,14 +848,23 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     out = tmp_path / "report"
     cases_dir = out / "cases"
     cases_dir.mkdir(parents=True)
+    showcase = (
+        ("1a5r", "SUMO-1 (1A5R) NMR flexibility",
+         "Deep Ensemble + NMR bundle at τ = 1.0"),
+        ("3i35-1", "3i35-1 high-confidence monomer",
+         "High-confidence well-folded monomer"),
+        ("4x8w-3", "4x8w-3 high-uncertainty OOD failure",
+         "High-uncertainty OOD failure correctly flagged"),
+    )
     (cases_dir / "manifest.json").write_text(json.dumps({
-        "cases": [{
-            "label": "3g2b-1",
-            "href": "3g2b-1.html",
-            "description": "extended chain",
-        }],
+        "cases": [
+            {"label": label, "href": f"{stem}.html",
+             "description": desc}
+            for stem, label, desc in showcase
+        ],
     }))
-    (cases_dir / "3g2b-1.html").write_text("<html>case</html>")
+    for stem, _label, _desc in showcase:
+        (cases_dir / f"{stem}.html").write_text("<html>case</html>")
     outputs = build_study_report(
         study_root=study_root,
         out_dir=out,
@@ -917,12 +892,20 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert 'id="fig-mechanistic"' in text
     assert "Table 1" in plain and "Table 2" in plain
     assert "Table 3" in plain and "Table 4" in plain
-    assert "Table 5a" in plain and "Table 5b" in plain
+    assert "Table 5" in plain
+    assert "Table 5a" not in plain and "Table 5b" not in plain
     assert "8-Row SDE" in plain and "★" in plain
     assert "pLDDT-reranked" in plain
-    assert "3g2b-1" in plain and "7vz2-1" in plain
+    assert "3g2b-1" not in plain and "7vz2-1" not in plain
     assert "1A5R" in plain
-    assert "cases/3g2b-1.html" in text
+    assert "cases/1a5r.html" in text
+    assert "cases/3i35-1.html" in text
+    assert "cases/4x8w-3.html" in text
+    assert "Figure 4" in plain
+    assert "SUMO-1 (1A5R) 1D Flexibility Profile" in plain
+    assert "Panel 4a" not in plain
+    assert "Hard lDDT &gt; 0.85" in plain
+    assert "TM &lt; 0.21" in plain
     assert "plotly.min.js" in text
     # Table 1 is model_00-only and drops Cold SDE / SF2 rows.
     assert "ID train (model_00, τ = 1.0)" in plain
@@ -948,14 +931,7 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "pLDDT SF1 (K=1) single-shot" in plain
     assert "Within-Chain ρ tracks Pooled Res ρ identically" in plain
     assert "E-AURC (Prot / Res)" not in plain
-    # Table 5a true failures only; Table 5b slimmed columns + caption.
-    assert "Protein (L, Type)" in plain
-    assert "Flagged (Top-25% Unc.)" in plain
-    assert "MC Epi / Ale" not in plain
-    assert "4x8w-3" in plain
-    assert "4e83-1" not in plain
-    assert "4rbx-1" not in plain
-    assert "3ghd-3" not in plain
+    # Table 5 SUMO-1 flexibility columns + caption.
     assert "Flexible Tails Ale / Epi" in plain
     assert "Rigid Core Ale / Epi" in plain
     assert "Tail Epi Share" in plain
@@ -971,8 +947,8 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
         for cond in summary["study"]["conditions"])
     assert len(summary["conditions"]) == 8
     assert summary["conditions"][0]["condition"] == "sde:0.01"
-    assert summary["failure_autopsy"]["n_proteins"] == len(
-        DEFAULT_LENGTHS)
+    assert "failure_autopsy" not in summary
+    assert "failures" not in summary["baselines"]
     rel = {item["label"]: item for item in summary["reliability"]}
     assert set(rel) == {"ID", "Near-OOD", "De Novo"}
     assert rel["ID"]["n"] == 2
@@ -983,30 +959,9 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
         rows = list(csv.DictReader(fh))
     assert len(rows) == 8
     assert rows[0]["condition"] == "sde:0.01"
-    autopsy_json = json.loads(
-        (out / "failure_autopsy.json").read_text())
-    assert autopsy_json["n_proteins"] == len(DEFAULT_LENGTHS)
-    assert (out / "failure_autopsy.csv").is_file()
+    assert not (out / "failure_autopsy.json").exists()
+    assert not (out / "failure_autopsy.csv").exists()
     assert outputs["plotly_js"].is_file()
-
-
-def test_pick_compact_globular_failure_is_deterministic() -> None:
-    autopsy = {
-        "medians": {"median_rg_over_L13": 2.75},
-        "proteins": [
-            {"id": "4x8w-3.pickle", "tm_mean": 0.03,
-             "rg_over_L13": 3.0, "global_epi": 30.0},
-            {"id": "3g2b-1.pickle", "tm_mean": 0.10,
-             "rg_over_L13": 4.2, "global_epi": 0.1},
-            {"id": "6jd7-2.pickle", "tm_mean": 0.12,
-             "rg_over_L13": 2.8, "global_epi": 10.0},
-            {"id": "3jto-1.pickle", "tm_mean": 0.15,
-             "rg_over_L13": 2.7, "global_epi": 0.2},
-        ],
-    }
-    picked = _pick_compact_globular_failure(autopsy)
-    assert picked is not None
-    assert picked["id"] == "6jd7-2.pickle"
 
 
 def test_study_report_is_reproducible(tmp_path: Path) -> None:

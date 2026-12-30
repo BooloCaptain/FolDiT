@@ -10,7 +10,7 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -89,34 +89,11 @@ def nanmedian(values: Any) -> float:
     return float(np.median(finite)) if finite.size else float("nan")
 
 
-def rank_ascending(values: np.ndarray) -> np.ndarray:
-    """Ascending 0-based ranks for finite entries (NaN elsewhere)."""
-    arr = np.asarray(values, dtype=np.float64)
-    out = np.full(arr.shape, np.nan, dtype=np.float64)
-    keep = np.isfinite(arr)
-    if bool(keep.any()):
-        order = np.argsort(arr[keep], kind="mergesort")
-        ranks = np.empty(order.size, dtype=np.float64)
-        ranks[order] = np.arange(order.size, dtype=np.float64)
-        out[keep] = ranks
-    return out
-
-
 def pairwise_distances(x: np.ndarray) -> np.ndarray:
     """Pairwise Euclidean distances over the last spatial dimension."""
     arr = np.asarray(x, dtype=np.float64)
     diff = arr[..., :, None, :] - arr[..., None, :, :]
     return np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0))
-
-
-def select_indices(n: int, count: int) -> list[int]:
-    """Pick up to ``count`` evenly spaced indices in ``[0, n)``."""
-    if count <= 0 or n <= 0:
-        return []
-    k = min(int(count), int(n))
-    if k == 1:
-        return [n // 2]
-    return sorted({int(round(i * (n - 1) / (k - 1))) for i in range(k)})
 
 
 def compact_curve(
@@ -170,17 +147,3 @@ def local_neighbor_mean(
         out=np.full(length, np.nan, dtype=np.float64),
         where=counts > 0,
     )
-
-
-def finite_copy(values: Any, *, floor: float | None = None) -> np.ndarray:
-    """Return a float array with non-finite (and optionally <=0) as NaN."""
-    arr = np.asarray(values, dtype=np.float64)
-    keep = np.isfinite(arr)
-    if floor is not None:
-        keep &= arr > float(floor)
-    return np.where(keep, arr, np.nan)
-
-
-def mean_ignore_nan(values: Sequence[Any]) -> float:
-    """Alias of :func:`nanmean` kept for readable report-table code."""
-    return nanmean(values)

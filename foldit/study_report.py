@@ -1,7 +1,7 @@
 """Condensed five-section SSY317 paper report (pure CPU presentation layer).
 
-``report`` mode regenerates ``study_report.html``, ``study_summary.json`` /
-``study_summary.csv`` and ``failure_autopsy.json/.csv`` from the completed
+``report`` mode regenerates ``study_report.html`` and
+``study_summary.json`` / ``study_summary.csv`` from the completed
 per-condition artifacts (zero GPU work).  ``run`` mode delegates condition
 execution to :mod:`foldit.study_analysis` and then builds the report.
 
@@ -39,11 +39,9 @@ from .study_analysis import (
     NLL_SINGLE,
     STUDY_CONDITIONS,
     ConditionAnalysis,
-    compute_failure_autopsy,
     load_study_conditions,
     parse_condition_ref,
     run_study_conditions,
-    write_failure_autopsy_files,
 )
 from .utils import get_path, number, read_json, write_json
 
@@ -1209,7 +1207,7 @@ def _build_section_four(
 
 
 # ---------------------------------------------------------------------------
-# Section 5 — Physical manifestation, SUMO-1 & locality blind spot
+# Section 5 — Physical manifestation & SUMO-1 flexibility
 # ---------------------------------------------------------------------------
 
 
@@ -1227,74 +1225,10 @@ def _contiguous_runs(mask: Sequence[bool]) -> list[tuple[int, int]]:
     return runs
 
 
-def _mechanistic_figure(
-    autopsy: Mapping[str, Any],
-    sumo_doc: Mapping[str, Any],
-) -> Any:
+def _sumo_figure(sumo_doc: Mapping[str, Any]) -> Any:
     import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
 
-    fig = make_subplots(
-        rows=1, cols=2, horizontal_spacing=0.16,
-        subplot_titles=(
-            "4a · Locality blind spot (τ = 1.0)",
-            "4b · SUMO-1 (1A5R) flexibility profile (τ = 1.0)",
-        ),
-    )
-    proteins = list(autopsy.get("proteins") or [])
-    xs = np.array([number(p.get("rg_over_L13")) for p in proteins])
-    ys = np.array([1.0 - number(p.get("tm_mean")) for p in proteins])
-    colors = np.array([number(p.get("hard_lddt")) for p in proteins])
-    keep = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(colors)
-    hover = []
-    for p in proteins:
-        stem = Path(str(p.get("id", ""))).stem
-        hover.append(
-            f"{stem} · Chain {p.get('chain', '')} · L={p.get('L', '')}"
-            f"<br>TM Mean {fmt(p.get('tm_mean'), 3)} · Hard lDDT "
-            f"{fmt(p.get('hard_lddt'), 3)}"
-            f"<br>Global Epi {fmt(p.get('global_epi'), 3)} Å² · "
-            f"Within-chain ρ {fmt(p.get('within_chain_rho_lddt'), 3)}"
-            f"<br>Rg/L^(1/3) {fmt(p.get('rg_over_L13'), 2)} Å"
-            "<extra></extra>")
-    fig.add_trace(go.Scatter(
-        x=xs[keep], y=ys[keep], mode="markers", name="Valid chains",
-        text=[hover[i] for i in range(len(proteins)) if keep[i]],
-        hovertemplate="%{text}",
-        marker=dict(
-            size=7, color=colors[keep], colorscale="Viridis",
-            cmin=0.0, cmax=1.0, showscale=True,
-            colorbar=dict(
-                title=dict(text="Hard lDDT", side="top"),
-                x=0.425, xanchor="left", len=0.70, thickness=10),
-            line=dict(color="white", width=0.5), opacity=0.85),
-    ), row=1, col=1)
-    median = number(get_path(autopsy, "medians", "median_rg_over_L13"))
-    if np.isfinite(median):
-        fig.add_vline(
-            x=median,
-            line=dict(color="#8b95a3", width=1.5, dash="dash"),
-            row=1, col=1)
-    for i, rec in enumerate(proteins):
-        if not keep[i]:
-            continue
-        stem = Path(str(rec.get("id", ""))).stem
-        if stem in ("3g2b-1", "7vz2-1"):
-            ax = 26 if stem == "3g2b-1" else -58
-            ay = -24 if stem == "3g2b-1" else 26
-            fig.add_annotation(
-                x=xs[i], y=ys[i], text=stem, showarrow=True,
-                arrowhead=2, arrowwidth=1, arrowcolor="#1c2430",
-                ax=ax, ay=ay, font=dict(size=10, color="#1c2430"),
-                bgcolor="rgba(255,255,255,0.75)",
-                bordercolor="#cbd5e1", borderwidth=1,
-                row=1, col=1)
-    fig.update_xaxes(
-        title_text="Compactness Rg / L^(1/3) (Å)", row=1, col=1)
-    fig.update_yaxes(
-        title_text="Global fold error (1 − TM Mean)",
-        range=[-0.02, 1.02], row=1, col=1)
-
+    fig = go.Figure()
     conditions = sumo_doc.get("tau_conditions") or {}
     cond = conditions.get("1") or conditions.get("1.0") or {}
     if not cond and conditions:
@@ -1325,7 +1259,7 @@ def _mechanistic_figure(
             hovertemplate=(
                 f"{label}<br>residue %{{x}}<br>%{{y:.4f}} Å²"
                 "<extra></extra>"),
-        ), row=1, col=2)
+        ))
     rigid = [bool(v) for v in (sumo_doc.get("rigid_core_mask") or [])]
     flex = [bool(v) for v in (sumo_doc.get("flexible_mask") or [])]
     for mask, color in (
@@ -1338,9 +1272,8 @@ def _mechanistic_figure(
             fig.add_vrect(
                 x0=float(residue_ids[start]) - 0.5,
                 x1=float(residue_ids[end]) + 0.5,
-                fillcolor=color, line_width=0, layer="below",
-                row=1, col=2)
-    fig.update_xaxes(title_text="Residue index", row=1, col=2)
+                fillcolor=color, line_width=0, layer="below")
+    fig.update_xaxes(title_text="Residue index")
     sumo_ticks = _log_tick_values(
         list(nmr_var) + list(ale) + list(epi), factor=1.8)
     sumo_yaxis: dict[str, Any] = {
@@ -1351,297 +1284,19 @@ def _mechanistic_figure(
             "tickmode": "array", "tickvals": sumo_ticks,
             "ticktext": [f"{t:g}" for t in sumo_ticks],
         })
-    fig.update_yaxes(row=1, col=2, **sumo_yaxis)
-    _base_layout(fig, height=520, legend_y=-0.26)
+    fig.update_yaxes(**sumo_yaxis)
+    _base_layout(fig, height=460, legend_y=-0.24)
     fig.update_layout(
-        margin=dict(l=62, r=22, t=72, b=120),
+        title=dict(
+            text="Figure 4 — SUMO-1 (1A5R) 1D Flexibility Profile "
+            "(τ = 1.0)",
+            x=0.0, xanchor="left", font=dict(size=14)),
+        margin=dict(l=62, r=22, t=72, b=104),
         legend=dict(
-            orientation="h", yanchor="top", y=-0.20,
+            orientation="h", yanchor="top", y=-0.18,
             xanchor="left", x=0.0, font=dict(size=10.5)),
     )
     return fig
-
-
-def _stem_key(value: Any) -> str:
-    return Path(str(value)).stem.lower()
-
-
-def _rank_percentile(values: Any, value: Any) -> float:
-    raw = [] if values is None else values
-    arr = np.asarray(
-        [number(item) for item in raw], dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    target = number(value)
-    if arr.size == 0 or not np.isfinite(target):
-        return float("nan")
-    return float((arr <= target).mean())
-
-
-def _load_single_spreads(
-    baselines_dir: Path,
-) -> tuple[dict[str, float], np.ndarray]:
-    path = baselines_dir / "single_model_k250" / "samples.npz"
-    empty = np.zeros(0, dtype=np.float64)
-    if not path.is_file():
-        return {}, empty
-    from .protein_viewer import _single_model_uncertainty
-
-    with np.load(path, allow_pickle=False) as data:
-        files = set(data.files)
-        if not {"coords", "valid", "ids"} <= files:
-            return {}, empty
-        coords = np.asarray(data["coords"], dtype=np.float64)
-        valid = np.asarray(data["valid"]) > 0
-        ids = [str(item) for item in data["ids"]]
-    by_stem: dict[str, float] = {}
-    ordered: list[float] = []
-    for idx, ident in enumerate(ids):
-        mask = valid[idx]
-        if not bool(mask.any()):
-            value = float("nan")
-        else:
-            _, global_ale = _single_model_uncertainty(
-                coords[idx][:, mask])
-            value = float(global_ale)
-        by_stem[_stem_key(ident)] = value
-        ordered.append(value)
-    return by_stem, np.asarray(ordered, dtype=np.float64)
-
-
-def _load_mc_values(
-    baselines_dir: Path,
-) -> tuple[dict[str, float], np.ndarray]:
-    path = (
-        baselines_dir / "mc_dropout_m10_k25"
-        / "ensemble_per_protein.csv")
-    empty = np.zeros(0, dtype=np.float64)
-    if not path.is_file():
-        return {}, empty
-    by_stem: dict[str, float] = {}
-    ordered: list[float] = []
-    with open(path, newline="") as fh:
-        reader = csv.DictReader(fh)
-        fields = set(reader.fieldnames or [])
-        if not {"id", "epistemic_global_unbiased"} <= fields:
-            return {}, empty
-        for row in reader:
-            stem = _stem_key(row.get("id", ""))
-            if not stem:
-                continue
-            value = number(row.get("epistemic_global_unbiased"))
-            by_stem[stem] = value
-            ordered.append(value)
-    return by_stem, np.asarray(ordered, dtype=np.float64)
-
-
-def _load_plddt_proteins(
-    plddt_dir: Path | None, baselines_dir: Path
-) -> tuple[dict[str, tuple[float, float]], np.ndarray, np.ndarray]:
-    empty = np.zeros(0, dtype=np.float64)
-    path = _find_plddt_valid(plddt_dir, baselines_dir)
-    if path is None or not path.is_file():
-        return {}, empty, empty
-    with np.load(path, allow_pickle=False) as data:
-        files = set(data.files)
-        if "ids" not in files:
-            return {}, empty, empty
-        ids = [str(item) for item in data["ids"]]
-        sf1 = (
-            np.asarray(data["sf1_plddt_prot_k25"], dtype=np.float64)
-            if "sf1_plddt_prot_k25" in files else None)
-        sf2 = (
-            np.asarray(data["sf2_plddt_prot_k25"], dtype=np.float64)
-            if "sf2_plddt_prot_k25" in files else None)
-    by_stem: dict[str, tuple[float, float]] = {}
-    for idx, ident in enumerate(ids):
-        value1 = (
-            float(sf1[idx])
-            if sf1 is not None and idx < sf1.size else float("nan"))
-        value2 = (
-            float(sf2[idx])
-            if sf2 is not None and idx < sf2.size else float("nan"))
-        by_stem[_stem_key(ident)] = (value1, value2)
-    sf1_unc = (
-        1.0 - sf1 if sf1 is not None else np.full(len(ids), np.nan))
-    sf2_unc = (
-        1.0 - sf2 if sf2 is not None else np.full(len(ids), np.nan))
-    return by_stem, sf1_unc, sf2_unc
-
-
-def _pick_compact_globular_failure(
-    autopsy: Mapping[str, Any],
-) -> Mapping[str, Any] | None:
-    proteins = [
-        item for item in (autopsy.get("proteins") or [])
-        if isinstance(item, Mapping)
-    ]
-    median_rg = number(get_path(
-        autopsy, "medians", "median_rg_over_L13"))
-    if not proteins or not np.isfinite(median_rg):
-        return None
-    deep_epi = np.asarray([
-        number(item.get("global_epi")) for item in proteins
-    ], dtype=np.float64)
-    candidates: list[tuple[float, str, Mapping[str, Any]]] = []
-    for item in proteins:
-        stem = _stem_key(item.get("id", ""))
-        tm = number(item.get("tm_mean"))
-        rg = number(item.get("rg_over_L13"))
-        if not np.isfinite(tm) or tm >= 0.50:
-            continue
-        if not np.isfinite(rg) or abs(rg - median_rg) > 0.50:
-            continue
-        if stem == "4x8w-3":
-            continue
-        pct = _rank_percentile(deep_epi, item.get("global_epi"))
-        if not np.isfinite(pct) or pct < 0.75:
-            continue
-        candidates.append((tm, stem, item))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda entry: (entry[0], entry[1]))
-    return candidates[0][2]
-
-
-def _failure_table(
-    autopsy: Mapping[str, Any],
-    comparison: Mapping[str, Any],
-    *,
-    baselines_dir: Path,
-    plddt_dir: Path | None,
-) -> str:
-    failure_block = comparison.get("failures") or {}
-    failure_rows: dict[str, Mapping[str, Any]] = {}
-    for row in failure_block.get("rows") or []:
-        if isinstance(row, Mapping):
-            failure_rows[_stem_key(row.get("id", ""))] = row
-    autopsy_rows: dict[str, Mapping[str, Any]] = {}
-    for item in autopsy.get("proteins") or []:
-        if isinstance(item, Mapping):
-            autopsy_rows[_stem_key(item.get("id", ""))] = item
-    deep_vals = np.asarray([
-        number(item.get("global_epi"))
-        for item in autopsy_rows.values()
-    ], dtype=np.float64)
-    single_map, single_vals = _load_single_spreads(baselines_dir)
-    mc_map, mc_vals = _load_mc_values(baselines_dir)
-    plddt_map, sf1_unc, sf2_unc = _load_plddt_proteins(
-        plddt_dir, baselines_dir)
-    candidate = _pick_compact_globular_failure(autopsy)
-    targets: list[tuple[str, str]] = [
-        ("3g2b-1", "extended blind spot"),
-        ("7vz2-1", "extended blind spot"),
-        ("4x8w-3", "globular failure"),
-    ]
-    candidate_stem = ""
-    if candidate is not None:
-        candidate_stem = _stem_key(candidate.get("id", ""))
-        if candidate_stem:
-            targets.append((candidate_stem, "globular failure"))
-
-    def _first(*values: Any) -> float:
-        for value in values:
-            numeric = number(value)
-            if np.isfinite(numeric):
-                return numeric
-        return float("nan")
-
-    def _method(row: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
-        if row is None:
-            return {}
-        entry = get_path(row, "methods", key)
-        return entry if isinstance(entry, Mapping) else {}
-
-    rows: list[list[str]] = []
-    for stem, type_label in targets:
-        rec = autopsy_rows.get(stem)
-        frow = failure_rows.get(stem)
-        if rec is None and frow is None:
-            continue
-        tm = _first(
-            rec.get("tm_mean") if rec else None,
-            frow.get("tm_mean") if frow else None)
-        hard = _first(
-            rec.get("hard_lddt") if rec else None,
-            frow.get("hard_lddt") if frow else None)
-        chain = (
-            str(rec.get("chain")) if rec is not None
-            else str(frow.get("chain", "")) if frow is not None else "")
-        length = _first(
-            rec.get("L") if rec else None,
-            frow.get("length") if frow else None)
-        length_text = f"{int(length)}" if np.isfinite(length) else "—"
-        deep_epi = _first(
-            rec.get("global_epi") if rec else None,
-            _method(frow, "deep_ensemble").get("global_epistemic"))
-        deep_ale = _first(
-            rec.get("global_ale") if rec else None,
-            _method(frow, "deep_ensemble").get("global_aleatoric"))
-        single_val = _first(
-            single_map.get(stem),
-            _method(frow, "single_model").get("uncertainty"))
-        sf1, sf2 = plddt_map.get(stem, (float("nan"), float("nan")))
-        if not np.isfinite(sf1):
-            sf1 = _first(_method(frow, "plddt_sf1_k25").get("plddt_protein"))
-        if not np.isfinite(sf2):
-            sf2 = _first(_method(frow, "plddt_sf2_k25").get("plddt_protein"))
-        mc_val = _first(
-            mc_map.get(stem),
-            _method(frow, "mc_dropout").get("uncertainty"))
-
-        def _flagged(
-            key: str, values: np.ndarray, value: float,
-        ) -> bool:
-            entry = _method(frow, key)
-            if "flagged" in entry:
-                return bool(entry.get("flagged"))
-            pct = _rank_percentile(values, value)
-            return bool(np.isfinite(pct) and pct >= 0.75)
-
-        flags: list[str] = []
-        if _flagged("deep_ensemble", deep_vals, deep_epi):
-            flags.append("Deep")
-        if _flagged("single_model", single_vals, single_val):
-            flags.append("Single")
-        if _flagged("mc_dropout", mc_vals, mc_val):
-            flags.append("MC")
-        if _flagged("plddt_sf1_k25", sf1_unc, 1.0 - sf1):
-            flags.append("SF1")
-        if _flagged("plddt_sf2_k25", sf2_unc, 1.0 - sf2):
-            flags.append("SF2")
-        rows.append([
-            f"{stem} · {chain} (L={length_text}, {type_label})",
-            _cell_pair(tm, hard),
-            _cell_pair(deep_epi, deep_ale),
-            fmt(single_val, 3),
-            _cell_pair(sf1, sf2),
-            ", ".join(flags) if flags else "—",
-        ])
-    globular_names = "4x8w-3"
-    if candidate_stem:
-        globular_names += f" and {candidate_stem}"
-    return render_summary_table(
-        "Table 5a — Extended-Chain Blind Spot vs. Flagged Globular "
-        "Failures (τ = 1.0)",
-        [
-            "Protein (L, Type)", "TM / Hard lDDT-Cα",
-            "Deep Epi / Ale", "Single Spread",
-            "pLDDT SF1 / SF2", "Flagged (Top-25% Unc.)",
-        ],
-        rows,
-        note=(
-            "3g2b-1 and 7vz2-1 are extended-chain blind spots (low TM, "
-            "high Hard lDDT-Cα, compactness beyond the median); "
-            f"{globular_names} are compact globular failures (TM < 0.50) "
-            "correctly flagged by Deep Ensemble and pLDDT. The additional "
-            "failure is the lowest-TM compact candidate "
-            "(|Rg/L^(1/3) − median| ≤ 0.5 Å) flagged by Deep Ensemble. "
-            "Flagged = protein uncertainty in the top quartile "
-            "(≥ 75th percentile) of the 174 valid proteins; labels list "
-            "Deep / Single / MC / SF1 / SF2. Locked-Mask MC Dropout "
-            "(column omitted) shows the same pattern, missing both "
-            "extended blind spots while flagging the globular failures."),
-    )
 
 
 def _sumo_table(sumo_doc: Mapping[str, Any]) -> str:
@@ -1691,7 +1346,7 @@ def _sumo_table(sumo_doc: Mapping[str, Any]) -> str:
         for cond in ordered
     )
     return render_summary_table(
-        "Table 5b — SUMO-1 (1A5R) Flexibility Summary — "
+        "Table 5 — SUMO-1 (1A5R) Flexibility Summary — "
         "τ ∈ {0.01, 1.0, 1.5}",
         headers,
         rows,
@@ -1752,40 +1407,36 @@ def _case_links_html(cases_dir: Path, out_dir: Path) -> str:
 
 def _build_section_five(
     *,
-    autopsy: Mapping[str, Any],
     sumo_doc: Mapping[str, Any],
-    comparison: Mapping[str, Any],
-    baselines_dir: Path,
-    plddt_dir: Path | None,
     cases_dir: Path,
     out_dir: Path,
 ) -> str:
-    figure = _mechanistic_figure(autopsy, sumo_doc)
+    figure = _sumo_figure(sumo_doc)
+    limitations = (
+        '<p class="note">Limitations: local pairwise UQ and '
+        "lDDT-supervised heads (pLDDT) share a locality blind spot on "
+        "rare extended-chain global-hinge errors, where local secondary "
+        "structure is accurate (Hard lDDT &gt; 0.85) despite global "
+        "fold failure (TM &lt; 0.21). Reliable detection of these global "
+        "hinge errors is left to future work.</p>"
+    )
     body = (
         figure_card(
             figure, div_id="fig-mechanistic",
             note=(
-                "Panel 4a: chain compactness versus global fold error at "
-                "τ = 1.0, colored by Hard lDDT-Cα; 3g2b-1 and 7vz2-1 mark "
-                "the shared uncaptured-failure blind spot. Panel 4b: "
-                "SUMO-1 (1A5R) experimental NMR local variance against "
+                "Figure 4: SUMO-1 (1A5R) 1D flexibility profile at "
+                "τ = 1.0 — experimental NMR local variance against "
                 "predicted local aleatoric and epistemic profiles, with "
                 "shaded rigid-core (blue) and flexible-tail (orange) "
                 "regions."),
         )
-        + _failure_table(
-            autopsy,
-            comparison,
-            baselines_dir=baselines_dir,
-            plddt_dir=plddt_dir,
-        )
         + _sumo_table(sumo_doc)
         + _case_links_html(cases_dir, out_dir)
+        + limitations
     )
     return render_section(
         "physical-locality",
-        "5 · Physical Manifestation, SUMO-1 Flexibility & Shared Locality "
-        "Blind Spot (τ = 1.0)",
+        "5 · Physical Manifestation & SUMO-1 Flexibility (τ = 1.0)",
         body,
     )
 
@@ -2079,8 +1730,6 @@ def build_study_report(
     sm_std_path = (
         baselines_path / "single_model_standardized_metrics.json")
     sm_std = read_json(sm_std_path) if sm_std_path.is_file() else {}
-    autopsy = compute_failure_autopsy(lock.path)
-    write_failure_autopsy_files(out_dir_path, autopsy)
     reliability = _plddt_reliability(
         shift_dir=shift_path,
         baselines_dir=baselines_path,
@@ -2104,11 +1753,7 @@ def build_study_report(
         deep_oracle=deep_oracle, mc_oracle=mc_oracle, sm_std=sm_std,
     )
     section_five = _build_section_five(
-        autopsy=autopsy,
         sumo_doc=sumo_doc,
-        comparison=comparison,
-        baselines_dir=baselines_path,
-        plddt_dir=plddt_opt,
         cases_dir=cases_path,
         out_dir=out_dir_path,
     )
@@ -2152,13 +1797,11 @@ def build_study_report(
             "SDE Temperature Dynamics",
             "Distribution-Shift Disentanglement",
             "UQ Baselines Benchmark & Shift Overconfidence",
-            "Physical Manifestation, SUMO-1 Flexibility & Shared Locality "
-            "Blind Spot",
+            "Physical Manifestation & SUMO-1 Flexibility",
         ],
         "conditions": [
             _condition_summary(a, study_root_path) for a in analyses
         ],
-        "failure_autopsy": autopsy,
         "reliability": [
             {
                 "label": item["label"],
@@ -2193,7 +1836,6 @@ def build_study_report(
                 if isinstance(entry, Mapping)
             },
             "paired_bootstrap": comparison.get("paired_bootstrap"),
-            "failures": comparison.get("failures"),
         },
     }
     summary_json = out_dir_path / "study_summary.json"

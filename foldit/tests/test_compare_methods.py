@@ -283,16 +283,6 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     std = json.loads((single / "standardized_metrics.json").read_text())
     assert "tm_mean" in std and "nll" in std
     assert "regions" in std["nll"]
-    # Failure rows contain both named targets plus fill to five.
-    rows = summary["failures"]["rows"]
-    assert len(rows) == 5
-    found_ids = {str(r["id"]) for r in rows}
-    assert "3g2b-1.pickle" in found_ids
-    assert "7vz2-1.pickle" in found_ids
-    for row in rows:
-        assert "deep_ensemble" in row["methods"]
-        assert "plddt_sf2_k25" in row["methods"]
-        assert "flagged" in row["methods"]["deep_ensemble"]
     # CSV has one row per method and includes both pLDDT heads.
     import csv
 
