@@ -2,19 +2,28 @@
 
 Two 50-bin distributional lDDT heads are trained on the same frozen-trunk
 ``model_00`` rollout cache (3,600 pLDDT-train / 400 internal-val monomers
-selected strictly from ``train``; the ``test`` split is never read):
+selected strictly from ``train``; the ``test`` split is never read). They
+follow the released SimpleFold reference implementations in ``ml-simplefold``
+(the ``simplefold1`` branch ``ConfidenceModule`` and the simplefold2 branch
+``simplefold2.confidence.head.ConfidenceHead``):
 
 * ``PlddtHeadSF1`` — SimpleFold v1 parity: 4 pre-LN Transformer blocks with
-  RoPE self-attention + SwiGLU MLP (no adaLN), taking only the final flow
-  trunk latents ``h_flow``.
-* ``PlddtHeadSF2`` — SimpleFold2 monomer parity: fuses ``h_enc`` and
-  ``h_flow`` into a sequence state and a 64-channel pair representation
-  (rank-64 outer sum + 39-bin pairwise distance embedding), then runs 4
-  blocks of pair-biased self-attention + triangle multiplicative updates.
+  non-affine LayerNorm, RMSNorm on q/k applied after 4-axis axial RoPE
+  (base 100), qkv without bias and SwiGLU MLP (w2 with bias), taking only the
+  final flow-trunk latents ``h_flow``; logits from
+  ``Linear -> LayerNorm -> SiLU -> Linear``.
+* ``PlddtHeadSF2`` — SimpleFold2 monomer parity: clamps and fuses ``h_enc``
+  and ``h_flow`` into a sequence state and a 64-channel pair representation
+  (rank-64 outer sum + 40-class pairwise distance embedding from 39
+  thresholds 3.25..52.0 A), then runs 4 blocks of pair-biased self-attention
+  (qk-RMSNorm after 4-axis RoPE with bases [2000, 10, 10, 10]), followed by
+  outer-sum pair updates with a sequence LayerNorm, outgoing/incoming
+  triangle multiplicative updates (separate a/b gates, output LayerNorm) and
+  ReLU pair transitions.
 
 Both heads share the exact distributional pLDDT formulation: 50 bin centres
-0.01, 0.03, ..., 0.99 trained with pure masked 50-bin cross-entropy and
-AdamW (``lr = 1e-4``) + cosine decay.
+0.01, 0.03, ..., 0.99 trained with per-protein masked 50-bin cross-entropy
+and AdamW (``lr = 1e-4``) + cosine decay.
 """
 
 from __future__ import annotations
@@ -40,15 +49,25 @@ from .utils import utcnow as _utcnow
 from .utils import write_json as _write_json
 
 N_PLDDT_BINS = 50
+# Reference distance binning (simplefold2 ConfidenceHead): 39 threshold edges
+# arange(3.25, 52.0, 1.25) giving 40 one-hot classes.
 N_DIST_BINS = 39
+N_DIST_CLASSES = N_DIST_BINS + 1
 DIST_BIN_MIN = 3.25
-DIST_BIN_MAX = 50.75
+DIST_BIN_MAX = 52.0
+DIST_BIN_STEP = 1.25
 PAIR_CHANNELS = 64
 DEFAULT_D_S = 256
 DEFAULT_D_MODEL = 256
 DEFAULT_N_HEADS = 4
 DEFAULT_N_LAYERS = 4
-DEFAULT_FFN_HIDDEN = 512
+MLP_RATIO = 4.0
+FFN_MULTIPLE = 256
+DEFAULT_FFN_HIDDEN: int | None = None
+DEFAULT_ROPE_AXES = 4
+SF1_ROPE_BASE = 100.0
+SF2_ROPE_BASES = (2000.0, 10.0, 10.0, 10.0)
+DEFAULT_CLAMP_S_TRUNK = 512.0
 DEFAULT_EPOCHS = 30
 DEFAULT_BATCH_SIZE = 16
 DEFAULT_LR = 1e-4
@@ -59,6 +78,17 @@ INTERNAL_VAL_SIZE = 400
 MIN_LEN = 30
 MAX_LEN = 128
 MAX_MISSING_FRAC = 0.10
+
+
+def swiglu_hidden_dim(
+    d_model: int,
+    mlp_ratio: float = MLP_RATIO,
+    multiple_of: int = FFN_MULTIPLE,
+) -> int:
+    """Reference SwiGLU hidden width: 2/3 of the MLP expansion, rounded up."""
+    hidden = int(2 * int(d_model * float(mlp_ratio)) / 3)
+    return int(multiple_of) * (
+        (hidden + int(multiple_of) - 1) // int(multiple_of))
 
 
 # ---------------------------------------------------------------------------
@@ -99,15 +129,23 @@ def masked_bin_cross_entropy(
     target_lddt: torch.Tensor,
     valid: torch.Tensor,
 ) -> torch.Tensor:
-    """Pure masked 50-bin cross-entropy (no auxiliary MSE term)."""
+    """Per-protein masked 50-bin cross-entropy (reference reduction).
+
+    The SimpleFold reference divides each protein's NLL by its number of valid
+    residues and then averages over the batch (equal protein weighting rather
+    than pooling every residue).
+    """
     mask = valid > 0
     if not mask.any():
         return logits.sum() * 0.0
-    targets = lddt_to_bin(target_lddt)[mask]
-    log_probs = torch.log_softmax(logits.float(), dim=-1)[mask]
-    nll = -log_probs.gather(
-        -1, targets[:, None]).squeeze(-1)
-    return nll.mean()
+    targets = lddt_to_bin(target_lddt)
+    log_probs = torch.log_softmax(logits.float(), dim=-1)
+    nll = -log_probs.gather(-1, targets[..., None]).squeeze(-1)
+    mask_f = mask.to(nll.dtype)
+    per_protein = (nll * mask_f).sum(dim=1) / mask_f.sum(
+        dim=1).clamp_min(1.0)
+    has_valid = mask.any(dim=1)
+    return per_protein[has_valid].mean()
 
 
 def cross_entropy_per_residue(
@@ -189,17 +227,27 @@ def pair_distance_onehot(
     coords: torch.Tensor,
     valid: torch.Tensor,
     *,
-    n_bins: int = N_DIST_BINS,
+    n_classes: int | None = None,
     d_min: float = DIST_BIN_MIN,
     d_max: float = DIST_BIN_MAX,
+    d_step: float = DIST_BIN_STEP,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """O(3)-invariant binned Cα distance features and pair validity mask."""
+    """Reference O(3)-invariant binned Cα distance features and pair mask.
+
+    Matches ``simplefold2.confidence.head.distance_bin_index``: thresholds are
+    ``arange(3.25, 52.0, 1.25)`` (39 edges) and the class index is the number
+    of thresholds strictly below the distance, giving 40 one-hot classes.
+    """
     coords = coords.float()
     dist = torch.cdist(coords, coords)
-    width = (float(d_max) - float(d_min)) / float(n_bins)
-    idx = torch.floor((dist - float(d_min)) / width).long()
-    idx = idx.clamp(0, int(n_bins) - 1)
-    onehot = F.one_hot(idx, int(n_bins)).float()
+    thresholds = torch.arange(
+        float(d_min), float(d_max), float(d_step),
+        device=coords.device, dtype=coords.dtype)
+    n_cls = (
+        int(thresholds.numel()) + 1 if n_classes is None
+        else int(n_classes))
+    idx = (dist.unsqueeze(-1) > thresholds).sum(dim=-1).long()
+    onehot = F.one_hot(idx, n_cls).float()
     v = valid > 0
     pair_mask = v[:, :, None] & v[:, None, :]
     onehot = onehot * pair_mask[..., None].float()
@@ -211,58 +259,142 @@ def pair_distance_onehot(
 # ---------------------------------------------------------------------------
 
 
-def _rope_cos_sin(
-    length: int,
-    head_dim: int,
-    base: float,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    half = head_dim // 2
-    inv = base ** (
-        -torch.arange(0, half, device=device, dtype=torch.float32) / half)
-    angles = (
-        torch.arange(length, device=device, dtype=torch.float32)[:, None]
-        * inv[None, :])
-    return angles.cos().to(dtype), angles.sin().to(dtype)
+class RMSNorm(nn.Module):
+    """Reference RMSNorm (``simplefold2.model.layers.RMSNorm``)."""
+
+    def __init__(self, d: int, eps: float = 1e-8):
+        super().__init__()
+        self.eps = float(eps)
+        self.d = int(d)
+        self.scale = nn.Parameter(torch.ones(self.d))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        rms = xf.norm(2, dim=-1, keepdim=True) * self.d ** (-1.0 / 2.0)
+        x_normed = xf / (rms + self.eps)
+        return (self.scale * x_normed).to(x.dtype)
 
 
-def _apply_rope(
+def monomer_pos(length: int, device: torch.device) -> torch.Tensor:
+    """(residue_index, entity_id, asym_id, sym_id) for a single-chain monomer."""
+    idx = torch.arange(length, device=device, dtype=torch.float32)
+    ones = torch.ones(length, device=device, dtype=torch.float32)
+    return torch.stack([idx, ones, ones, ones], dim=-1)
+
+
+class NDimRoPE(nn.Module):
+    """Multi-axis rotary position encoding (reference ``NDimRoPE``).
+
+    The per-head dimension is split evenly across ``num_axes`` axes; each axis
+    uses its own base (or one shared base) and complex pairs are adjacent
+    (``view_as_complex`` semantics), matching Apple's implementation.
+    """
+
+    def __init__(
+        self,
+        head_dim: int,
+        num_axes: int = DEFAULT_ROPE_AXES,
+        base: float | Sequence[float] = SF1_ROPE_BASE,
+    ):
+        super().__init__()
+        if head_dim % (2 * int(num_axes)) != 0:
+            raise ValueError(
+                f"head_dim ({head_dim}) must be divisible by 2*num_axes "
+                f"({2 * int(num_axes)})")
+        self.head_dim = int(head_dim)
+        self.num_axes = int(num_axes)
+        self.dims_per_axis = self.head_dim // self.num_axes
+        if isinstance(base, (int, float)):
+            bases = [float(base)] * self.num_axes
+        else:
+            bases = [float(b) for b in base]
+            if len(bases) != self.num_axes:
+                raise ValueError(
+                    "base must be a scalar or one value per axis")
+        self.register_buffer("bases", torch.tensor(bases, dtype=torch.float32))
+
+    def _freq_schedule(self) -> torch.Tensor:
+        d = self.dims_per_axis
+        exponents = torch.arange(
+            0, d, 2, device=self.bases.device, dtype=torch.float32) / float(d)
+        return 1.0 / (self.bases[:, None] ** exponents[None, :])
+
+    def cos_sin(
+        self, pos: torch.Tensor, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (cos, sin) of shape (L, head_dim // 2) for ``pos`` (L, A)."""
+        if pos.ndim == 1:
+            pos = pos[:, None]
+        if pos.shape[-1] != self.num_axes:
+            raise ValueError(
+                f"pos last dim {pos.shape[-1]} != num_axes {self.num_axes}")
+        freqs = self._freq_schedule().to(device=pos.device)
+        angles = pos.float()[:, :, None] * freqs[None, :, :]
+        angles = angles.reshape(pos.shape[0], -1)
+        return angles.cos().to(dtype), angles.sin().to(dtype)
+
+
+def _apply_ndim_rope(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    """Apply interleaved complex rotary rotation to ``x`` (B, H, L, D)."""
+    xp = x.float().reshape(*x.shape[:-1], -1, 2)
+    x0 = xp[..., 0]
+    x1 = xp[..., 1]
+    c = cos[None, None].float()
+    s = sin[None, None].float()
+    out0 = x0 * c - x1 * s
+    out1 = x0 * s + x1 * c
+    return torch.stack([out0, out1], dim=-1).reshape(*x.shape).to(x.dtype)
 
 
 class _StandardTransformerBlock(nn.Module):
-    """Pre-LN Transformer block with RoPE attention + SwiGLU MLP."""
+    """Reference SimpleFold v1 TransformerBlock.
 
-    def __init__(self, d_model: int, n_heads: int, ffn_hidden: int,
-                 rope_base: float = 10000.0):
+    Non-affine pre-LN (eps=1e-6), q/k RMSNorm applied after 4-axis axial RoPE
+    (base 100), qkv without bias, output projection with bias, SwiGLU MLP
+    (w1/w3 without bias, w2 with bias). Padding is masked (the reference runs
+    unpadded sequences).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ffn_hidden: int,
+        rope_base: float = SF1_ROPE_BASE,
+        num_axes: int = DEFAULT_ROPE_AXES,
+    ):
         super().__init__()
-        self.n_heads = n_heads
-        self.head_dim = d_model // n_heads
+        self.n_heads = int(n_heads)
+        self.head_dim = d_model // self.n_heads
         self.rope_base = float(rope_base)
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.qkv = nn.Linear(d_model, 3 * d_model)
-        self.attn_out = nn.Linear(d_model, d_model)
+        self.norm1 = nn.LayerNorm(
+            d_model, elementwise_affine=False, eps=1e-6)
+        self.norm2 = nn.LayerNorm(
+            d_model, elementwise_affine=False, eps=1e-6)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.attn_out = nn.Linear(d_model, d_model, bias=True)
         self.ff_gate = nn.Linear(d_model, ffn_hidden, bias=False)
         self.ff_up = nn.Linear(d_model, ffn_hidden, bias=False)
-        self.ff_down = nn.Linear(ffn_hidden, d_model, bias=False)
+        self.ff_down = nn.Linear(ffn_hidden, d_model, bias=True)
 
     def forward(self, h: torch.Tensor, valid: torch.Tensor,
                 cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         B, L, _ = h.shape
         v = valid[..., None].to(h.dtype)
+        valid_bool = valid > 0
         x = self.norm1(h)
         qkv = self.qkv(x).view(B, L, 3, self.n_heads, self.head_dim)
         q, k, val = qkv.permute(2, 0, 3, 1, 4)
-        q = _apply_rope(q, cos, sin)
-        k = _apply_rope(k, cos, sin)
+        q = _apply_ndim_rope(q, cos, sin)
+        k = _apply_ndim_rope(k, cos, sin)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
         scores = torch.einsum("bhid,bhjd->bhij", q, k)
         scores = scores / math.sqrt(self.head_dim)
-        valid_bool = valid > 0
         key_mask = (~valid_bool)[:, None, None, :]
         scores = scores.masked_fill(key_mask, -1e9)
         attn = torch.softmax(scores, dim=-1)
@@ -286,129 +418,161 @@ class PlddtHeadSF1(nn.Module):
         d_model: int = DEFAULT_D_MODEL,
         n_heads: int = DEFAULT_N_HEADS,
         n_layers: int = DEFAULT_N_LAYERS,
-        ffn_hidden: int = DEFAULT_FFN_HIDDEN,
+        ffn_hidden: int | None = None,
         n_bins: int = N_PLDDT_BINS,
-        rope_base: float = 10000.0,
+        rope_base: float = SF1_ROPE_BASE,
+        num_axes: int = DEFAULT_ROPE_AXES,
     ):
         super().__init__()
         self.flow_dim = int(flow_dim)
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.n_layers = int(n_layers)
-        self.ffn_hidden = int(ffn_hidden)
+        self.ffn_hidden = int(
+            swiglu_hidden_dim(self.d_model) if ffn_hidden is None
+            else int(ffn_hidden))
         self.n_bins = int(n_bins)
         self.rope_base = float(rope_base)
+        self.num_axes = int(num_axes)
         self.head_dim = self.d_model // self.n_heads
-        self.in_proj = nn.Linear(self.flow_dim, self.d_model)
+        self.rope = NDimRoPE(self.head_dim, self.num_axes, self.rope_base)
+        self.in_proj = (
+            nn.Linear(self.flow_dim, self.d_model, bias=False)
+            if self.flow_dim != self.d_model else None)
         self.blocks = nn.ModuleList([
             _StandardTransformerBlock(
-                self.d_model, self.n_heads, self.ffn_hidden, self.rope_base)
+                self.d_model, self.n_heads, self.ffn_hidden,
+                self.rope_base, self.num_axes)
             for _ in range(self.n_layers)
         ])
-        self.norm_out = nn.LayerNorm(self.d_model)
-        self.out_proj = nn.Linear(self.d_model, self.n_bins)
+        self.to_plddt_logits = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model),
+            nn.LayerNorm(self.d_model),
+            nn.SiLU(),
+            nn.Linear(self.d_model, self.n_bins),
+        )
         self.register_buffer(
             "bin_centers", plddt_bin_centers(self.n_bins))
 
-    def forward(self, h_flow: torch.Tensor, valid: torch.Tensor
-                ) -> torch.Tensor:
-        h = self.in_proj(h_flow.float())
+    def forward(self, h_flow: torch.Tensor, valid: torch.Tensor,
+                pos: torch.Tensor | None = None) -> torch.Tensor:
+        h = h_flow.float()
+        if self.in_proj is not None:
+            h = self.in_proj(h)
         h = h * valid[..., None].to(h.dtype)
-        L = h.shape[1]
-        cos, sin = _rope_cos_sin(
-            L, self.head_dim, self.rope_base, h.device, h.dtype)
-        cos, sin = cos[None, None], sin[None, None]
+        if pos is None:
+            pos = monomer_pos(h.shape[1], h.device)
+        cos, sin = self.rope.cos_sin(pos, h.dtype)
         for block in self.blocks:
             h = block(h, valid, cos, sin)
-        h = self.norm_out(h)
-        logits = self.out_proj(h)
+        logits = self.to_plddt_logits(h)
         return logits * valid[..., None].to(logits.dtype)
 
-    def plddt(self, h_flow: torch.Tensor, valid: torch.Tensor
-              ) -> torch.Tensor:
-        return expected_plddt(self(h_flow, valid), self.bin_centers)
+    def plddt(self, h_flow: torch.Tensor, valid: torch.Tensor,
+              pos: torch.Tensor | None = None) -> torch.Tensor:
+        return expected_plddt(self(h_flow, valid, pos), self.bin_centers)
 
 
 class _TriangleMultiplication(nn.Module):
-    """AF2/AF3 gated outgoing or incoming triangle multiplicative update."""
+    """Reference gated outgoing/incoming triangle multiplicative update."""
 
     def __init__(self, c_z: int, *, outgoing: bool):
         super().__init__()
         self.outgoing = bool(outgoing)
-        self.norm = nn.LayerNorm(c_z)
-        self.gate = nn.Linear(c_z, c_z)
+        self.norm_in = nn.LayerNorm(c_z)
         self.proj_a = nn.Linear(c_z, c_z, bias=False)
         self.proj_b = nn.Linear(c_z, c_z, bias=False)
-        self.out_proj = nn.Linear(c_z, c_z)
-        self.out_gate = nn.Linear(c_z, c_z)
+        self.gate_a = nn.Linear(c_z, c_z, bias=False)
+        self.gate_b = nn.Linear(c_z, c_z, bias=False)
+        self.norm_out = nn.LayerNorm(c_z)
+        self.proj_out = nn.Linear(c_z, c_z, bias=False)
+        self.gate_out = nn.Linear(c_z, c_z, bias=False)
 
     def forward(self, z: torch.Tensor, pair_mask: torch.Tensor
                 ) -> torch.Tensor:
         mask = pair_mask[..., None].to(z.dtype)
-        zn = self.norm(z) * mask
-        gate = torch.sigmoid(self.gate(zn)) * mask
-        a = self.proj_a(zn) * gate
-        b = self.proj_b(zn) * gate
+        z_in = self.norm_in(z) * mask
+        a = torch.sigmoid(self.gate_a(z_in)) * self.proj_a(z_in)
+        b = torch.sigmoid(self.gate_b(z_in)) * self.proj_b(z_in)
         if self.outgoing:
             t = torch.einsum("bikc,bjkc->bijc", a, b)
         else:
             t = torch.einsum("bkic,bkjc->bijc", a, b)
-        out_gate = torch.sigmoid(self.out_gate(zn))
-        return self.out_proj(t) * out_gate * mask
+        out = self.proj_out(self.norm_out(t))
+        return torch.sigmoid(self.gate_out(z_in)) * out * mask
 
 
 class _PairTransition(nn.Module):
-    def __init__(self, c_z: int):
+    """Reference pair transition: LN -> Linear(2c) -> ReLU -> Linear(c)."""
+
+    def __init__(self, c_z: int, transition_n: int = 2):
         super().__init__()
         self.norm = nn.LayerNorm(c_z)
-        self.ff1 = nn.Linear(c_z, 2 * c_z)
-        self.ff2 = nn.Linear(2 * c_z, c_z)
+        self.ff1 = nn.Linear(c_z, int(transition_n) * c_z)
+        self.ff2 = nn.Linear(int(transition_n) * c_z, c_z)
 
     def forward(self, z: torch.Tensor, pair_mask: torch.Tensor
                 ) -> torch.Tensor:
         mask = pair_mask[..., None].to(z.dtype)
         x = self.norm(z) * mask
-        return self.ff2(F.silu(self.ff1(x))) * mask
+        return self.ff2(F.relu(self.ff1(x))) * mask
 
 
 class _SF2Block(nn.Module):
-    """Pair-biased sequence attention + triangle multiplicative pair update."""
+    """Reference SimpleFold2 confidence block.
 
-    def __init__(self, d_s: int, c_z: int, n_heads: int, ffn_hidden: int):
+    Pair-biased sequence TransformerBlock (qk-RMSNorm after 4-axis RoPE, qkv
+    and projection without bias, non-affine LN, SwiGLU), then the sequence to
+    pair outer-sum update with a sequence LayerNorm, outgoing/incoming
+    triangle multiplicative updates and a ReLU pair transition.
+    """
+
+    def __init__(self, d_s: int, c_z: int, n_heads: int, ffn_hidden: int,
+                 num_axes: int = DEFAULT_ROPE_AXES):
         super().__init__()
         self.n_heads = int(n_heads)
-        self.head_dim = d_s // n_heads
-        self.s_norm1 = nn.LayerNorm(d_s)
-        self.z_bias_norm = nn.LayerNorm(c_z)
-        self.pair_bias = nn.Linear(c_z, self.n_heads)
-        self.qkv = nn.Linear(d_s, 3 * d_s)
-        self.attn_out = nn.Linear(d_s, d_s)
-        self.s_norm2 = nn.LayerNorm(d_s)
+        self.head_dim = d_s // self.n_heads
+        self.s_norm1 = nn.LayerNorm(
+            d_s, elementwise_affine=False, eps=1e-6)
+        self.s_norm2 = nn.LayerNorm(
+            d_s, elementwise_affine=False, eps=1e-6)
+        self.qkv = nn.Linear(d_s, 3 * d_s, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.attn_out = nn.Linear(d_s, d_s, bias=False)
         self.ff_gate = nn.Linear(d_s, ffn_hidden, bias=False)
         self.ff_up = nn.Linear(d_s, ffn_hidden, bias=False)
         self.ff_down = nn.Linear(ffn_hidden, d_s, bias=False)
+        self.z_bias_norm = nn.LayerNorm(c_z)
+        self.pair_bias = nn.Linear(c_z, self.n_heads, bias=False)
+        self.s2z_norm = nn.LayerNorm(d_s)
+        self.s2z_proj = nn.Linear(d_s, 2 * c_z, bias=False)
         self.tri_out = _TriangleMultiplication(c_z, outgoing=True)
         self.tri_in = _TriangleMultiplication(c_z, outgoing=False)
         self.pair_transition = _PairTransition(c_z)
-        self.s2z_left = nn.Linear(d_s, c_z, bias=False)
-        self.s2z_right = nn.Linear(d_s, c_z, bias=False)
 
     def forward(self, s: torch.Tensor, z: torch.Tensor,
-                valid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                valid: torch.Tensor, cos: torch.Tensor,
+                sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, L, _ = s.shape
         v = valid[..., None].to(s.dtype)
         v_bool = valid > 0
         pair_mask = v_bool[:, :, None] & v_bool[:, None, :]
         pair_mask_f = pair_mask[..., None].to(s.dtype)
 
+        attn_bias = self.pair_bias(
+            self.z_bias_norm(z) * pair_mask_f).permute(0, 3, 1, 2)
+
         x = self.s_norm1(s)
         qkv = self.qkv(x).view(B, L, 3, self.n_heads, self.head_dim)
         q, k, val = qkv.permute(2, 0, 3, 1, 4)
+        q = _apply_ndim_rope(q, cos, sin)
+        k = _apply_ndim_rope(k, cos, sin)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
         scores = torch.einsum("bhid,bhjd->bhij", q, k)
         scores = scores / math.sqrt(self.head_dim)
-        z_bias = self.pair_bias(
-            self.z_bias_norm(z) * pair_mask_f).permute(0, 3, 1, 2)
-        scores = scores + z_bias
+        scores = scores + attn_bias.to(scores.dtype)
         key_mask = (~v_bool)[:, None, None, :]
         scores = scores.masked_fill(key_mask, -1e9)
         attn = torch.softmax(scores, dim=-1)
@@ -423,13 +587,12 @@ class _SF2Block(nn.Module):
             F.silu(self.ff_gate(x)) * self.ff_up(x)) * v
         s = (s + ff) * v
 
-        z = z + self.tri_out(z, pair_mask) + self.tri_in(z, pair_mask)
+        p = self.s2z_proj(self.s2z_norm(s))
+        p1, p2 = p.chunk(2, dim=-1)
+        z = (z + p1[:, :, None, :] + p2[:, None, :, :]) * pair_mask_f
+        z = z + self.tri_out(z, pair_mask)
+        z = z + self.tri_in(z, pair_mask)
         z = z + self.pair_transition(z, pair_mask)
-        left = self.s2z_left(s)
-        right = self.s2z_right(s)
-        z = z + (
-            left[:, :, None, :] + right[:, None, :, :]
-        ) * pair_mask_f
         return s * v, z * pair_mask_f
 
 
@@ -444,11 +607,14 @@ class PlddtHeadSF2(nn.Module):
         c_z: int = PAIR_CHANNELS,
         n_heads: int = DEFAULT_N_HEADS,
         n_layers: int = DEFAULT_N_LAYERS,
-        ffn_hidden: int = DEFAULT_FFN_HIDDEN,
+        ffn_hidden: int | None = None,
         n_bins: int = N_PLDDT_BINS,
-        n_dist_bins: int = N_DIST_BINS,
         dist_min: float = DIST_BIN_MIN,
         dist_max: float = DIST_BIN_MAX,
+        dist_step: float = DIST_BIN_STEP,
+        clamp_s_trunk: float = DEFAULT_CLAMP_S_TRUNK,
+        rope_bases: Sequence[float] = SF2_ROPE_BASES,
+        num_axes: int = DEFAULT_ROPE_AXES,
     ):
         super().__init__()
         self.enc_dim = int(enc_dim)
@@ -457,25 +623,36 @@ class PlddtHeadSF2(nn.Module):
         self.c_z = int(c_z)
         self.n_heads = int(n_heads)
         self.n_layers = int(n_layers)
-        self.ffn_hidden = int(ffn_hidden)
+        self.ffn_hidden = int(
+            swiglu_hidden_dim(self.d_s) if ffn_hidden is None
+            else int(ffn_hidden))
         self.n_bins = int(n_bins)
-        self.n_dist_bins = int(n_dist_bins)
         self.dist_min = float(dist_min)
         self.dist_max = float(dist_max)
+        self.dist_step = float(dist_step)
+        self.clamp_s_trunk = float(clamp_s_trunk)
+        self.num_axes = int(num_axes)
+        self.head_dim = self.d_s // self.n_heads
+        self.rope = NDimRoPE(
+            self.head_dim, self.num_axes,
+            tuple(float(b) for b in rope_bases))
         self.enc_norm = nn.LayerNorm(self.enc_dim)
         self.flow_norm = nn.LayerNorm(self.flow_dim)
         self.seq_proj = nn.Linear(
-            self.enc_dim + self.flow_dim, self.d_s)
-        self.rank_left = nn.Linear(self.d_s, self.c_z, bias=False)
-        self.rank_right = nn.Linear(self.d_s, self.c_z, bias=False)
+            self.enc_dim + self.flow_dim, self.d_s, bias=False)
+        self.pair_sum_a = nn.Linear(self.d_s, self.c_z, bias=False)
+        self.pair_sum_b = nn.Linear(self.d_s, self.c_z, bias=False)
         self.dist_proj = nn.Linear(
-            self.n_dist_bins, self.c_z, bias=False)
+            len(torch.arange(
+                self.dist_min, self.dist_max, self.dist_step)) + 1,
+            self.c_z, bias=False)
         self.blocks = nn.ModuleList([
-            _SF2Block(self.d_s, self.c_z, self.n_heads, self.ffn_hidden)
+            _SF2Block(self.d_s, self.c_z, self.n_heads, self.ffn_hidden,
+                      self.num_axes)
             for _ in range(self.n_layers)
         ])
         self.norm_out = nn.LayerNorm(self.d_s)
-        self.out_proj = nn.Linear(self.d_s, self.n_bins)
+        self.out_proj = nn.Linear(self.d_s, self.n_bins, bias=False)
         self.register_buffer(
             "bin_centers", plddt_bin_centers(self.n_bins))
 
@@ -483,7 +660,9 @@ class PlddtHeadSF2(nn.Module):
         self, h_enc: torch.Tensor, h_flow: torch.Tensor,
         valid: torch.Tensor,
     ) -> torch.Tensor:
-        e = self.enc_norm(h_enc.float())
+        e = torch.clamp(
+            h_enc.float(), min=-self.clamp_s_trunk, max=self.clamp_s_trunk)
+        e = self.enc_norm(e)
         f = self.flow_norm(h_flow.float())
         s = self.seq_proj(torch.cat([e, f], dim=-1))
         return s * valid[..., None].to(s.dtype)
@@ -493,12 +672,12 @@ class PlddtHeadSF2(nn.Module):
     ) -> torch.Tensor:
         v = valid[..., None].to(s.dtype)
         s_masked = s * v
-        left = self.rank_left(s_masked)
-        right = self.rank_right(s_masked)
+        left = self.pair_sum_a(s_masked)
+        right = self.pair_sum_b(s_masked)
         z_rank = left[:, :, None, :] + right[:, None, :, :]
         onehot, pair_mask = pair_distance_onehot(
-            coords, valid, n_bins=self.n_dist_bins,
-            d_min=self.dist_min, d_max=self.dist_max)
+            coords, valid, d_min=self.dist_min, d_max=self.dist_max,
+            d_step=self.dist_step)
         z_dist = self.dist_proj(onehot.to(s.dtype))
         return (z_rank + z_dist) * pair_mask[..., None].to(s.dtype)
 
@@ -509,11 +688,15 @@ class PlddtHeadSF2(nn.Module):
         coords: torch.Tensor,
         valid: torch.Tensor,
         return_z: bool = False,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         s = self.build_sequence_state(h_enc, h_flow, valid)
         z = self.build_pair_representation(s, coords, valid)
+        if pos is None:
+            pos = monomer_pos(s.shape[1], s.device)
+        cos, sin = self.rope.cos_sin(pos, s.dtype)
         for block in self.blocks:
-            s, z = block(s, z, valid)
+            s, z = block(s, z, valid, cos, sin)
         logits = self.out_proj(self.norm_out(s))
         logits = logits * valid[..., None].to(logits.dtype)
         if return_z:
@@ -530,17 +713,20 @@ class PlddtHeadSF2(nn.Module):
 
 def build_plddt_head(config: Mapping[str, Any]) -> nn.Module:
     kind = str(config.get("head", "")).lower()
+    ffn_hidden = config.get("ffn_hidden")
     if kind == "sf1":
         return PlddtHeadSF1(
             flow_dim=int(config.get("flow_dim", 512)),
             d_model=int(config.get("d_model", DEFAULT_D_MODEL)),
             n_heads=int(config.get("n_heads", DEFAULT_N_HEADS)),
             n_layers=int(config.get("n_layers", DEFAULT_N_LAYERS)),
-            ffn_hidden=int(config.get("ffn_hidden", DEFAULT_FFN_HIDDEN)),
+            ffn_hidden=(None if ffn_hidden is None else int(ffn_hidden)),
             n_bins=int(config.get("n_bins", N_PLDDT_BINS)),
-            rope_base=float(config.get("rope_base", 10000.0)),
+            rope_base=float(config.get("rope_base", SF1_ROPE_BASE)),
+            num_axes=int(config.get("num_axes", DEFAULT_ROPE_AXES)),
         )
     if kind == "sf2":
+        rope_bases = config.get("rope_bases", SF2_ROPE_BASES)
         return PlddtHeadSF2(
             enc_dim=int(config.get("enc_dim", 512)),
             flow_dim=int(config.get("flow_dim", 512)),
@@ -548,11 +734,15 @@ def build_plddt_head(config: Mapping[str, Any]) -> nn.Module:
             c_z=int(config.get("c_z", PAIR_CHANNELS)),
             n_heads=int(config.get("n_heads", DEFAULT_N_HEADS)),
             n_layers=int(config.get("n_layers", DEFAULT_N_LAYERS)),
-            ffn_hidden=int(config.get("ffn_hidden", DEFAULT_FFN_HIDDEN)),
+            ffn_hidden=(None if ffn_hidden is None else int(ffn_hidden)),
             n_bins=int(config.get("n_bins", N_PLDDT_BINS)),
-            n_dist_bins=int(config.get("n_dist_bins", N_DIST_BINS)),
             dist_min=float(config.get("dist_min", DIST_BIN_MIN)),
             dist_max=float(config.get("dist_max", DIST_BIN_MAX)),
+            dist_step=float(config.get("dist_step", DIST_BIN_STEP)),
+            clamp_s_trunk=float(
+                config.get("clamp_s_trunk", DEFAULT_CLAMP_S_TRUNK)),
+            rope_bases=tuple(float(b) for b in rope_bases),
+            num_axes=int(config.get("num_axes", DEFAULT_ROPE_AXES)),
         )
     raise ValueError(f"Unknown pLDDT head kind: {kind!r}")
 
@@ -1151,8 +1341,8 @@ def _evaluate_head_split(
             diff = (pred - lddt)[mask]
             sum_abs += float(diff.abs().sum().item())
             sum_sq += float((diff ** 2).sum().item())
-            ce = masked_bin_cross_entropy(logits, lddt, valid)
-            sum_ce += float(ce.item()) * count
+            ce_map = cross_entropy_per_residue(logits, lddt)
+            sum_ce += float(ce_map[mask].sum().item())
             n_res += count
             if collect_arrays:
                 pred_list.append(pred[mask].detach().cpu().numpy())
@@ -1196,7 +1386,7 @@ def train_plddt_head(
     c_z: int = PAIR_CHANNELS,
     n_heads: int = DEFAULT_N_HEADS,
     n_layers: int = DEFAULT_N_LAYERS,
-    ffn_hidden: int = DEFAULT_FFN_HIDDEN,
+    ffn_hidden: int | None = DEFAULT_FFN_HIDDEN,
     grad_clip: float = 1.0,
     device: torch.device | None = None,
     print_every: int = 1,
@@ -1214,30 +1404,37 @@ def train_plddt_head(
             "cuda" if torch.cuda.is_available() else "cpu")
     base_cfg: dict[str, Any] = {
         "head": kind,
+        "arch": "simplefold_reference_parity_v1",
         "enc_dim": int(data["enc_dim"]),
         "flow_dim": int(data["flow_dim"]),
         "n_heads": int(n_heads),
         "n_layers": int(n_layers),
-        "ffn_hidden": int(ffn_hidden),
+        "ffn_hidden": (
+            None if ffn_hidden is None else int(ffn_hidden)),
         "n_bins": int(N_PLDDT_BINS),
         "bin_centers": [float(v) for v in plddt_bin_centers().tolist()],
     }
     if kind == "sf1":
         base_cfg.update({
             "d_model": int(d_model),
-            "rope_base": 10000.0,
+            "rope_base": float(SF1_ROPE_BASE),
+            "num_axes": int(DEFAULT_ROPE_AXES),
         })
     else:
         base_cfg.update({
             "d_s": int(d_s),
             "c_z": int(c_z),
-            "n_dist_bins": int(N_DIST_BINS),
             "dist_min": float(DIST_BIN_MIN),
             "dist_max": float(DIST_BIN_MAX),
+            "dist_step": float(DIST_BIN_STEP),
+            "clamp_s_trunk": float(DEFAULT_CLAMP_S_TRUNK),
+            "rope_bases": [float(b) for b in SF2_ROPE_BASES],
+            "num_axes": int(DEFAULT_ROPE_AXES),
         })
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
     head = build_plddt_head(base_cfg).to(device)
+    base_cfg["ffn_hidden"] = int(head.ffn_hidden)
     optimizer = torch.optim.AdamW(
         head.parameters(), lr=float(lr), weight_decay=float(weight_decay))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1267,9 +1464,9 @@ def train_plddt_head(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(head.parameters(), grad_clip)
             optimizer.step()
-            count = int((valid > 0).sum().item())
-            train_ce_sum += float(loss.item()) * max(count, 1)
-            train_n += max(count, 1)
+            n_seq = int((valid > 0).any(dim=1).sum().item())
+            train_ce_sum += float(loss.item()) * max(n_seq, 1)
+            train_n += max(n_seq, 1)
         scheduler.step()
         train_ce = train_ce_sum / max(train_n, 1)
         val_metrics = _evaluate_head_split(
@@ -1853,7 +2050,7 @@ def _build_parser() -> argparse.ArgumentParser:
     train_p.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS)
     train_p.add_argument("--n-layers", type=int, default=DEFAULT_N_LAYERS)
     train_p.add_argument("--ffn-hidden", type=int,
-                         default=DEFAULT_FFN_HIDDEN)
+                         default=None)
     train_p.add_argument("--force", action="store_true")
 
     eval_p = sub.add_parser("eval", help="Evaluate both heads on valid")

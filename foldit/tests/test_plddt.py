@@ -13,11 +13,18 @@ from foldit.model import MiniSimpleFoldDiT
 from foldit.plddt import (
     DIST_BIN_MAX,
     DIST_BIN_MIN,
+    DIST_BIN_STEP,
     N_DIST_BINS,
+    N_DIST_CLASSES,
     N_PLDDT_BINS,
+    NDimRoPE,
     PlddtHeadSF1,
     PlddtHeadSF2,
+    RMSNorm,
+    _PairTransition,
     _StandardTransformerBlock,
+    _TriangleMultiplication,
+    _apply_ndim_rope,
     calibration_stats,
     expected_plddt,
     lddt_to_bin,
@@ -26,6 +33,7 @@ from foldit.plddt import (
     pair_distance_onehot,
     plddt_bin_centers,
     select_cohort_records,
+    swiglu_hidden_dim,
 )
 
 from conftest import esm_dim_for, make_cfg
@@ -63,8 +71,13 @@ def test_pure_masked_bin_cross_entropy() -> None:
     loss = masked_bin_cross_entropy(logits, target, valid)
     bins = lddt_to_bin(target)
     log_probs = torch.log_softmax(logits, dim=-1)
-    target_logp = log_probs.gather(-1, bins[..., None]).squeeze(-1)
-    expected = (-target_logp[valid > 0]).mean()
+    nll = -log_probs.gather(-1, bins[..., None]).squeeze(-1)
+    mask = valid > 0
+    # Reference per-protein reduction (equal weight per protein).
+    expected = torch.stack([
+        nll[0][mask[0]].mean(),
+        nll[1][mask[1]].mean(),
+    ]).mean()
     assert torch.isclose(loss, expected, atol=1e-6)
     loss.backward()
     assert logits.grad is not None
@@ -80,6 +93,22 @@ def test_sf1_architecture_is_four_standard_transformer_blocks() -> None:
     for block in head.blocks:
         names = {name for name, _ in block.named_modules()}
         assert not any("ada" in name for name in names)
+        # Reference SimpleFold v1 TransformerBlock / attention details.
+        assert isinstance(block.norm1, torch.nn.LayerNorm)
+        assert isinstance(block.norm2, torch.nn.LayerNorm)
+        assert block.norm1.elementwise_affine is False
+        assert block.norm2.elementwise_affine is False
+        assert block.norm1.eps == 1e-6
+        assert block.qkv.bias is None
+        assert block.attn_out.bias is not None
+        assert isinstance(block.q_norm, RMSNorm)
+        assert isinstance(block.k_norm, RMSNorm)
+        assert block.ff_down.bias is not None
+    head_layers = list(head.to_plddt_logits)
+    assert isinstance(head_layers[0], torch.nn.Linear)
+    assert isinstance(head_layers[1], torch.nn.LayerNorm)
+    assert isinstance(head_layers[2], torch.nn.SiLU)
+    assert isinstance(head_layers[3], torch.nn.Linear)
     valid = torch.ones(2, 12)
     valid[1, 9:] = 0
     h_flow = torch.randn(2, 12, 32)
@@ -89,22 +118,34 @@ def test_sf1_architecture_is_four_standard_transformer_blocks() -> None:
     assert torch.isfinite(logits).all()
 
 
+def test_default_ffn_width_matches_reference_swiglu() -> None:
+    assert swiglu_hidden_dim(64) == 256
+    assert swiglu_hidden_dim(256) == 768
+    assert swiglu_hidden_dim(1536) == 4096
+    sf1 = PlddtHeadSF1(flow_dim=32, d_model=64, n_heads=4, n_layers=1)
+    assert sf1.ffn_hidden == 256
+    sf2 = PlddtHeadSF2(
+        enc_dim=32, flow_dim=32, d_s=64, c_z=64, n_heads=4, n_layers=1)
+    assert sf2.ffn_hidden == 256
+
+
 def test_pair_distance_onehot_bins_and_mask() -> None:
     coords = torch.zeros(1, 4, 3)
     coords[0, 1] = torch.tensor([5.0, 0.0, 0.0])
     coords[0, 2] = torch.tensor([0.0, 60.0, 0.0])
     valid = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
     onehot, pair_mask = pair_distance_onehot(coords, valid)
-    assert onehot.shape == (1, 4, 4, N_DIST_BINS)
+    assert onehot.shape == (1, 4, 4, N_DIST_CLASSES)
     assert pair_mask.shape == (1, 4, 4)
     assert not pair_mask[0, :, 3].any()
     assert not pair_mask[0, 3, :].any()
-    width = (DIST_BIN_MAX - DIST_BIN_MIN) / N_DIST_BINS
-    expected_bin = int(np.floor((5.0 - DIST_BIN_MIN) / width))
+    thresholds = torch.arange(DIST_BIN_MIN, DIST_BIN_MAX, DIST_BIN_STEP)
+    assert thresholds.numel() == N_DIST_BINS
+    expected_bin = int((torch.tensor(5.0) > thresholds).sum())
     assert onehot[0, 0, 1].argmax().item() == expected_bin
     assert onehot[0, 0, 1].sum().item() == 1.0
-    # Distance above the upper edge clips into the last bin.
-    assert onehot[0, 0, 2].argmax().item() == N_DIST_BINS - 1
+    # Distance above the upper edge lands in the final class.
+    assert onehot[0, 0, 2].argmax().item() == N_DIST_CLASSES - 1
     assert (onehot[0, :, 3] == 0).all()
 
 
@@ -112,12 +153,22 @@ def test_sf2_pair_track_outer_sum_triangle_and_invariance() -> None:
     torch.manual_seed(0)
     head = _small_sf2()
     assert head.c_z == 64
-    assert head.n_dist_bins == N_DIST_BINS
+    assert head.dist_proj.in_features == N_DIST_CLASSES
     assert head.n_layers == 4
     assert len(head.blocks) == 4
     for block in head.blocks:
         assert hasattr(block, "tri_out")
         assert hasattr(block, "tri_in")
+        assert hasattr(block.tri_out, "gate_a")
+        assert hasattr(block.tri_out, "gate_b")
+        assert hasattr(block.tri_out, "norm_out")
+        assert block.tri_out.gate_a.bias is None
+        assert block.tri_out.proj_a.bias is None
+        assert block.tri_out.proj_out.bias is None
+        assert block.q_norm.__class__ is RMSNorm
+        assert block.pair_bias.bias is None
+        assert block.s_norm1.elementwise_affine is False
+        assert isinstance(block.pair_transition, _PairTransition)
     B, L, D = 2, 10, 32
     h_enc = torch.randn(B, L, D)
     h_flow = torch.randn(B, L, D)
@@ -140,8 +191,8 @@ def test_sf2_pair_track_outer_sum_triangle_and_invariance() -> None:
         head.dist_proj.weight.zero_()
     z_rank = head.build_pair_representation(s, coords, valid)
     expected_rank = (
-        head.rank_left(s)[:, :, None, :]
-        + head.rank_right(s)[:, None, :, :])
+        head.pair_sum_a(s)[:, :, None, :]
+        + head.pair_sum_b(s)[:, None, :, :])
     expected_rank = expected_rank * pair_mask[..., None].float()
     assert torch.allclose(z_rank, expected_rank, atol=1e-6)
     # Mask invariance: padding with junk residues leaves valid logits intact.
@@ -168,6 +219,68 @@ def test_sf2_pair_track_outer_sum_triangle_and_invariance() -> None:
     assert torch.isfinite(delta).all()
     assert (delta[~m] == 0).all()
     assert z_before.shape == delta.shape
+
+
+def test_ndim_rope_matches_reference_complex_rotation() -> None:
+    torch.manual_seed(0)
+    N, H, L, D = 2, 3, 7, 16
+    A = 4
+    bases = [2000.0, 10.0, 10.0, 10.0]
+    rope = NDimRoPE(D, A, bases)
+    pos = torch.stack(
+        [torch.arange(L).float()] + [torch.ones(L)] * 3, dim=-1)
+    xq = torch.randn(N, H, L, D)
+    cos, sin = rope.cos_sin(pos, xq.dtype)
+    got = _apply_ndim_rope(xq, cos, sin)
+    # Apple reference: 1-D RoPE frequency schedule per axis, complex pairs.
+    dims_per_axis = D // A
+    exps = torch.arange(0, dims_per_axis, 2).float() / dims_per_axis
+    freqs = 1.0 / (torch.tensor(bases)[:, None] ** exps[None, :])
+    parts = []
+    for a in range(A):
+        angles = pos[:, a][:, None] * freqs[a][None, :]
+        fc = torch.polar(torch.ones_like(angles), angles)
+        parts.append(fc.view(1, L, -1))
+    fc = torch.cat(parts, dim=-1).repeat(N, 1, 1).unsqueeze(1)
+    q_c = torch.view_as_complex(xq.reshape(N, H, L, D // 2, 2))
+    expected = torch.view_as_real(q_c * fc).flatten(-2)
+    assert torch.allclose(got, expected, atol=1e-6)
+
+
+def test_triangle_multiplication_matches_reference_formula() -> None:
+    torch.manual_seed(0)
+    c_z = 8
+    tri = _TriangleMultiplication(c_z, outgoing=True)
+    z = torch.randn(2, 5, 5, c_z)
+    mask = torch.ones(2, 5, 5, dtype=torch.bool)
+    got = tri(z, mask)
+    z_in = tri.norm_in(z)
+    a = torch.sigmoid(tri.gate_a(z_in)) * tri.proj_a(z_in)
+    b = torch.sigmoid(tri.gate_b(z_in)) * tri.proj_b(z_in)
+    out = torch.einsum("bikc,bjkc->bijc", a, b)
+    expected = torch.sigmoid(tri.gate_out(z_in)) * tri.proj_out(
+        tri.norm_out(out))
+    assert torch.allclose(got, expected, atol=1e-6)
+
+
+def test_sf2_block_order_is_sequence_then_pair_update_then_triangles() -> None:
+    torch.manual_seed(0)
+    head = _small_sf2()
+    block = head.blocks[0]
+    order: list[str] = []
+    block.s2z_proj.register_forward_hook(lambda *a: order.append("s2z"))
+    block.tri_out.register_forward_hook(lambda *a: order.append("tri_out"))
+    block.tri_in.register_forward_hook(lambda *a: order.append("tri_in"))
+    block.pair_transition.register_forward_hook(
+        lambda *a: order.append("pair_transition"))
+    B, L, D = 2, 8, 32
+    h_enc = torch.randn(B, L, D)
+    h_flow = torch.randn(B, L, D)
+    coords = torch.randn(B, L, 3) * 4.0
+    valid = torch.ones(B, L)
+    head(h_enc, h_flow, coords, valid)
+    assert order[:4] == [
+        "s2z", "tri_out", "tri_in", "pair_transition"]
 
 
 def test_calibration_stats_and_ece() -> None:
