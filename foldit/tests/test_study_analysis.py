@@ -530,3 +530,159 @@ def test_run_study_conditions_writes_canonical_tau_directory(
     )
     assert calls == ["sde_tau1.0"]
     assert (root / "sde_tau1.0").is_dir()
+
+
+def _write_length_extrap_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path]:
+    parsed_dir = tmp_path / "parsed"
+    parsed_dir.mkdir()
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    records = [
+        {"file": "a-1.pickle", "chain": "A", "seq": "A" * 100,
+         "length": 100, "offset": 0},
+        {"file": "b-1.pickle", "chain": "A", "seq": "A" * 100,
+         "length": 100, "offset": 100},
+        {"file": "c-1.pickle", "chain": "A", "seq": "C" * 100,
+         "length": 100, "offset": 200},
+        {"file": "d-1.pickle", "chain": "A", "seq": "D" * 150,
+         "length": 150, "offset": 300},
+        {"file": "e-1.pickle", "chain": "A", "seq": "E" * 200,
+         "length": 200, "offset": 450},
+        {"file": "f-1.pickle", "chain": "A", "seq": "F" * 300,
+         "length": 300, "offset": 650},
+        {"file": "g-1.pickle", "chain": "A", "seq": "G" * 400,
+         "length": 400, "offset": 950},
+    ]
+    (parsed_dir / "valid_meta.json").write_text(json.dumps({
+        "format": "mini-simplefold-parsed-sidecar-v1",
+        "split": "valid",
+        "store_max_len": 512,
+        "records": records,
+    }))
+    tm_values = [0.60, 0.80, 0.90, 0.85, 0.70, 0.40, 0.30]
+    hard_values = [0.70, 0.80, 0.90, 0.85, 0.70, 0.40, 0.30]
+    k_total = 2
+    l_max = 400
+    n_total = len(records)
+    coords = np.zeros((n_total, k_total, l_max, 3), dtype=np.float32)
+    true = np.zeros((n_total, l_max, 3), dtype=np.float32)
+    valid = np.zeros((n_total, l_max), dtype=np.float32)
+    lddt_hard = np.zeros(
+        (n_total, k_total, l_max), dtype=np.float32)
+    rmsf = np.zeros((n_total, l_max), dtype=np.float32)
+    tm = np.zeros((n_total, k_total), dtype=np.float32)
+    for idx, rec in enumerate(records):
+        length = int(rec["length"])
+        xs = np.arange(length, dtype=np.float32)[:, None]
+        pts = np.concatenate(
+            [xs, np.zeros_like(xs), np.zeros_like(xs)], axis=1)
+        true[idx, :length] = pts
+        coords[idx, :, :length] = pts[None]
+        valid[idx, :length] = 1.0
+        lddt_hard[idx, :, :length] = hard_values[idx]
+        rmsf[idx, :length] = 1.0
+        tm[idx, :] = tm_values[idx]
+    np.savez(
+        eval_dir / "samples.npz",
+        coords=coords, valid=valid, true=true, lddt_hard=lddt_hard,
+        rmsf=rmsf, tm_vs_true=tm,
+        medoid=np.zeros(n_total, dtype=np.int32),
+        ids=np.array([r["file"] for r in records]),
+        chains=np.array([r["chain"] for r in records]),
+        lengths=np.array(
+            [r["length"] for r in records], dtype=np.int64),
+        checkpoint="member_00/best.pt", seed=np.int64(42),
+    )
+    (eval_dir / "summary.json").write_text(json.dumps({
+        "K": k_total, "tau": 1.0, "eta": 0.05, "steps": 200,
+        "seed": 42, "split": "valid",
+        "checkpoint": "member_00/best.pt",
+    }))
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"data:\n  parsed_dir: {parsed_dir}\n")
+    return cfg_path, eval_dir
+
+
+def test_length_extrap_analyze_only_dedups_and_writes(
+    tmp_path: Path,
+) -> None:
+    cfg_path, eval_dir = _write_length_extrap_fixture(tmp_path)
+    out_dir = tmp_path / "out"
+    sa.main([
+        "length-extrap", "--analyze-only",
+        "--config", str(cfg_path),
+        "--checkpoint", "member_00/best.pt",
+        "--eval-dir", str(eval_dir),
+        "--out-dir", str(out_dir),
+        "--max-len", "512",
+    ])
+    doc = json.loads(
+        (out_dir / "length_stratified_summary.json").read_text())
+    assert doc["format"] == "foldit-length-extrapolation-v1"
+    assert doc["split"] == "valid"
+    assert doc["checkpoint"] == "member_00/best.pt"
+    assert doc["max_len"] == 512
+    assert doc["store_max_len_cap"] == 512
+    assert doc["num_samples"] == 2
+    assert doc["tau"] == 1.0
+    assert doc["eta"] == 0.05
+    assert doc["steps"] == 200
+    assert doc["seed"] == 42
+    assert doc["n_all_chains"] == 7
+    assert doc["n_unique_sequences"] == 6
+    unique = doc["views"]["unique_sequences"]
+    all_chains = doc["views"]["all_chains"]
+    assert unique["n"] == 6 and all_chains["n"] == 7
+    u_bins = {row["bin"]: row for row in unique["bins"]}
+    a_bins = {row["bin"]: row for row in all_chains["bins"]}
+    assert list(u_bins) == [
+        "30-128", "129-192", "193-256", "257-384", "385-512"]
+    assert [u_bins[b]["n"] for b in u_bins] == [2, 1, 1, 1, 1]
+    assert [a_bins[b]["n"] for b in a_bins] == [3, 1, 1, 1, 1]
+    # Lexicographically first (protein_id, chain) represents the duplicate
+    # sequence: "a-1.pickle" (TM 0.60) wins over "b-1.pickle" (TM 0.80).
+    assert u_bins["30-128"]["tm_medoid_mean"] == pytest.approx(0.75)
+    assert u_bins["30-128"]["hard_lddt_mean"] == pytest.approx(0.80)
+    assert a_bins["30-128"]["tm_medoid_mean"] == pytest.approx(
+        (0.60 + 0.80 + 0.90) / 3.0)
+    assert u_bins["30-128"]["solved_rate"] == pytest.approx(1.0)
+    assert u_bins["129-192"]["solved_rate"] == pytest.approx(1.0)
+    assert u_bins["257-384"]["solved_rate"] == pytest.approx(0.0)
+    ps_bins = {
+        row["bin"]: row
+        for row in doc["per_sequence_mean"]["bins"]
+    }
+    ps = ps_bins["30-128"]
+    assert ps["n_sequences"] == 2
+    assert ps["tm_medoid_mean"] == pytest.approx(
+        ((0.60 + 0.80) / 2.0 + 0.90) / 2.0)
+    assert ps["hard_lddt_mean"] == pytest.approx(
+        ((0.70 + 0.80) / 2.0 + 0.90) / 2.0)
+    assert ps["solved_rate"] == pytest.approx(1.0)
+    with open(
+        out_dir / "length_stratified_summary.csv", newline=""
+    ) as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 10
+    assert {row["view"] for row in csv_rows} == {
+        "unique_sequences", "all_chains"}
+    assert [row["view"] for row in csv_rows[:5]] == [
+        "unique_sequences"] * 5
+    assert csv_rows[0]["bin"] == "30-128"
+    assert int(csv_rows[0]["n"]) == 2
+
+
+def test_length_extrap_analyze_only_requires_samples(
+    tmp_path: Path,
+) -> None:
+    cfg_path, _eval_dir = _write_length_extrap_fixture(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        sa.main([
+            "length-extrap", "--analyze-only",
+            "--config", str(cfg_path),
+            "--checkpoint", "member_00/best.pt",
+            "--eval-dir", str(tmp_path / "missing_eval"),
+            "--out-dir", str(tmp_path / "out"),
+        ])

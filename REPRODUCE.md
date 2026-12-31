@@ -250,12 +250,17 @@ python -m foldit.study_report report \
   --baselines-dir "$BASE/baselines_valid_k25_tau1.0" \
   --plddt-dir "$PLDDT/eval_last" \
   --cases-dir "$BASE/study_report_valid/cases" \
+  --length-extrap-dir "$BASE/length_extrapolation_valid" \
   --plotly-js directory
 ```
 
 Omit `--conditions` to auto-discover every completed `sde_tau*` condition under
 `--study-root`. Optional sibling `shift_ladder_*_tau1.0` /
 `baselines_valid_*` directories are discovered when explicit dirs are omitted.
+`--length-extrap-dir` is likewise optional: when omitted,
+`study_report report` auto-discovers
+`<study-root parent>/length_extrapolation_valid/length_stratified_summary.json`
+and omits the Section 1 block cleanly when that file is absent.
 Regenerate case pages and keep `cases/manifest.json` in sync with:
 
 ```bash
@@ -290,6 +295,40 @@ python -m foldit.protein_viewer \
   --title "4x8w-3 high-uncertainty OOD failure" \
   --description "High-uncertainty OOD failure correctly flagged — all 4 UQ methods at τ = 1.0"
 ```
+
+### Length-extrapolation scope check (`valid`, single backbone)
+
+`foldit.study_analysis length-extrap` summarizes the frozen single-backbone
+model across `valid` length bins (`30–128`, `129–192`, `193–256`, `257–384`,
+`385–512`) under all-chains and unique-sequence views. Full mode writes an
+isolated `<out-dir>/eval_len_extrap.yaml`, builds
+`<out-dir>/esm_cache_<split>_len<max_len>`, runs `foldit.cache` and
+`foldit.evaluate`, then writes `length_stratified_summary.{json,csv}`:
+
+```bash
+python -m foldit.study_analysis length-extrap \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --out-dir "$BASE/length_extrapolation_valid" \
+  --split valid --max-len 512 --num-samples 5 \
+  --tau 1.0 --eta 0.05 --steps 200 --seed 42
+```
+
+Regenerate `length_stratified_summary.{json,csv}` on CPU from the existing
+`eval_m00_k5_tau1.0/samples.npz` (no GPU work; never overwrites the evaluation
+or isolated cache):
+
+```bash
+python -m foldit.study_analysis length-extrap --analyze-only \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --eval-dir "$BASE/length_extrapolation_valid/eval_m00_k5_tau1.0" \
+  --out-dir "$BASE/length_extrapolation_valid"
+```
+
+Pass `--length-extrap-dir "$BASE/length_extrapolation_valid"` to
+`study_report report` (or rely on auto-discovery next to `--study-root`) to
+render the Section 1 "Length-Extrapolation Scope Check" table.
 
 ---
 

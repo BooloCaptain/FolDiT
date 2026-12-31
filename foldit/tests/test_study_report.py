@@ -1005,3 +1005,149 @@ def test_mc_dropout_oracle_falls_back_to_source_csv(tmp_path: Path) -> None:
     assert abs(_mc_dropout_oracle(comparison, None) - 0.75) < 1e-9
     comparison["methods"]["mc_dropout"]["tm_oracle"] = 0.71
     assert abs(_mc_dropout_oracle(comparison, None) - 0.71) < 1e-9
+
+
+def _write_length_extrap_fixture(base: Path) -> Path:
+    ext_dir = base / "length_extrapolation_valid"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    specs = [
+        ("30-128", 134, 174, 100.0, 0.784, 0.674, 0.783, 0.742, 0.781,
+         2.45, 0.696),
+        ("129-192", 644, 1014, 164.0, 0.952, 0.806, 0.844, 0.806, 0.862,
+         2.26, 0.839),
+        ("193-256", 240, 355, 212.0, 0.846, 0.727, 0.800, 0.668, 0.697,
+         3.53, 0.753),
+        ("257-384", 517, 1589, 308.0, 0.536, 0.507, 0.510, 0.565, 0.567,
+         9.22, 0.541),
+        ("385-512", 321, 723, 420.0, 0.084, 0.339, 0.341, 0.447, 0.443,
+         14.44, 0.375),
+    ]
+
+    def _rows(count_index: int) -> list[dict[str, object]]:
+        rows = []
+        for spec in specs:
+            rows.append({
+                "bin": spec[0],
+                "n": spec[count_index],
+                "median_len": spec[3],
+                "solved_rate": spec[4],
+                "tm_medoid_mean": spec[5],
+                "tm_medoid_median": spec[6],
+                "tm_k1_mean": spec[5],
+                "tm_oracle_mean": spec[10],
+                "hard_lddt_mean": spec[7],
+                "hard_lddt_median": spec[8],
+                "rmsd_median": spec[9],
+                "pairwise_rmsd_mean": 2.0,
+                "rmsf_mean": 1.0,
+            })
+        return rows
+
+    doc = {
+        "format": "foldit-length-extrapolation-v1",
+        "split": "valid",
+        "checkpoint": "member_00/best.pt",
+        "max_len": 512,
+        "store_max_len_cap": 512,
+        "num_samples": 5,
+        "tau": 1.0,
+        "eta": 0.05,
+        "steps": 200,
+        "seed": 42,
+        "n_all_chains": 3855,
+        "n_unique_sequences": 1856,
+        "views": {
+            "unique_sequences": {
+                "view": "unique_sequences",
+                "n": 1856,
+                "bins": _rows(1),
+                "global": {},
+            },
+            "all_chains": {
+                "view": "all_chains",
+                "n": 3855,
+                "bins": _rows(2),
+                "global": {},
+            },
+        },
+        "per_sequence_mean": {"bins": []},
+    }
+    path = ext_dir / "length_stratified_summary.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def test_section_one_renders_length_extrapolation_when_present(
+    tmp_path: Path,
+) -> None:
+    study_root, shift_dir, baselines_dir, plddt_dir = (
+        _build_fixture_tree(tmp_path))
+    _write_length_extrap_fixture(tmp_path)
+    out = tmp_path / "report_len_extrap"
+    outputs = build_study_report(
+        study_root=study_root,
+        out_dir=out,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+    )
+    text = outputs["report"].read_text(encoding="utf-8")
+    plain = re.sub(r"<[^>]+>", " ", text)
+    assert "Table 1b — Length-Extrapolation Scope Check" in plain
+    assert "Length-extrapolation scope boundary" in plain
+    assert "N_uniq (N_all)" in plain
+    assert "134 (174)" in plain
+    assert "517 (1589)" in plain
+    assert "Oracle-5 TM" in plain
+    assert "store_max_len cap of 512" in plain
+    assert text.index("Length-Extrapolation Scope Check") < text.index(
+        'id="sde-dynamics"')
+    summary = json.loads(outputs["summary_json"].read_text())
+    assert "length_extrapolation" in summary
+    assert summary["length_extrapolation"][
+        "n_unique_sequences"] == 1856
+    out_explicit = tmp_path / "report_len_extrap_explicit"
+    explicit = build_study_report(
+        study_root=study_root,
+        out_dir=out_explicit,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+        length_extrap_dir=tmp_path / "length_extrapolation_valid",
+    )
+    assert explicit["report"].read_text(encoding="utf-8") == text
+
+
+def test_section_one_omits_length_extrapolation_without_summary(
+    tmp_path: Path,
+) -> None:
+    study_root, shift_dir, baselines_dir, plddt_dir = (
+        _build_fixture_tree(tmp_path))
+    out = tmp_path / "report_plain"
+    outputs = build_study_report(
+        study_root=study_root,
+        out_dir=out,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+    )
+    text = outputs["report"].read_text(encoding="utf-8")
+    plain = re.sub(r"<[^>]+>", " ", text)
+    assert "Length-Extrapolation Scope Check" not in plain
+    assert "Table 1b" not in plain
+    assert "length_extrapolation" not in text
+    summary = json.loads(outputs["summary_json"].read_text())
+    assert "length_extrapolation" not in summary
+    with pytest.raises(FileNotFoundError):
+        build_study_report(
+            study_root=study_root,
+            out_dir=tmp_path / "report_missing",
+            shift_dir=shift_dir,
+            baselines_dir=baselines_dir,
+            plddt_dir=plddt_dir,
+            cases_dir=tmp_path / "missing_cases",
+            length_extrap_dir=tmp_path / "missing_len_extrap",
+        )

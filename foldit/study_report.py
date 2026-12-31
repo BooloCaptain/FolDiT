@@ -34,6 +34,7 @@ from .presentation import (
     signed,
 )
 from .study_analysis import (
+    LENGTH_EXTRAP_BINS,
     LOCKED_TAU,
     NLL_ENSEMBLE,
     NLL_HOMOSCEDASTIC,
@@ -259,6 +260,135 @@ def _cell_pair(a: Any, b: Any, digits: int = 3) -> str:
     return f"{fmt(a, digits)} / {fmt(b, digits)}"
 
 
+def _find_length_extrap_summary(
+    study_root: Path, explicit: Path | str | None
+) -> dict[str, Any] | None:
+    if explicit is not None:
+        path = Path(explicit)
+        if path.is_dir():
+            path = path / "length_stratified_summary.json"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Missing length-extrapolation summary: {path}")
+        return read_json(path)
+    auto = (
+        study_root.parent / "length_extrapolation_valid"
+        / "length_stratified_summary.json"
+    )
+    if auto.is_file():
+        return read_json(auto)
+    return None
+
+
+def _length_extrap_bin_rows(
+    summary: Mapping[str, Any],
+) -> list[list[str]]:
+    unique = get_path(summary, "views", "unique_sequences") or {}
+    all_chains = get_path(summary, "views", "all_chains") or {}
+    u_map = {
+        str(row.get("bin")): row for row in unique.get("bins") or []
+    }
+    a_map = {
+        str(row.get("bin")): row
+        for row in all_chains.get("bins") or []
+    }
+    labels = [f"{lo}-{hi}" for lo, hi in LENGTH_EXTRAP_BINS]
+    labels += [label for label in u_map if label not in labels]
+    rows: list[list[str]] = []
+    for label in labels:
+        u = u_map.get(label)
+        if not u:
+            continue
+        a = a_map.get(label) or {}
+        rows.append([
+            label.replace("-", "–"),
+            f"{fmt(u.get('n'), 0)} ({fmt(a.get('n'), 0)})",
+            fmt(u.get("median_len"), 0),
+            fmt(u.get("solved_rate"), 3),
+            _cell_pair(
+                u.get("tm_medoid_mean"),
+                u.get("tm_medoid_median"), 3),
+            _cell_pair(
+                u.get("hard_lddt_mean"),
+                u.get("hard_lddt_median"), 3),
+            fmt(u.get("rmsd_median"), 2),
+            fmt(u.get("tm_oracle_mean"), 3),
+        ])
+    return rows
+
+
+def _length_extrap_takeaway(summary: Mapping[str, Any]) -> str:
+    unique = get_path(summary, "views", "unique_sequences") or {}
+    bins = {
+        str(row.get("bin")): row for row in unique.get("bins") or []
+    }
+    b_256 = bins.get("193-256") or {}
+    b_384 = bins.get("257-384") or {}
+    b_512 = bins.get("385-512") or {}
+    k_value = int(number(summary.get("num_samples"), 0.0))
+    cap = number(summary.get("store_max_len_cap"), float("nan"))
+    cap_text = str(int(cap)) if np.isfinite(cap) else "—"
+    k_label = f"Oracle-{k_value}" if k_value else "Oracle"
+    tm_384 = fmt(b_384.get("tm_medoid_mean"), 3)
+    tm_512 = fmt(b_512.get("tm_medoid_mean"), 3)
+    return (
+        "This single-backbone model trained with a 128-residue crop keeps "
+        "strong global folding through L ≤ 256 (TM medoid mean "
+        f"{fmt(b_256.get('tm_medoid_mean'), 3)}, solved "
+        f"{fmt(b_256.get('solved_rate'), 3)}) before a systematic "
+        "global-folding drop at L > 256 (TM medoid mean "
+        f"{tm_384} → {tm_512}; solved "
+        f"{fmt(b_384.get('solved_rate'), 3)} → "
+        f"{fmt(b_512.get('solved_rate'), 3)}), with a narrow K=1 → "
+        f"{k_label} gap ({fmt(b_384.get('tm_k1_mean'), 3)} → "
+        f"{fmt(b_384.get('tm_oracle_mean'), 3)} at 257–384) and local "
+        "Hard lDDT-Cα degrading more gradually than global TM "
+        f"({fmt(b_512.get('hard_lddt_mean'), 3)} vs {tm_512} at "
+        "385–512). The data-side store_max_len cap of "
+        f"{cap_text} bounds any evaluation beyond L = {cap_text}; this "
+        "scope boundary frames the 30–128 UQ benchmark, with longer "
+        "chains invoking SimpleFold1/2's multi-stage length curricula "
+        "and parameter scaling."
+    )
+
+
+def _length_extrap_block(summary: Mapping[str, Any]) -> str:
+    rows = _length_extrap_bin_rows(summary)
+    k_value = int(number(summary.get("num_samples"), 0.0))
+    cap = number(summary.get("store_max_len_cap"), float("nan"))
+    cap_text = str(int(cap)) if np.isfinite(cap) else "—"
+    split = str(summary.get("split") or "valid")
+    k_label = f"Oracle-{k_value} TM" if k_value else "Oracle TM"
+    highlight = [
+        idx for idx, row in enumerate(rows) if row and row[0] == "30–128"
+    ]
+    table = render_summary_table(
+        f"Table 1b — Length-Extrapolation Scope Check ({split} monomers)",
+        [
+            "Bin", "N_uniq (N_all)", "Med L", "Solved (TM≥0.5)",
+            "TM Medoid (Mean / Med)",
+            "Hard lDDT-Cα (Mean / Med)",
+            "RMSD Med (Å)", k_label,
+        ],
+        rows,
+        note=(
+            "Unique-sequence view deduplicates by exact amino-acid "
+            "sequence, keeping the lexicographically first "
+            "(protein_id, chain); N_all in parentheses counts every "
+            "evaluated monomer record. Highlighted row is the canonical "
+            "30–128 study bin. Single backbone model_00 at "
+            f"τ={_tau_text(summary.get('tau'))}, K={k_value}, "
+            f"S={summary.get('steps')}; data-side store_max_len cap "
+            f"{cap_text} bounds the evaluable length range."
+        ),
+        highlight_rows=highlight,
+    )
+    return table + render_callout(
+        "Length-extrapolation scope boundary",
+        _length_extrap_takeaway(summary),
+    )
+
+
 def _build_section_one(
     *,
     shift_dir: Path,
@@ -266,6 +396,7 @@ def _build_section_one(
     diag: Mapping[str, Any] | None,
     split: str,
     meta: Mapping[str, Any] | None = None,
+    length_extrap: Mapping[str, Any] | None = None,
 ) -> str:
     info = meta or {
         "deep_k": 25, "single_k": 250, "oracle_draws": 250,
@@ -366,10 +497,13 @@ def _build_section_one(
             rerank_line,
         ],
     )
+    content = table + bullets
+    if length_extrap is not None:
+        content += _length_extrap_block(length_extrap)
     return render_section(
         "backbone-transfer",
         "1 · Single-Model Backbone & pLDDT Parity",
-        table + bullets,
+        content,
     )
 
 
@@ -1934,6 +2068,7 @@ def build_study_report(
     baselines_dir: Path | str | None = None,
     plddt_dir: Path | str | None = None,
     cases_dir: Path | str | None = None,
+    length_extrap_dir: Path | str | None = None,
     plotly_js: str = "directory",
 ) -> dict[str, Path]:
     """Regenerate the condensed five-section report from completed artifacts."""
@@ -1999,12 +2134,15 @@ def build_study_report(
     meta = _benchmark_meta(
         comparison, scope_m=int(scope.M), scope_k=int(scope.K),
         sm_std=sm_std)
+    length_extrap = _find_length_extrap_summary(
+        study_root_path, length_extrap_dir)
     section_one = _build_section_one(
         shift_dir=shift_path,
         baselines_dir=baselines_path,
         diag=diag,
         split=split,
         meta=meta,
+        length_extrap=length_extrap,
     )
     section_two = _build_section_two(analyses, locked_tau, split)
     section_three = _build_section_three(shift_summary, diag, split)
@@ -2099,6 +2237,8 @@ def build_study_report(
             "paired_bootstrap": comparison.get("paired_bootstrap"),
         },
     }
+    if length_extrap is not None:
+        summary_doc["length_extrapolation"] = length_extrap
     summary_json = out_dir_path / "study_summary.json"
     write_json(summary_json, summary_doc)
     summary_csv = _write_summary_csv(out_dir_path, analyses)
@@ -2126,6 +2266,7 @@ def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--baselines-dir", type=Path, default=None)
     parser.add_argument("--plddt-dir", type=Path, default=None)
     parser.add_argument("--cases-dir", type=Path, default=None)
+    parser.add_argument("--length-extrap-dir", type=Path, default=None)
     parser.add_argument(
         "--plotly-js", default="directory",
         choices=["directory", "cdn", "inline"])
@@ -2154,6 +2295,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         baselines_dir=args.baselines_dir,
         plddt_dir=args.plddt_dir,
         cases_dir=args.cases_dir,
+        length_extrap_dir=args.length_extrap_dir,
         plotly_js=args.plotly_js,
     )
     print(

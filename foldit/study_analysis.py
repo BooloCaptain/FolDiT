@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from .metrics import spearman
+from .metrics import kabsch_align, rmsd_after_alignment, spearman
 from .schema import read_per_protein_json
 from .utils import (
     get_path,
@@ -932,6 +932,492 @@ def run_study_conditions(
 
 
 # ---------------------------------------------------------------------------
+# Length-extrapolation diagnostic (valid monomer length boundary)
+# ---------------------------------------------------------------------------
+
+LENGTH_EXTRAP_BINS: tuple[tuple[int, int], ...] = (
+    (30, 128),
+    (129, 192),
+    (193, 256),
+    (257, 384),
+    (385, 512),
+)
+LENGTH_EXTRAP_OVERFLOW_BIN: tuple[int, int] = (513, 10**9)
+LENGTH_EXTRAP_DEFAULT_MAX_LEN = 512
+LENGTH_EXTRAP_DEFAULT_NUM_SAMPLES = 5
+LENGTH_EXTRAP_DEFAULT_TAU = 1.0
+LENGTH_EXTRAP_DEFAULT_ETA = 0.05
+LENGTH_EXTRAP_DEFAULT_STEPS = 200
+LENGTH_EXTRAP_DEFAULT_SEED = 42
+LENGTH_EXTRAP_VIEWS: tuple[str, ...] = (
+    "unique_sequences", "all_chains")
+_LENGTH_EXTRAP_CSV_FIELDS: tuple[str, ...] = (
+    "view", "bin", "n", "median_len", "solved_rate",
+    "tm_medoid_mean", "tm_medoid_median", "tm_k1_mean",
+    "tm_oracle_mean", "hard_lddt_mean", "hard_lddt_median",
+    "rmsd_median", "pairwise_rmsd_mean", "rmsf_mean",
+)
+
+
+def length_extrap_bin_label(lo: int, hi: int) -> str:
+    if hi >= 10**9:
+        return f">{lo - 1}"
+    return f"{lo}-{hi}"
+
+
+def _finite_vector(values: Any) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    return arr[np.isfinite(arr)]
+
+
+def _finite_mean(values: Any) -> float:
+    arr = _finite_vector(values)
+    return float(arr.mean()) if arr.size else float("nan")
+
+
+def _finite_median(values: Any) -> float:
+    arr = _finite_vector(values)
+    return float(np.median(arr)) if arr.size else float("nan")
+
+
+def _length_extrap_sidecar(
+    parsed_dir: Path, split: str
+) -> tuple[dict[tuple[str, str], Mapping[str, Any]], Mapping[str, Any]]:
+    meta = read_json(parsed_dir / f"{split}_meta.json")
+    lookup = {
+        (str(rec["file"]), str(rec["chain"])): rec
+        for rec in meta.get("records") or []
+    }
+    return lookup, meta
+
+
+def _store_max_len_cap(meta: Mapping[str, Any]) -> int | None:
+    value = meta.get("store_max_len")
+    try:
+        if value is not None:
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    usable = [
+        int(rec["length"])
+        for rec in meta.get("records") or []
+        if rec.get("offset") is not None
+    ]
+    return max(usable) if usable else None
+
+
+def _length_extrap_per_protein(
+    *,
+    coords: np.ndarray,
+    valid: np.ndarray,
+    true: np.ndarray,
+    lddt_hard: np.ndarray,
+    rmsf: np.ndarray,
+    tm: np.ndarray,
+    medoid: np.ndarray,
+    lengths: np.ndarray,
+) -> dict[str, np.ndarray]:
+    n_total, k_total = tm.shape
+    out = {
+        key: np.full(n_total, np.nan, dtype=np.float64)
+        for key in (
+            "tm_medoid", "tm_k1", "tm_oracle", "hard_lddt",
+            "rmsd_medoid", "rmsf_mean", "pairwise_rmsd_mean",
+        )
+    }
+    for idx in range(n_total):
+        length = int(lengths[idx])
+        mask = np.asarray(valid[idx, :length], dtype=bool)
+        if not mask.any():
+            continue
+        truth = np.asarray(
+            true[idx, :length][mask], dtype=np.float32)
+        tm_row = np.asarray(tm[idx], dtype=np.float64)
+        med = int(np.clip(medoid[idx], 0, k_total - 1))
+        samples = np.asarray(
+            coords[idx, :, :length][:, mask], dtype=np.float32)
+        out["tm_medoid"][idx] = tm_row[med]
+        out["tm_k1"][idx] = tm_row[0]
+        out["tm_oracle"][idx] = float(np.nanmax(tm_row))
+        hard = np.asarray(
+            lddt_hard[idx, :, :length][:, mask], dtype=np.float64)
+        out["hard_lddt"][idx] = _finite_mean(hard[med])
+        aligned = kabsch_align(truth, samples[med])
+        out["rmsd_medoid"][idx] = rmsd_after_alignment(aligned, truth)
+        out["rmsf_mean"][idx] = _finite_mean(rmsf[idx, :length][mask])
+        pair = []
+        for i in range(k_total):
+            for j in range(i + 1, k_total):
+                aligned_pair = kabsch_align(samples[i], samples[j])
+                pair.append(
+                    rmsd_after_alignment(aligned_pair, samples[i]))
+        out["pairwise_rmsd_mean"][idx] = (
+            float(np.mean(pair)) if pair else float("nan"))
+    return out
+
+
+def _length_extrap_bin_summary(
+    label: str,
+    indices: np.ndarray,
+    lengths: np.ndarray,
+    metrics: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    idx = np.asarray(indices, dtype=np.int64)
+    tm_med = metrics["tm_medoid"][idx]
+    solved = (
+        float(np.mean(tm_med >= 0.5)) if idx.size else float("nan"))
+    return {
+        "bin": label,
+        "n": int(idx.size),
+        "median_len": float(np.median(lengths[idx])),
+        "solved_rate": solved,
+        "tm_medoid_mean": _finite_mean(tm_med),
+        "tm_medoid_median": _finite_median(tm_med),
+        "tm_k1_mean": _finite_mean(metrics["tm_k1"][idx]),
+        "tm_oracle_mean": _finite_mean(metrics["tm_oracle"][idx]),
+        "hard_lddt_mean": _finite_mean(metrics["hard_lddt"][idx]),
+        "hard_lddt_median": _finite_median(metrics["hard_lddt"][idx]),
+        "rmsd_median": _finite_median(metrics["rmsd_medoid"][idx]),
+        "pairwise_rmsd_mean": _finite_mean(
+            metrics["pairwise_rmsd_mean"][idx]),
+        "rmsf_mean": _finite_mean(metrics["rmsf_mean"][idx]),
+    }
+
+
+def _length_extrap_global(
+    lengths: np.ndarray,
+    metrics: Mapping[str, np.ndarray],
+    indices: np.ndarray,
+) -> dict[str, Any]:
+    idx = np.asarray(indices, dtype=np.int64)
+    len_v = np.asarray(lengths[idx], dtype=np.float64)
+    return {
+        "n": int(idx.size),
+        "tm_medoid_mean": _finite_mean(metrics["tm_medoid"][idx]),
+        "hard_lddt_mean": _finite_mean(metrics["hard_lddt"][idx]),
+        "rmsd_mean": _finite_mean(metrics["rmsd_medoid"][idx]),
+        "rho_length_tm_medoid": float(
+            spearman(len_v, metrics["tm_medoid"][idx])),
+        "rho_length_hard_lddt": float(
+            spearman(len_v, metrics["hard_lddt"][idx])),
+        "rho_length_rmsd": float(
+            spearman(len_v, metrics["rmsd_medoid"][idx])),
+    }
+
+
+def _length_extrap_view(
+    *,
+    view: str,
+    indices: np.ndarray,
+    lengths: np.ndarray,
+    metrics: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    idx = np.asarray(indices, dtype=np.int64)
+    bins: list[dict[str, Any]] = []
+    for lo, hi in LENGTH_EXTRAP_BINS:
+        mask = (lengths[idx] >= lo) & (lengths[idx] <= hi)
+        if not mask.any():
+            continue
+        bins.append(_length_extrap_bin_summary(
+            length_extrap_bin_label(lo, hi), idx[mask], lengths, metrics))
+    lo_ov, hi_ov = LENGTH_EXTRAP_OVERFLOW_BIN
+    overflow = idx[lengths[idx] >= lo_ov]
+    if overflow.size:
+        bins.append(_length_extrap_bin_summary(
+            length_extrap_bin_label(lo_ov, hi_ov), overflow,
+            lengths, metrics))
+    return {
+        "view": view,
+        "n": int(idx.size),
+        "bins": bins,
+        "global": _length_extrap_global(lengths, metrics, idx),
+    }
+
+
+def _unique_sequence_groups(seqs: Sequence[str]) -> dict[str, list[int]]:
+    groups: dict[str, list[int]] = {}
+    for idx, seq in enumerate(seqs):
+        groups.setdefault(str(seq), []).append(idx)
+    return groups
+
+
+def _length_extrap_representatives(
+    groups: Mapping[str, list[int]],
+    ids: np.ndarray,
+    chains: np.ndarray,
+) -> np.ndarray:
+    reps: list[int] = []
+    for members in groups.values():
+        rep = min(
+            members,
+            key=lambda idx: (str(ids[idx]), str(chains[idx])),
+        )
+        reps.append(int(rep))
+    return np.asarray(sorted(reps), dtype=np.int64)
+
+
+def _length_extrap_per_sequence_mean(
+    *,
+    groups: Mapping[str, list[int]],
+    lengths: np.ndarray,
+    metrics: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    rows: list[dict[str, float]] = []
+    for members in groups.values():
+        idx = np.asarray(members, dtype=np.int64)
+        tm_med = metrics["tm_medoid"][idx]
+        rows.append({
+            "length": float(lengths[idx[0]]),
+            "tm_medoid": _finite_mean(tm_med),
+            "hard_lddt": _finite_mean(metrics["hard_lddt"][idx]),
+            "solved": (
+                float(np.mean(tm_med >= 0.5))
+                if idx.size else float("nan")),
+        })
+    bins: list[dict[str, Any]] = []
+    specs = list(LENGTH_EXTRAP_BINS) + [LENGTH_EXTRAP_OVERFLOW_BIN]
+    for lo, hi in specs:
+        selected = [
+            row for row in rows if lo <= row["length"] <= hi
+        ]
+        if not selected:
+            continue
+        bins.append({
+            "bin": length_extrap_bin_label(lo, hi),
+            "n_sequences": len(selected),
+            "tm_medoid_mean": _finite_mean(
+                [row["tm_medoid"] for row in selected]),
+            "hard_lddt_mean": _finite_mean(
+                [row["hard_lddt"] for row in selected]),
+            "solved_rate": _finite_mean(
+                [row["solved"] for row in selected]),
+        })
+    return {"bins": bins}
+
+
+def _length_extrap_sequences(
+    *,
+    parsed_dir: Path,
+    split: str,
+    ids: np.ndarray,
+    chains: np.ndarray,
+) -> tuple[list[str], Mapping[str, Any]]:
+    lookup, meta = _length_extrap_sidecar(parsed_dir, split)
+    seqs: list[str] = []
+    missing: list[tuple[str, str]] = []
+    for pid, chain in zip(ids, chains, strict=True):
+        rec = lookup.get((str(pid), str(chain)))
+        if rec is None:
+            missing.append((str(pid), str(chain)))
+            continue
+        seqs.append(str(rec.get("seq") or ""))
+    if missing:
+        raise ValueError(
+            f"Missing {len(missing)} evaluated chains in "
+            f"{parsed_dir}/{split}_meta.json: {missing[:3]!r}")
+    return seqs, meta
+
+
+def analyze_length_extrapolation(
+    *,
+    eval_dir: Path | str,
+    parsed_dir: Path | str,
+    split: str,
+    out_dir: Path | str,
+    max_len: int = LENGTH_EXTRAP_DEFAULT_MAX_LEN,
+    num_samples: int | None = None,
+    tau: float | None = None,
+    eta: float | None = None,
+    steps: int | None = None,
+    seed: int | None = None,
+    checkpoint: str | None = None,
+) -> dict[str, Any]:
+    eval_path = Path(eval_dir)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    samples_path = eval_path / "samples.npz"
+    if not samples_path.is_file():
+        raise FileNotFoundError(f"Missing samples archive: {samples_path}")
+    summary_path = eval_path / "summary.json"
+    eval_summary = (
+        read_json(summary_path) if summary_path.is_file() else {})
+    with np.load(samples_path, allow_pickle=False) as data:
+        files = set(data.files)
+        coords = np.asarray(data["coords"], dtype=np.float32)
+        valid = np.asarray(data["valid"], dtype=np.float32) > 0
+        true = np.asarray(data["true"], dtype=np.float32)
+        lddt_hard = np.asarray(data["lddt_hard"], dtype=np.float32)
+        rmsf = np.asarray(data["rmsf"], dtype=np.float32)
+        tm = np.asarray(data["tm_vs_true"], dtype=np.float64)
+        medoid = np.asarray(data["medoid"], dtype=np.int64).reshape(-1)
+        ids = np.asarray(data["ids"]).astype(str).reshape(-1)
+        chains = np.asarray(data["chains"]).astype(str).reshape(-1)
+        lengths = np.asarray(data["lengths"], dtype=np.int64).reshape(-1)
+        sample_ckpt = (
+            str(data["checkpoint"]) if "checkpoint" in files else "")
+        sample_seed = int(data["seed"]) if "seed" in files else None
+    if not (ids.size == chains.size == lengths.size == tm.shape[0]):
+        raise ValueError("Inconsistent samples.npz metadata dimensions")
+    seqs, meta = _length_extrap_sequences(
+        parsed_dir=Path(parsed_dir), split=split, ids=ids, chains=chains)
+    metrics = _length_extrap_per_protein(
+        coords=coords, valid=valid, true=true, lddt_hard=lddt_hard,
+        rmsf=rmsf, tm=tm, medoid=medoid, lengths=lengths)
+    groups = _unique_sequence_groups(seqs)
+    all_idx = np.arange(lengths.size, dtype=np.int64)
+    unique_idx = _length_extrap_representatives(groups, ids, chains)
+    views = {
+        "unique_sequences": _length_extrap_view(
+            view="unique_sequences", indices=unique_idx,
+            lengths=lengths, metrics=metrics),
+        "all_chains": _length_extrap_view(
+            view="all_chains", indices=all_idx,
+            lengths=lengths, metrics=metrics),
+    }
+    k_value = int(eval_summary.get("K") or num_samples or tm.shape[1])
+    tau_value = float(eval_summary.get(
+        "tau", tau if tau is not None else LENGTH_EXTRAP_DEFAULT_TAU))
+    eta_value = float(eval_summary.get(
+        "eta", eta if eta is not None else LENGTH_EXTRAP_DEFAULT_ETA))
+    steps_value = int(eval_summary.get(
+        "steps", steps if steps is not None
+        else LENGTH_EXTRAP_DEFAULT_STEPS))
+    seed_value = eval_summary.get(
+        "seed", seed if seed is not None else sample_seed)
+    seed_value = (
+        int(seed_value) if seed_value is not None
+        else LENGTH_EXTRAP_DEFAULT_SEED)
+    checkpoint_value = str(
+        eval_summary.get("checkpoint") or sample_ckpt or checkpoint or "")
+    doc: dict[str, Any] = {
+        "format": "foldit-length-extrapolation-v1",
+        "created_at": utcnow(),
+        "split": str(split),
+        "checkpoint": checkpoint_value,
+        "max_len": int(max_len),
+        "store_max_len_cap": _store_max_len_cap(meta),
+        "num_samples": k_value,
+        "tau": tau_value,
+        "eta": eta_value,
+        "steps": steps_value,
+        "seed": seed_value,
+        "n_all_chains": int(lengths.size),
+        "n_unique_sequences": int(unique_idx.size),
+        "eval_dir": str(eval_path),
+        "observed_max_len": int(lengths.max()) if lengths.size else None,
+        "views": views,
+        "per_sequence_mean": _length_extrap_per_sequence_mean(
+            groups=groups, lengths=lengths, metrics=metrics),
+    }
+    write_json(out_path / "length_stratified_summary.json", doc)
+    _write_length_extrap_csv(
+        out_path / "length_stratified_summary.csv", views)
+    return doc
+
+
+def _write_length_extrap_csv(
+    path: Path, views: Mapping[str, Mapping[str, Any]]
+) -> None:
+    with open(path, "w", newline="") as fh:
+        writer = csv.DictWriter(
+            fh, fieldnames=list(_LENGTH_EXTRAP_CSV_FIELDS))
+        writer.writeheader()
+        for view_name in LENGTH_EXTRAP_VIEWS:
+            view = views.get(view_name) or {}
+            for row in view.get("bins") or []:
+                out_row = {
+                    "view": view_name,
+                    **{
+                        key: row.get(key)
+                        for key in _LENGTH_EXTRAP_CSV_FIELDS
+                        if key != "view"
+                    },
+                }
+                writer.writerow(out_row)
+
+
+def _run_subprocess(cmd: Sequence[str], repo_root: Path) -> None:
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env.setdefault("TMPDIR", "/dev/shm/foldit_tmp")
+    Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
+    subprocess.run(cmd, check=True, cwd=str(repo_root), env=env)
+
+
+def run_length_extrapolation(
+    *,
+    config: Path | str,
+    checkpoint: Path | str | None,
+    out_dir: Path | str,
+    split: str = "valid",
+    max_len: int = LENGTH_EXTRAP_DEFAULT_MAX_LEN,
+    num_samples: int = LENGTH_EXTRAP_DEFAULT_NUM_SAMPLES,
+    tau: float = LENGTH_EXTRAP_DEFAULT_TAU,
+    eta: float = LENGTH_EXTRAP_DEFAULT_ETA,
+    steps: int = LENGTH_EXTRAP_DEFAULT_STEPS,
+    seed: int = LENGTH_EXTRAP_DEFAULT_SEED,
+    analyze_only: bool = False,
+    eval_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    from .config import load_config, save_config
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(config)
+    eval_path = (
+        Path(eval_dir) if eval_dir is not None
+        else out_path / f"eval_k{int(num_samples)}_tau{float(tau):g}"
+    )
+    if not analyze_only:
+        if checkpoint is None:
+            raise ValueError("--checkpoint is required for full mode")
+        cfg.data.val_max_len = int(max_len)
+        cfg.data.val_crop_len = 0
+        cfg.evaluation.max_proteins = None
+        cfg.evaluation.split = str(split)
+        cfg.evaluation.save_samples = True
+        cfg.evaluation.sampler = "sde"
+        cfg.evaluation.num_samples = int(num_samples)
+        cfg.evaluation.tau = float(tau)
+        cfg.cache.dir = str(
+            out_path / f"esm_cache_{split}_len{int(max_len)}")
+        cfg_path = out_path / "eval_len_extrap.yaml"
+        save_config(cfg, cfg_path)
+        repo_root = Path(__file__).resolve().parent.parent
+        _run_subprocess([
+            sys.executable, "-m", "foldit.cache",
+            "--config", str(cfg_path), "--split", str(split),
+        ], repo_root)
+        _run_subprocess([
+            sys.executable, "-m", "foldit.evaluate",
+            "--config", str(cfg_path),
+            "--checkpoint", str(checkpoint),
+            "--split", str(split),
+            "--num-samples", str(int(num_samples)),
+            "--sampler", "sde",
+            "--tau", str(float(tau)),
+            "--eta", str(float(eta)),
+            "--steps", str(int(steps)),
+            "--seed", str(int(seed)),
+            "--save-samples",
+            "--out-dir", str(eval_path),
+        ], repo_root)
+    return analyze_length_extrapolation(
+        eval_dir=eval_path,
+        parsed_dir=Path(cfg.data.parsed_dir),
+        split=str(split),
+        out_dir=out_path,
+        max_len=int(max_len),
+        num_samples=int(num_samples),
+        tau=float(tau),
+        eta=float(eta),
+        steps=int(steps),
+        seed=int(seed),
+        checkpoint=None if checkpoint is None else str(checkpoint),
+    )
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -956,12 +1442,55 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--n-boot", type=int, default=500)
     run_p.add_argument("--m-ablation", type=int, default=10)
     run_p.add_argument("--force", action="store_true")
+    le_p = sub.add_parser(
+        "length-extrap",
+        help="Length-extrapolation diagnostic on valid monomers")
+    le_p.add_argument("--config", type=Path, required=True)
+    le_p.add_argument("--checkpoint", type=Path, required=True)
+    le_p.add_argument("--out-dir", type=Path, required=True)
+    le_p.add_argument("--split", default="valid")
+    le_p.add_argument(
+        "--max-len", type=int, default=LENGTH_EXTRAP_DEFAULT_MAX_LEN)
+    le_p.add_argument(
+        "--num-samples", type=int,
+        default=LENGTH_EXTRAP_DEFAULT_NUM_SAMPLES)
+    le_p.add_argument(
+        "--tau", type=float, default=LENGTH_EXTRAP_DEFAULT_TAU)
+    le_p.add_argument(
+        "--eta", type=float, default=LENGTH_EXTRAP_DEFAULT_ETA)
+    le_p.add_argument(
+        "--steps", type=int, default=LENGTH_EXTRAP_DEFAULT_STEPS)
+    le_p.add_argument(
+        "--seed", type=int, default=LENGTH_EXTRAP_DEFAULT_SEED)
+    le_p.add_argument("--analyze-only", action="store_true")
+    le_p.add_argument("--eval-dir", type=Path, default=None)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(
         list(argv) if argv is not None else None)
+    if args.command == "length-extrap":
+        summary = run_length_extrapolation(
+            config=args.config,
+            checkpoint=args.checkpoint,
+            out_dir=args.out_dir,
+            split=args.split,
+            max_len=args.max_len,
+            num_samples=args.num_samples,
+            tau=args.tau,
+            eta=args.eta,
+            steps=args.steps,
+            seed=args.seed,
+            analyze_only=args.analyze_only,
+            eval_dir=args.eval_dir,
+        )
+        print(
+            "[STUDY:length-extrap] wrote length_stratified_summary"
+            f".{{json,csv}} to {args.out_dir} "
+            f"({summary['n_all_chains']} chains / "
+            f"{summary['n_unique_sequences']} unique sequences)")
+        return
     conditions = conditions_for_taus(args.taus)
     out_dir = Path(args.out_dir) if args.out_dir is not None else args.study_root
     run_study_conditions(
