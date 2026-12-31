@@ -29,7 +29,7 @@ from .utils import write_json as _write_json
 DEFAULT_SEED = 42
 DEFAULT_CUTOFF = 15.0
 
-ID_SUBSET_SIZE = 174
+ID_SUBSET_SIZE = 134
 DENOVO_TARGET_N = 50
 DENOVO_MIN_N = 25
 DENOVO_MAX_N = 60
@@ -1161,6 +1161,8 @@ def embed_sequences_to_cache(
     })
     return cache_dir
 
+
+@dataclass
 class ProteinSpec:
     """One chain to evaluate with the ensemble checkpoints."""
 
@@ -1280,9 +1282,12 @@ def import_frozen_cohorts(
             "1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz",
         ):
             _copy(src_sumo / name, out_root / "sumo1_nmr" / name)
-    _copy(
-        source / id_subset_filename(id_size),
-        out_root / id_subset_filename(id_size))
+    # Only reuse the ID subset when the archived file matches the requested
+    # ``id_size``; otherwise let ``prepare_id_subset`` freshly sample a
+    # deduplicated subset under ``out_root``.
+    id_source = source / id_subset_filename(id_size)
+    if id_source.is_file():
+        _copy(id_source, out_root / id_subset_filename(id_size))
 
 def prepare_id_subset(
     *,
@@ -1297,28 +1302,46 @@ def prepare_id_subset(
     id_size: int = ID_SUBSET_SIZE,
 ) -> list[ProteinSpec]:
     from .cache import DedupESMCacheReader, cache_pool_name, sequence_checksum
+    from .data import deduplicate_records_by_sequence
 
     del force  # deterministic rebuild unless the caller forces evaluation
     train_records = train_meta["records"]
-    valid_records = [
+    valid_candidates = [
         r for r in valid_meta["records"]
         if record_passes_monomer_filter(r)
     ]
+    valid_records = deduplicate_records_by_sequence(
+        valid_candidates, parsed_dir, split="valid")
     id_size = int(id_size)
     if id_size > len(valid_records):
         raise ValueError(
-            f"id_size {id_size} exceeds {len(valid_records)} valid monomers")
+            f"id_size {id_size} exceeds {len(valid_records)} unique "
+            f"valid sequences")
     train_pool = cache_pool_name(cfg, "train")
     reader = DedupESMCacheReader(
         str(esm_cache_dir), train_pool, drop_pages=False)
+
+    def _present(rec: Mapping[str, Any]) -> bool:
+        return sequence_checksum(str(rec["seq"])) in reader
+
+    valid_seqs = {str(r["seq"]) for r in valid_records}
+    train_candidates = [
+        r for r in train_records
+        if record_passes_monomer_filter(r)
+        and _present(r)
+        and str(r["seq"]) not in valid_seqs
+    ]
+    train_unique = deduplicate_records_by_sequence(
+        train_candidates, parsed_dir, split="train")
     selected = stratified_train_subset(
-        train_records,
+        train_unique,
         valid_records,
         seed=seed,
-        is_present=lambda rec: sequence_checksum(
-            str(rec["seq"])) in reader,
+        is_present=_present,
         total=id_size,
     )
+    if len({str(r["seq"]) for r in selected}) != len(selected):
+        raise ValueError("ID subset contains duplicate sequences")
     valid_ids = {
         (str(r["file"]), str(r.get("chain", ""))) for r in valid_records
     }
@@ -1340,6 +1363,9 @@ def prepare_id_subset(
         "created_at": _utcnow(),
         "seed": int(seed),
         "n": len(selected),
+        "deduplication": "exact_sequence_medoid_v1",
+        "n_valid_unique": len(valid_records),
+        "n_train_unique": len(train_unique),
         "filters": {
             "n_chains_biounit": 1,
             "min_len": DENOVO_MIN_LEN,
@@ -1586,7 +1612,7 @@ def construct_denovo_cohort(
                 "(training dataset filters)"),
             "valid_target_filters": (
                 "finite, 30<=L<=128, missing_frac<=0.1, monomer "
-                "(174 eval monomers)"),
+                "(deduplicated valid eval monomers)"),
         },
         "n": len(manifest_records),
         "n_search": len(raw_ids),

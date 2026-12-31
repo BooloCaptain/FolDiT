@@ -273,9 +273,14 @@ def _pack_batches(lengths: List[int], max_batch_tokens: int,
 
 def cache_signature_for_spec(spec: EmbedderSpec, cfg, split: str) -> Dict:
     """Canonical description of the embedder + filters for cached rows."""
+    # ``deduplicate_sequences`` only changes which chains are evaluated; the
+    # frozen sequence pool is sequence-deduplicated already, so it must not
+    # alter the cache signature or pool name.
+    filters = dict(resolve_split_filters(cfg, split))
+    filters.pop("deduplicate_sequences", None)
     return {"format": CACHE_FORMAT, "model": spec.model_id,
             "layer": spec.repr_layer, "embed_dim": spec.embed_dim,
-            "split": split, **resolve_split_filters(cfg, split)}
+            "split": split, **filters}
 
 
 def cache_signature(cfg, split: str) -> Dict:

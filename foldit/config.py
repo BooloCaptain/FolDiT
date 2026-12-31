@@ -33,6 +33,11 @@ class DataConfig:
     val_monomers_only: Optional[bool] = None
     val_max_len: Optional[int] = None
     val_crop_len: Optional[int] = None
+    # Exact-sequence medoid deduplication of held-out splits. ``None``
+    # enables it automatically for eval splits (``valid``/``test``) and
+    # disables it for ``train``. Excluded from the canonical config hash so
+    # existing ensemble manifests stay valid.
+    deduplicate_sequences: Optional[bool] = None
     parsed_dir: str = "data/parsed"
     # prepare_data defaults. ``store_max_len=None`` means use ``max_len``.
     store_max_len: Optional[int] = None
@@ -170,10 +175,14 @@ def resolve_split_filters(cfg: Config, split: str) -> Dict[str, Any]:
             monomers_only = bool(d.val_monomers_only)
         if d.val_max_len is not None:
             max_len = int(d.val_max_len)
+    deduplicate = d.deduplicate_sequences
+    if deduplicate is None:
+        deduplicate = is_eval_split(cfg, split)
     return {"monomers_only": monomers_only,
             "min_len": int(d.min_len),
             "max_len": max_len,
-            "max_missing_frac": float(d.max_missing_frac)}
+            "max_missing_frac": float(d.max_missing_frac),
+            "deduplicate_sequences": bool(deduplicate)}
 
 
 _SECTION_TYPES = {

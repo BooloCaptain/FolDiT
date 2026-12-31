@@ -477,3 +477,111 @@ def test_import_frozen_cohorts_copies_inputs_read_only(tmp_path: Path) -> None:
     for name in ("1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz"):
         assert (out_root / "sumo1_nmr" / name).read_bytes() == b"sumo"
     assert not (out_root / "sumo1_nmr" / "esm_cache").exists()
+
+
+def test_import_frozen_cohorts_skips_mismatched_id_size(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source_shift"
+    out_root = tmp_path / "new_shift"
+    source.mkdir()
+    out_root.mkdir()
+    (source / "denovo_manifest.json").write_text('{"n": 2}')
+    (source / "denovo_candidates.json").write_text('{"candidates": []}')
+    (source / "shuffled_50.json").write_text('{"records": []}')
+    # Archived legacy subset has a different id_size than requested.
+    (source / "id_subset_174.json").write_text('{"n": 174}')
+    sumo = source / "sumo1_nmr"
+    sumo.mkdir()
+    for name in ("1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz"):
+        (sumo / name).write_bytes(b"sumo")
+    sc.import_frozen_cohorts(
+        source, out_root, id_size=134,
+        stages=("id", "denovo", "shuffled", "sumo"))
+    assert not (out_root / "id_subset_134.json").exists()
+    assert not (out_root / "id_subset_174.json").exists()
+    assert (out_root / "denovo_manifest.json").is_file()
+    assert (out_root / "shuffled_50.json").is_file()
+    assert (out_root / "sumo1_nmr" / "nmr_models.npz").is_file()
+
+
+def _write_coord_split(
+    parsed: Path, split: str, lengths: list[int]
+) -> None:
+    from conftest import make_protein
+
+    coord_blocks, mask_blocks = [], []
+    for length in lengths:
+        coords, mask = make_protein(length, seed=0)
+        coord_blocks.append(coords.reshape(-1, 3))
+        mask_blocks.append(mask.astype(np.uint8).reshape(-1))
+    parsed.mkdir(parents=True, exist_ok=True)
+    np.concatenate(coord_blocks).tofile(parsed / f"{split}_coords.bin")
+    np.concatenate(mask_blocks).tofile(parsed / f"{split}_mask.bin")
+
+
+def test_prepare_id_subset_deduplicates_and_matches_valid(
+    tmp_path: Path,
+) -> None:
+    import torch
+
+    from foldit.cache import (
+        DedupESMCacheWriter, cache_pool_name, sequence_checksum,
+    )
+    from conftest import make_cfg
+
+    cfg = make_cfg()
+    cfg.data.min_len, cfg.data.max_len = 30, 128
+    parsed = tmp_path / "parsed"
+
+    valid_records = [
+        _record("v0-1.pickle", 30, seq="A" * 30),
+        _record("v1-1.pickle", 30, seq="A" * 30),
+        _record("v2-1.pickle", 40, seq="C" * 40),
+        _record("v3-1.pickle", 40, seq="D" * 40),
+    ]
+    train_records = [
+        _record("t0-1.pickle", 30, seq="E" * 30),
+        _record("t1-1.pickle", 30, seq="F" * 30),
+        _record("t2-1.pickle", 40, seq="G" * 40),
+        _record("t3-1.pickle", 40, seq="H" * 40),
+        _record("t4-1.pickle", 30, seq="E" * 30),
+    ]
+    for split, records in (("valid", valid_records),
+                           ("train", train_records)):
+        cursor = 0
+        for rec in records:
+            rec["offset"] = cursor
+            cursor += int(rec["length"])
+        _write_coord_split(
+            parsed, split, [int(r["length"]) for r in records])
+
+    cache_dir = tmp_path / "cache"
+    pool = cache_pool_name(cfg, "train")
+    writer = DedupESMCacheWriter(str(cache_dir), pool, embed_dim=8)
+    seen = set()
+    for rec in train_records:
+        sha = sequence_checksum(str(rec["seq"]))
+        if sha in seen:
+            continue
+        seen.add(sha)
+        writer.append(sha, torch.zeros(int(rec["length"]), 8))
+    writer.finalize()
+
+    out_root = tmp_path / "out_root"
+    out_root.mkdir()
+    specs = sc.prepare_id_subset(
+        cfg=cfg, parsed_dir=parsed, esm_cache_dir=cache_dir,
+        out_root=out_root,
+        train_meta={"records": train_records},
+        valid_meta={"records": valid_records},
+        seed=42, force=False, id_size=3)
+    assert len(specs) == 3
+    assert len({s.seq for s in specs}) == 3
+    assert Counter(len(s.seq) for s in specs) == Counter({30: 1, 40: 2})
+    valid_seqs = {"A" * 30, "C" * 40, "D" * 40}
+    assert not ({s.seq for s in specs} & valid_seqs)
+    manifest = json.loads((out_root / "id_subset_3.json").read_text())
+    assert manifest["n"] == 3
+    assert manifest["n_valid_unique"] == 3
+    assert manifest["deduplication"] == "exact_sequence_medoid_v1"

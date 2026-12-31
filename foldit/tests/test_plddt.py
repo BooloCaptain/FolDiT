@@ -383,6 +383,28 @@ def test_select_replay_records_excludes_id_clusters() -> None:
     assert not ({r["seq"] for r in train_split} & id_seqs)
 
 
+def test_select_replay_records_disjoint_by_exact_sequence() -> None:
+    train = _synthetic_train_records(12)
+    id_rec = dict(train[0])
+    id_rec["cluster"] = "id_only_cluster"
+    # A train candidate with an identical sequence but a different
+    # (file, chain) and cluster must be excluded by exact sequence.
+    dup_seq = dict(train[1])
+    dup_seq["file"] = "tr99-1.pickle"
+    dup_seq["chain"] = "B"
+    dup_seq["cluster"] = "other_cluster"
+    dup_seq["length"] = int(id_rec["length"])
+    dup_seq["seq"] = str(id_rec["seq"])
+    train[1] = dup_seq
+    train_split, _valid_split, id_split, stats = select_replay_records(
+        train, [], [id_rec], None, seed=1)
+    assert len(id_split) == 1
+    kept_files = {r["file"] for r in train_split}
+    assert "tr99-1.pickle" not in kept_files
+    assert str(id_rec["seq"]) not in {r["seq"] for r in train_split}
+    assert stats["id_sequence_overlap"] == 0
+
+
 def test_post_warmup_checkpoint_selection_gating() -> None:
     history = [
         {"step": 250, "id_ce": 1.9},

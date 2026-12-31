@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import numpy as np
 import torch
@@ -14,8 +15,142 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from .cache import DedupESMCacheReader, sequence_checksum
 from .config import is_eval_split, resolve_split_filters
 from .embedders import DEFAULT_EMBED_DIM
+from .metrics import kabsch_align, rmsd_after_alignment
 
 BOND_MIN, BOND_MAX = 2.0, 4.5
+
+
+def _record_key(record: Mapping[str, Any]) -> tuple[str, str]:
+    """Lexicographic ``(protein_id, chain)`` key for a sidecar record."""
+    protein_id = ""
+    for field in ("file", "protein_id", "id"):
+        value = record.get(field)
+        if value is not None:
+            protein_id = str(value)
+            break
+    return protein_id, str(record.get("chain", ""))
+
+
+def _record_missing_frac(record: Mapping[str, Any]) -> float:
+    try:
+        return float(record.get("missing_frac", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _load_ca_and_finite_mask(
+    coords_mmap: np.ndarray,
+    mask_mmap: np.ndarray,
+    record: Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    offset = int(record["offset"])
+    length = int(record["length"])
+    ca = np.asarray(
+        coords_mmap[offset * 3: (offset + length) * 3],
+        dtype=np.float32,
+    ).reshape(length, 3)
+    raw_mask = np.asarray(mask_mmap[offset: offset + length], dtype=np.uint8)
+    finite = np.isfinite(ca).all(axis=-1)
+    return ca, (raw_mask > 0) & finite
+
+
+def _pairwise_rmsd(
+    coords_a: np.ndarray,
+    mask_a: np.ndarray,
+    coords_b: np.ndarray,
+    mask_b: np.ndarray,
+) -> float:
+    """Proper-rotation Kabsch C-alpha RMSD on the shared finite mask."""
+    shared = mask_a & mask_b
+    if int(shared.sum()) < 3:
+        return float("inf")
+    reference = coords_a[shared]
+    aligned = kabsch_align(reference, coords_b[shared])
+    return float(rmsd_after_alignment(aligned, reference))
+
+
+def deduplicate_records_by_sequence(
+    records: Sequence[Mapping[str, Any]],
+    parsed_dir: Path | str,
+    *,
+    split: str = "valid",
+    tie_tol: float = 1e-9,
+) -> list[dict[str, Any]]:
+    """Keep one deterministic representative per exact amino-acid sequence.
+
+    * ``n == 1``: keep the singleton.
+    * ``n == 2``: lowest ``missing_frac``, breaking ties by the
+      lexicographically first ``(protein_id, chain)``.
+    * ``n >= 3``: geometric medoid minimising the mean pairwise Kabsch
+      C-alpha RMSD over the shared finite mask (``mask_i & mask_j``);
+      ties within ``tie_tol`` break by lowest ``missing_frac``, then
+      lexicographic ``(protein_id, chain)``.
+
+    Retained representatives preserve the original input order (for filtered
+    sidecar records this is sidecar order).
+    """
+    groups: dict[str, list[int]] = {}
+    for pos, record in enumerate(records):
+        groups.setdefault(str(record["seq"]), []).append(pos)
+    if not groups:
+        return []
+    needs_geometry = any(
+        len(members) >= 3 for members in groups.values())
+    coords_mmap = mask_mmap = None
+    if needs_geometry:
+        root = Path(parsed_dir)
+        coords_mmap = np.memmap(
+            root / f"{split}_coords.bin", dtype=np.float32, mode="r")
+        mask_mmap = np.memmap(
+            root / f"{split}_mask.bin", dtype=np.uint8, mode="r")
+    selected_positions: list[int] = []
+    for members in groups.values():
+        if len(members) == 1:
+            selected_positions.append(members[0])
+            continue
+        if len(members) == 2:
+            selected_positions.append(min(
+                members,
+                key=lambda pos: (
+                    _record_missing_frac(records[pos]),
+                    _record_key(records[pos]),
+                ),
+            ))
+            continue
+        coords: list[np.ndarray] = []
+        masks: list[np.ndarray] = []
+        for pos in members:
+            ca, mask = _load_ca_and_finite_mask(
+                coords_mmap, mask_mmap, records[pos])
+            coords.append(ca)
+            masks.append(mask)
+        count = len(members)
+        dist = np.zeros((count, count), dtype=np.float64)
+        for i in range(count):
+            for j in range(i + 1, count):
+                value = _pairwise_rmsd(
+                    coords[i], masks[i], coords[j], masks[j])
+                dist[i, j] = dist[j, i] = value
+        mean = dist.sum(axis=1) / max(count - 1, 1)
+        finite = np.isfinite(mean)
+        if bool(finite.any()):
+            best = float(mean[finite].min())
+            tied = [
+                i for i in range(count)
+                if np.isfinite(mean[i]) and mean[i] <= best + tie_tol
+            ]
+        else:
+            tied = list(range(count))
+        best_idx = min(
+            tied,
+            key=lambda idx: (
+                _record_missing_frac(records[members[idx]]),
+                _record_key(records[members[idx]]),
+            ),
+        )
+        selected_positions.append(members[best_idx])
+    selected_positions.sort()
+    return [dict(records[pos]) for pos in selected_positions]
 
 
 def compute_masks_and_segments(coords: np.ndarray, raw_mask: np.ndarray,
@@ -41,13 +176,18 @@ class ProteinFlowMonomerDataset(Dataset):
     """Sidecar-backed dataset of C-alpha chains."""
 
     def __init__(self, cfg, split: str, cache_reader=None,
-                 deterministic_crops: bool = False):
+                 deterministic_crops: bool = False,
+                 deduplicate: Optional[bool] = None):
         self.cfg = cfg
         self.split = split
         d = cfg.data
         filters = resolve_split_filters(cfg, split)
         min_len, max_len = filters["min_len"], filters["max_len"]
         monomers_only = filters["monomers_only"]
+        if deduplicate is None:
+            deduplicate = bool(filters.get(
+                "deduplicate_sequences", is_eval_split(cfg, split)))
+        self.deduplicate = bool(deduplicate)
         crop_len = int(d.crop_len) if getattr(d, "crop_len", None) else 0
         if is_eval_split(cfg, split) and d.val_crop_len is not None:
             crop_len = int(d.val_crop_len) or 0
@@ -88,9 +228,16 @@ class ProteinFlowMonomerDataset(Dataset):
                                       dtype=np.float32, mode="r")
         self._mask_mmap = np.memmap(parsed_dir / f"{split}_mask.bin",
                                     dtype=np.uint8, mode="r")
+        if self.deduplicate:
+            before = len(self.records)
+            self.records = deduplicate_records_by_sequence(
+                self.records, parsed_dir, split=split)
+            print(f"[DATA] {split.upper()}: exact-sequence medoid dedup "
+                  f"{before} -> {len(self.records)} chains.")
         print(f"[DATA] {split.upper()}: {len(self.records)}/{len(records)} "
               f"chains kept (monomers_only={monomers_only}, "
-              f"{self.min_len} <= L <= {self.max_len}).")
+              f"{self.min_len} <= L <= {self.max_len}, "
+              f"deduplicate={self.deduplicate}).")
 
     def __len__(self) -> int:
         return len(self.records)

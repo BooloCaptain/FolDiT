@@ -275,7 +275,7 @@ def run_mc_dropout_eval(
         cfg.cache.dir, cache_pool_name(cfg, split), drop_pages=False)
     ds = ProteinFlowMonomerDataset(cfg, split, cache_reader=reader)
     if max_proteins is None and split == cfg.data.val_split:
-        max_proteins = 174
+        max_proteins = 134
     if max_proteins is not None:
         ds.records = ds.records[:int(max_proteins)]
     n_proteins = len(ds)
@@ -410,7 +410,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-mask-seed", type=int, default=42)
     parser.add_argument(
         "--max-proteins", type=int, default=None,
-        help="protein cap (default: 174 on valid, all others on other splits)")
+        help="protein cap (default: 134 on valid, all others on other splits)")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument(
         "--skip-analysis", action="store_true",

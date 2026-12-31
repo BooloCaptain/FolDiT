@@ -61,6 +61,11 @@ def canonical_config_dict(cfg: Config) -> Dict:
     if isinstance(training, dict):
         for key in IGNORED_CONFIG_FIELDS:
             training.pop(key, None)
+    data = payload.get("data")
+    if isinstance(data, dict):
+        # Post-hoc evaluation deduplication does not change training or the
+        # frozen ensemble artifacts, so it is excluded from the hash.
+        data.pop("deduplicate_sequences", None)
     return payload
 
 

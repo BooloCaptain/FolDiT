@@ -551,8 +551,8 @@ def select_replay_records(
 
     ``plddt_train`` is every filtered train monomer except all train
     monomers sharing an ID, sequence or cluster with ``id_records``
-    (``id_train_174``).  ``valid`` and ``id_diag`` are fixed evaluation
-    cohorts and never contribute gradient updates.
+    (the ``id_train_<n>`` diag cohort).  ``valid`` and ``id_diag`` are
+    fixed evaluation cohorts and never contribute gradient updates.
     """
     if not id_records:
         raise ValueError("id_records must not be empty")
@@ -1019,11 +1019,32 @@ def _load_val_rollouts(path: Path) -> dict[str, Any]:
         }
 
 
+def _choose_id_subset_file(directory: Path) -> Path:
+    manifest = Path(directory) / "shift_manifest.json"
+    if manifest.is_file():
+        try:
+            params = _read_json(manifest).get("params") or {}
+            value = params.get("id_size")
+            if value is not None:
+                candidate = (
+                    Path(directory) / f"id_subset_{int(value)}.json")
+                if candidate.is_file():
+                    return candidate
+        except (OSError, ValueError, TypeError):
+            pass
+    candidates = sorted(Path(directory).glob("id_subset_*.json"))
+    preferred = Path(directory) / "id_subset_134.json"
+    if preferred.is_file():
+        return preferred
+    if candidates:
+        return candidates[-1]
+    return preferred
+
+
 def _default_id_subset_path(checkpoint_path: Path | str) -> Path:
-    return (
-        Path(checkpoint_path).parents[1]
-        / "shift_ladder_k25_tau1.0" / "id_subset_174.json"
-    )
+    root = (
+        Path(checkpoint_path).parents[1] / "shift_ladder_k25_tau1.0")
+    return _choose_id_subset_file(root)
 
 
 def _load_id_subset_records(
@@ -1035,10 +1056,10 @@ def _load_id_subset_records(
     else:
         path = Path(source)
     if path.is_dir():
-        path = path / "id_subset_174.json"
+        path = _choose_id_subset_file(path)
     if not path.is_file():
         raise FileNotFoundError(
-            f"id_train_174 subset manifest not found: {path}")
+            f"ID subset manifest not found: {path}")
     doc = _read_json(path)
     records = [dict(r) for r in (doc.get("records") or [])]
     if not records:

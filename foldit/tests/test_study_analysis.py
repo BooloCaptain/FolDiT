@@ -686,3 +686,73 @@ def test_length_extrap_analyze_only_requires_samples(
             "--eval-dir", str(tmp_path / "missing_eval"),
             "--out-dir", str(tmp_path / "out"),
         ])
+
+
+def test_length_extrap_medoid_representative_selected(
+    tmp_path: Path,
+) -> None:
+    parsed_dir = tmp_path / "parsed"
+    parsed_dir.mkdir()
+    length = 30
+    base = np.zeros((length, 3), dtype=np.float32)
+    base[:, 0] = np.arange(length, dtype=np.float32)
+    outlier = base.copy()
+    outlier[0] += np.array([5.0, 5.0, 5.0], dtype=np.float32)
+    coords_list = [outlier, base, base]
+    coords_rows = np.concatenate(
+        [c.reshape(-1, 3) for c in coords_list], axis=0)
+    coords_rows.tofile(parsed_dir / "valid_coords.bin")
+    np.ones(len(coords_rows), dtype=np.uint8).tofile(
+        parsed_dir / "valid_mask.bin")
+    records = [
+        {"file": f"{name}-1.pickle", "chain": "A", "seq": "A" * length,
+         "length": length, "missing_frac": 0.0, "offset": idx * length,
+         "finite": True, "n_chains_biounit": 1}
+        for idx, name in enumerate(("a", "b", "c"))
+    ]
+    (parsed_dir / "valid_meta.json").write_text(json.dumps({
+        "format": "mini-simplefold-parsed-sidecar-v1",
+        "split": "valid", "store_max_len": 512, "records": records,
+    }))
+    eval_dir = tmp_path / "eval_medoid"
+    eval_dir.mkdir()
+    n_total, k_total = 3, 1
+    coords = np.stack([c[None] for c in coords_list], axis=0)
+    true = np.stack(coords_list, axis=0)
+    tm = np.array([[0.2], [0.9], [0.8]], dtype=np.float32)
+    np.savez(
+        eval_dir / "samples.npz",
+        coords=coords, valid=np.ones((n_total, length), dtype=np.float32),
+        true=true,
+        lddt_hard=np.ones((n_total, k_total, length), dtype=np.float32),
+        rmsf=np.ones((n_total, length), dtype=np.float32),
+        tm_vs_true=tm, medoid=np.zeros(n_total, dtype=np.int32),
+        ids=np.array([r["file"] for r in records]),
+        chains=np.array([r["chain"] for r in records]),
+        lengths=np.array([length] * n_total, dtype=np.int64),
+        checkpoint="member_00/best.pt", seed=np.int64(42),
+    )
+    (eval_dir / "summary.json").write_text(json.dumps({
+        "K": k_total, "tau": 1.0, "eta": 0.05, "steps": 200, "seed": 42,
+        "split": "valid", "checkpoint": "member_00/best.pt",
+    }))
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"data:\n  parsed_dir: {parsed_dir}\n")
+    out_dir = tmp_path / "out_medoid"
+    sa.main([
+        "length-extrap", "--analyze-only", "--config", str(cfg_path),
+        "--checkpoint", "member_00/best.pt", "--eval-dir", str(eval_dir),
+        "--out-dir", str(out_dir), "--max-len", "512",
+    ])
+    doc = json.loads(
+        (out_dir / "length_stratified_summary.json").read_text())
+    assert doc["n_all_chains"] == 3
+    assert doc["n_unique_sequences"] == 1
+    unique = doc["views"]["unique_sequences"]
+    assert unique["n"] == 1
+    row = unique["bins"][0]
+    # Geometric medoid ties on the two base conformations (b, c) and breaks
+    # lexicographically to b-1.pickle (TM 0.9), not the lex-first outlier a.
+    assert row["tm_medoid_mean"] == pytest.approx(0.9)
+    all_row = doc["views"]["all_chains"]["bins"][0]
+    assert all_row["tm_medoid_mean"] == pytest.approx((0.2 + 0.9 + 0.8) / 3.0)

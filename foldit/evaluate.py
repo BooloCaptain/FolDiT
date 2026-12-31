@@ -186,7 +186,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
              save_samples: Optional[bool] = None,
              split: Optional[str] = None,
              batch_size: int = 8,
-             seed: Optional[int] = None) -> Dict:
+             seed: Optional[int] = None,
+             deduplicate: Optional[bool] = None) -> Dict:
     device = device or torch.device(
         cfg.device if torch.cuda.is_available() or cfg.device == "cpu"
         else "cpu")
@@ -208,7 +209,7 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
     cutoff = float(cfg.flow.lddt_cutoff)
     thresholds = tuple(float(c) for c in cfg.flow.lddt_thresholds)
     model = load_model_from_checkpoint(cfg, ckpt_path, device)
-    ds = ProteinFlowMonomerDataset(cfg, split)
+    ds = ProteinFlowMonomerDataset(cfg, split, deduplicate=deduplicate)
     ds = attach_cache(ds, cfg, split)
     if max_proteins is None and split == cfg.data.val_split:
         max_proteins = cfg.evaluation.max_proteins
@@ -339,6 +340,10 @@ def main() -> None:
                         action=argparse.BooleanOptionalAction, default=None,
                         help="save samples.npz (default: evaluation.save_samples)")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--deduplicate", action=argparse.BooleanOptionalAction,
+        default=None,
+        help="exact-sequence medoid deduplication (default: eval splits on)")
     args = parser.parse_args()
     cfg = load_config(args.config)
     evaluate(cfg, checkpoint_path=args.checkpoint,
@@ -346,7 +351,7 @@ def main() -> None:
              tau=args.tau, sample_steps=args.steps, eta=args.eta,
              max_proteins=args.max_proteins, output_dir=args.out_dir,
              save_samples=args.save_samples, split=args.split,
-             seed=args.seed)
+             seed=args.seed, deduplicate=args.deduplicate)
 
 
 if __name__ == "__main__":

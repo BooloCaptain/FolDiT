@@ -39,7 +39,7 @@ from .utils import (
 # ---------------------------------------------------------------------------
 
 SDE_TEMPERATURES: tuple[float, ...] = (
-    0.01, 0.1, 0.3, 0.7, 1.0, 1.5, 2.0, 3.0,
+    0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5,
 )
 STUDY_CONDITIONS: tuple[str, ...] = tuple(
     f"sde:{tau:g}" for tau in SDE_TEMPERATURES
@@ -1142,17 +1142,28 @@ def _unique_sequence_groups(seqs: Sequence[str]) -> dict[str, list[int]]:
 
 
 def _length_extrap_representatives(
-    groups: Mapping[str, list[int]],
+    records: Sequence[Mapping[str, Any]],
+    *,
+    parsed_dir: Path,
+    split: str,
     ids: np.ndarray,
     chains: np.ndarray,
 ) -> np.ndarray:
+    """Evaluation indices of exact-sequence medoid representatives."""
+    from .data import deduplicate_records_by_sequence
+
+    selected = deduplicate_records_by_sequence(
+        records, parsed_dir, split=split)
+    index_by_key = {
+        (str(pid), str(chain)): idx
+        for idx, (pid, chain) in enumerate(zip(ids, chains, strict=True))
+    }
     reps: list[int] = []
-    for members in groups.values():
-        rep = min(
-            members,
-            key=lambda idx: (str(ids[idx]), str(chains[idx])),
-        )
-        reps.append(int(rep))
+    for rec in selected:
+        key = (str(rec["file"]), str(rec.get("chain", "")))
+        idx = index_by_key.get(key)
+        if idx is not None:
+            reps.append(int(idx))
     return np.asarray(sorted(reps), dtype=np.int64)
 
 
@@ -1201,9 +1212,10 @@ def _length_extrap_sequences(
     split: str,
     ids: np.ndarray,
     chains: np.ndarray,
-) -> tuple[list[str], Mapping[str, Any]]:
+) -> tuple[list[str], Mapping[str, Any], list[Mapping[str, Any]]]:
     lookup, meta = _length_extrap_sidecar(parsed_dir, split)
     seqs: list[str] = []
+    records: list[Mapping[str, Any]] = []
     missing: list[tuple[str, str]] = []
     for pid, chain in zip(ids, chains, strict=True):
         rec = lookup.get((str(pid), str(chain)))
@@ -1211,11 +1223,12 @@ def _length_extrap_sequences(
             missing.append((str(pid), str(chain)))
             continue
         seqs.append(str(rec.get("seq") or ""))
+        records.append(rec)
     if missing:
         raise ValueError(
             f"Missing {len(missing)} evaluated chains in "
             f"{parsed_dir}/{split}_meta.json: {missing[:3]!r}")
-    return seqs, meta
+    return seqs, meta, records
 
 
 def analyze_length_extrapolation(
@@ -1258,14 +1271,17 @@ def analyze_length_extrapolation(
         sample_seed = int(data["seed"]) if "seed" in files else None
     if not (ids.size == chains.size == lengths.size == tm.shape[0]):
         raise ValueError("Inconsistent samples.npz metadata dimensions")
-    seqs, meta = _length_extrap_sequences(
-        parsed_dir=Path(parsed_dir), split=split, ids=ids, chains=chains)
+    parsed_root = Path(parsed_dir)
+    seqs, meta, eval_records = _length_extrap_sequences(
+        parsed_dir=parsed_root, split=split, ids=ids, chains=chains)
     metrics = _length_extrap_per_protein(
         coords=coords, valid=valid, true=true, lddt_hard=lddt_hard,
         rmsf=rmsf, tm=tm, medoid=medoid, lengths=lengths)
     groups = _unique_sequence_groups(seqs)
     all_idx = np.arange(lengths.size, dtype=np.int64)
-    unique_idx = _length_extrap_representatives(groups, ids, chains)
+    unique_idx = _length_extrap_representatives(
+        eval_records, parsed_dir=parsed_root, split=split,
+        ids=ids, chains=chains)
     views = {
         "unique_sequences": _length_extrap_view(
             view="unique_sequences", indices=unique_idx,
@@ -1393,6 +1409,10 @@ def run_length_extrapolation(
             "--config", str(cfg_path),
             "--checkpoint", str(checkpoint),
             "--split", str(split),
+            # Full mode evaluates every chain so the ``all_chains`` view is
+            # complete; ``--analyze-only`` re-derives the medoid-deduplicated
+            # ``unique_sequences`` view from the saved archive.
+            "--no-deduplicate",
             "--num-samples", str(int(num_samples)),
             "--sampler", "sde",
             "--tau", str(float(tau)),

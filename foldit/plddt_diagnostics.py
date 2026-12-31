@@ -524,6 +524,35 @@ def _reranking_diagnostics(
         "single_model_reranking": single_rerank,
     }
 
+def _resolve_id_rung_paths(shift: Path) -> tuple[Path, Path]:
+    """Locate the ID subset manifest and ``id_train_*`` archive."""
+    manifest = shift / "shift_manifest.json"
+    id_size: int | None = None
+    if manifest.is_file():
+        try:
+            params = _read_json(manifest).get("params") or {}
+            value = params.get("id_size")
+            if value is not None:
+                id_size = int(value)
+        except (OSError, ValueError, TypeError):
+            id_size = None
+    if id_size is not None:
+        subset = shift / f"id_subset_{id_size}.json"
+        archive = shift / f"id_train_{id_size}" / "model_00" / "samples.npz"
+        if subset.is_file() and archive.is_file():
+            return subset, archive
+    subsets = sorted(shift.glob("id_subset_*.json"))
+    if subsets:
+        subset = subsets[-1]
+        suffix = subset.stem.rsplit("_", 1)[-1]
+        archive = shift / f"id_train_{suffix}" / "model_00" / "samples.npz"
+        return subset, archive
+    return (
+        shift / "id_subset_134.json",
+        shift / "id_train_134" / "model_00" / "samples.npz",
+    )
+
+
 def run_plddt_diagnostics(
     cfg: Any,
     *,
@@ -559,15 +588,16 @@ def run_plddt_diagnostics(
     model_00 = load_model_from_checkpoint(
         cfg, str(checkpoint_path), device)
     model_00.eval()
-    id_records = _read_json(shift / "id_subset_174.json")["records"]
+    id_subset_path, id_archive_path = _resolve_id_rung_paths(shift)
+    id_records = _read_json(id_subset_path)["records"]
     id_seq = {
         (str(r["file"]), str(r["chain"])): str(r["seq"])
         for r in id_records}
     rungs: dict[str, dict[str, Any]] = {}
     rungs["id"] = _evaluate_plddt_rung(
         cfg, model_00, head, name="id",
-        archive_path=shift / "id_train_174" / "model_00" / "samples.npz",
-        cache_dir=Path(cfg.cache.dir), pool=cache_pool_name(cfg, "train"),
+        archive_path=id_archive_path,
+        cache_dir=Path(cfg.cache_dir), pool=cache_pool_name(cfg, "train"),
         seq_by_key=id_seq, has_truth=True, device=device)
     den_records = _read_json(shift / "denovo_manifest.json")["records"]
     den_seq = {

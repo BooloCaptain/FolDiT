@@ -260,6 +260,33 @@ def _cell_pair(a: Any, b: Any, digits: int = 3) -> str:
     return f"{fmt(a, digits)} / {fmt(b, digits)}"
 
 
+def _resolve_id_train_dir(shift_dir: Path) -> Path:
+    """Locate the ``id_train_<n>`` rung directory for a shift run."""
+    shift_dir = Path(shift_dir)
+    manifest = shift_dir / "shift_manifest.json"
+    if manifest.is_file():
+        try:
+            params = read_json(manifest).get("params") or {}
+            value = params.get("id_size")
+            if value is not None:
+                candidate = shift_dir / f"id_train_{int(value)}"
+                if candidate.is_dir():
+                    return candidate
+        except (OSError, ValueError, TypeError):
+            pass
+    candidates = sorted(
+        path for path in shift_dir.glob("id_train_*") if path.is_dir())
+    if candidates:
+        return candidates[-1]
+    subsets = sorted(shift_dir.glob("id_subset_*.json"))
+    if subsets:
+        suffix = subsets[-1].stem.rsplit("_", 1)[-1]
+        candidate = shift_dir / f"id_train_{suffix}"
+        if candidate.is_dir():
+            return candidate
+    return shift_dir / "id_train_134"
+
+
 def _find_length_extrap_summary(
     study_root: Path, explicit: Path | str | None
 ) -> dict[str, Any] | None:
@@ -372,11 +399,13 @@ def _length_extrap_block(summary: Mapping[str, Any]) -> str:
         ],
         rows,
         note=(
-            "Unique-sequence view deduplicates by exact amino-acid "
-            "sequence, keeping the lexicographically first "
-            "(protein_id, chain); N_all in parentheses counts every "
-            "evaluated monomer record. Highlighted row is the canonical "
-            "30–128 study bin. Single backbone model_00 at "
+            "Unique-sequence view applies exact-sequence medoid "
+            "deduplication (geometric medoid minimising mean pairwise "
+            "Kabsch Cα RMSD over the shared finite mask; n = 2 breaks by "
+            "lowest missing_frac, then lexicographic (protein_id, chain)). "
+            "N_all in parentheses counts every evaluated monomer record. "
+            "Highlighted row is the canonical 30–128 study bin. Single "
+            "backbone model_00 at "
             f"τ={_tau_text(summary.get('tau'))}, K={k_value}, "
             f"S={summary.get('steps')}; data-side store_max_len cap "
             f"{cap_text} bounds the evaluable length range."
@@ -397,6 +426,7 @@ def _build_section_one(
     split: str,
     meta: Mapping[str, Any] | None = None,
     length_extrap: Mapping[str, Any] | None = None,
+    n_proteins: int | None = None,
 ) -> str:
     info = meta or {
         "deep_k": 25, "single_k": 250, "oracle_draws": 250,
@@ -404,7 +434,8 @@ def _build_section_one(
     deep_k = int(info.get("deep_k") or 25)
     single_k = int(info.get("single_k") or 250)
     oracle_draws = int(info.get("oracle_draws") or single_k)
-    id_model = _model00_summary(shift_dir / "id_train_174")
+    id_train_dir = _resolve_id_train_dir(shift_dir)
+    id_model = _model00_summary(id_train_dir)
     sm_std = read_json(
         baselines_dir / "single_model_standardized_metrics.json")
     id_sf1 = _plddt_rung_block(diag, "id", "sf1")
@@ -462,9 +493,13 @@ def _build_section_one(
         rows,
         note=(
             "ID fidelity is computed strictly from "
-            f"id_train_174/model_00 (K = {deep_k}); Near-OOD fidelity and "
-            f"reranking use the matched single-model K = {single_k} "
-            "evaluation. Clash excess (< 0.003 Å/res across both splits) "
+            f"{id_train_dir.name}/model_00 (K = {deep_k}); Near-OOD "
+            f"fidelity and reranking use the matched single-model "
+            f"K = {single_k} evaluation. "
+            + (f"Held-out {split} uses exact-sequence medoid "
+               f"deduplication (N = {int(n_proteins)}). "
+               if n_proteins is not None else "")
+            + "Clash excess (< 0.003 Å/res across both splits) "
             "is omitted from the table rows. ID held-out pLDDT SF1 "
             f"calibration (n = {n_held_text}; {n_disjoint_text}/"
             f"{n_total_text} disjoint ID chains, {n_train_text} of "
@@ -1914,7 +1949,7 @@ def _plddt_reliability(
         id_pred = np.asarray(arrays["id_sf1_plddt_prot"], dtype=np.float64)
         keep = np.asarray(arrays["id_internal_val_mask"], dtype=bool)
         by_key, by_stem, ordered = _true_lddt_lookup(
-            shift_dir / "id_train_174")
+            _resolve_id_train_dir(shift_dir))
         id_true = _map_true_values(
             id_ids, id_chains, by_key, by_stem, ordered)
         id_block = _id_disjoint_plddt(diag, "sf1")
@@ -2084,12 +2119,14 @@ def build_study_report(
     plddt_root = study_root_path.parent / "plddt_sf1_replay_m00_tau1.0"
     if plddt_dir is not None:
         plddt_path = Path(plddt_dir)
+    elif (plddt_root / "eval_valid").is_dir():
+        plddt_path = plddt_root / "eval_valid"
     elif (plddt_root / "eval_last").is_dir():
         plddt_path = plddt_root / "eval_last"
     elif plddt_root.is_dir():
         plddt_path = plddt_root
     else:
-        plddt_path = plddt_root / "eval_last"
+        plddt_path = plddt_root / "eval_valid"
     plddt_opt = plddt_path if plddt_path.is_dir() else None
     cases_path = (
         Path(cases_dir) if cases_dir is not None
@@ -2141,6 +2178,7 @@ def build_study_report(
         baselines_dir=baselines_path,
         diag=diag,
         split=split,
+        n_proteins=int(scope.N),
         meta=meta,
         length_extrap=length_extrap,
     )

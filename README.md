@@ -56,6 +56,17 @@ identity/layer/width; changing any of these cannot silently reuse an
 incompatible cache. Held-out evaluation splits (`valid` and `test`) share the
 monomer evaluation filters; `train` uses training filters.
 
+**Exact-sequence medoid deduplication** is applied automatically to held-out
+evaluation splits (`valid`, `test`) and is disabled for `train`. Records are
+grouped by exact amino-acid sequence: singletons are kept, pairs choose the
+lowest `missing_frac` (lexicographic `(protein_id, chain)` tie-break), and
+clusters of size >= 3 choose the geometric medoid minimising mean pairwise
+Kabsch Cα RMSD on the shared finite mask (ties within `1e-9` break by
+`missing_frac`, then lexicographic `(protein_id, chain)`). The canonical
+`valid` monomer cohort therefore resolves to `N = 134` unique sequences (the
+matched `ID` shift rung is also `id_size = 134`). Diagnostic callers that need
+every chain pass `deduplicate=False` (e.g. `evaluate --no-deduplicate`).
+
 ## Data provenance
 
 - The repository consumes an **external** ProteinFlow dataset
@@ -81,7 +92,10 @@ monomer evaluation filters; `train` uses training filters.
   `calibration` (disable with `--skip-analysis`). Calibration `--manifest` is
   optional for single-checkpoint/MC ensembles.
 - `plddt eval`/`plddt diagnostics` use `--head-dir`; diagnostics defaults
-  `--train-manifest` to `<head-dir>/train_manifest.json`.
+  `--train-manifest` to `<head-dir>/train_manifest.json`. `plddt eval` and
+  `plddt diagnostics` load the converged `best.pt` replay head by default and
+  write canonical `eval_valid` / `eval_single_model_k250` outputs (the legacy
+  `eval_last` / `last.pt` path is retired).
 - `cutoff`/`n-boot`/`m-ablation` are explicit where applicable. `study_report
   report` auto-discovers completed `sde_tau*` conditions when `--conditions`
   is omitted and resolves both `sde_tau1` and `sde_tau1.0` directory names.
@@ -111,16 +125,17 @@ python -m foldit.train_ensemble --config configs/sf2_mini_ens5.yaml \
 python -m foldit.evaluate --config configs/sf2_mini_ens5.yaml \
   --checkpoint runs/single/best.pt --num-samples 250 --steps 200 --out-dir runs/eval
 
-# Tau sweep, shift ladder, baselines, report
+# Tau sweep, shift ladder, baselines, report (valid is deduplicated, N=134)
 python -m foldit.study_analysis run --manifest runs/ensemble/manifest.json \
-  --study-root runs/tau_sweep_valid_k25 --split valid --num-samples 25
+  --study-root runs/tau_sweep_valid_k25 --split valid --num-samples 25 \
+  --max-proteins 134
 python -m foldit.shift_ladder run --manifest runs/ensemble/manifest.json \
   --out-dir runs/shift_ladder_k25_tau1.0 \
-  --valid-ref runs/tau_sweep_valid_k25/sde_tau1.0
+  --valid-ref runs/tau_sweep_valid_k25/sde_tau1.0 --id-size 134
 python -m foldit.compare_methods --deep-ensemble runs/tau_sweep_valid_k25/sde_tau1.0 \
   --single-model runs/baselines/single_model_k250 \
   --mc-dropout runs/baselines/mc_dropout_m10_k25 \
-  --plddt runs/plddt_sf1_replay_m00_tau1.0/eval_last \
+  --plddt runs/plddt_sf1_replay_m00_tau1.0/eval_valid \
   --out-dir runs/baselines --split valid
 python -m foldit.study_report report --study-root runs/tau_sweep_valid_k25 \
   --out-dir runs/study_report_valid

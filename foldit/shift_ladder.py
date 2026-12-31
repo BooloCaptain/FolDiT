@@ -6,10 +6,12 @@ Locked operating parameters (Step 1):
 
 Rungs
 -----
-1. ``ID`` (train subset, N=174, ground truth): exact-length-matched
+1. ``ID`` (train subset, N=134 unique sequences, ground truth):
+   exact-length-matched
    monomers sampled from ``parsed/train_meta.json`` with the existing
    ESM-C 600M train cache (zero embedding cost).
-2. ``Near-OOD`` (valid, N=174, ground truth): the completed
+2. ``Near-OOD`` (valid, N=134 unique sequences, ground truth): the
+   completed
    ``tau_sweep_valid_k25/sde_tau1.0`` run reused strictly read-only.
 3. ``De Novo`` (post-2023 experimental de novo monomers, target N=50,
    ground truth): RCSB PDB entries released >= 2023-01-03 with a
