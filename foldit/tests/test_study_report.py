@@ -534,12 +534,26 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "plddt_residue_mae": 0.12,
             "plddt_residue_ece": 0.11,
         }
+        meta: dict[str, object] = {}
+        if key == "deep_ensemble":
+            meta = {"M": 10, "K": 25, "n_samples": 250}
+        elif key == "single_model":
+            meta = {"M": 1, "K": 250, "n_samples": 250}
+        elif key == "mc_dropout":
+            meta = {
+                "M": 10, "K": 25, "n_samples": 250,
+                "tm_oracle": 0.76,
+                "source_dir": str(baselines_dir / "mc_dropout_m10_k25"),
+            }
+        elif key == "plddt_sf1_k25":
+            meta = {"M": 10, "K": 25, "n_samples": 25}
         methods[key] = {
             "key": key,
             "label": key,
             "short_label": key,
             "family": family,
             "n_draws": 25,
+            **meta,
             "summary": summary,
             "curves": {
                 "protein": _curve(0.25 + 0.02 * idx),
@@ -910,4 +924,84 @@ def test_study_report_cli_is_report_only() -> None:
     from foldit.study_report import main as report_main
 
     with pytest.raises(SystemExit):
-        report_main(["run", "--study-root", "x", "--out", "y"])
+        report_main(["run", "--study-root", "x", "--out-dir", "y"])
+
+
+def test_study_report_auto_discovers_four_taus_and_dynamic_labels(
+    tmp_path: Path,
+) -> None:
+    study_root = tmp_path / "tau_sweep_valid_k15"
+    for idx, (tau, name) in enumerate((
+        (0.01, "sde_tau0.01"),
+        (0.5, "sde_tau0.5"),
+        (1.0, "sde_tau1.0"),
+        (1.5, "sde_tau1.5"),
+    )):
+        _make_study_condition(
+            study_root, name, "sde", tau, seed=idx + 1, m=3, k=15)
+    shift_dir = tmp_path / "shift_ladder_k15_tau1.0"
+    _make_shift_fixture(shift_dir)
+    baselines_dir = tmp_path / "baselines_valid_k15_tau1.0"
+    _make_baselines_fixture(baselines_dir)
+    plddt_dir = tmp_path / "plddt_head_m00_tau1.0"
+    comparison_path = baselines_dir / "comparison_summary.json"
+    comparison = json.loads(comparison_path.read_text())
+    comparison["methods"]["deep_ensemble"].update({
+        "M": 3, "K": 15, "n_samples": 45,
+        "label": "Deep Ensemble (M=10×K=25)",
+    })
+    comparison["methods"]["single_model"].update({
+        "M": 1, "K": 45, "n_samples": 45,
+        "label": "Single-Model Spread (K=250)",
+    })
+    comparison["methods"]["mc_dropout"].update({
+        "M": 3, "K": 15, "n_samples": 45,
+        "tm_oracle": 0.747, "source_dir": str(baselines_dir / "mc_dropout_m3_k15"),
+        "label": "Locked-Mask MC Dropout (M=10×K=25)",
+    })
+    comparison["methods"]["plddt_sf1_k25"].update({
+        "M": 3, "K": 15, "n_samples": 25,
+    })
+    comparison["plddt"] = {"summary": {"M": 3, "K": 15}}
+    comparison_path.write_text(json.dumps(comparison))
+    out = tmp_path / "report_k15"
+    outputs = build_study_report(
+        study_root=study_root,
+        out_dir=out,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+    )
+    text = outputs["report"].read_text(encoding="utf-8")
+    plain = re.sub(r"<[^>]+>", " ", text)
+    assert "M=3×K=15" in plain
+    assert "Single-Model Spread (K=45)" in plain
+    assert "Locked-Mask MC Dropout (M=3×K=15)" in plain
+    assert "pLDDT SF1 (K=15 mean)" in plain
+    assert "M=10×K=25" not in plain
+    assert "K=250" not in plain
+    assert "Oracle-45" in plain
+    assert "0.704 (0.747)" in plain
+    summary = json.loads(outputs["summary_json"].read_text())
+    assert summary["study"]["conditions"] == [
+        "sde:0.01", "sde:0.5", "sde:1", "sde:1.5"]
+
+
+def test_mc_dropout_oracle_falls_back_to_source_csv(tmp_path: Path) -> None:
+    from foldit.study_report import _mc_dropout_oracle
+
+    mc_dir = tmp_path / "mc_dropout_m3_k15"
+    mc_dir.mkdir()
+    with open(mc_dir / "ensemble_per_protein.csv", "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["tm_oracle", "id"])
+        writer.writeheader()
+        writer.writerow({"tm_oracle": "0.70", "id": "a"})
+        writer.writerow({"tm_oracle": "0.80", "id": "b"})
+    comparison = {
+        "methods": {"mc_dropout": {"summary": {}}},
+        "source_dirs": {"mc_dropout": str(mc_dir)},
+    }
+    assert abs(_mc_dropout_oracle(comparison, None) - 0.75) < 1e-9
+    comparison["methods"]["mc_dropout"]["tm_oracle"] = 0.71
+    assert abs(_mc_dropout_oracle(comparison, None) - 0.71) < 1e-9

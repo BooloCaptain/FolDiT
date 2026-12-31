@@ -19,7 +19,6 @@ from typing import Any
 
 import numpy as np
 
-from .ensemble import read_manifest_members
 from .metrics import (
     PI95_Z,
     aligned_residue_errors,
@@ -34,7 +33,12 @@ from .metrics import (
     risk_coverage_curve,
     spearman,
 )
-from .schema import load_samples_archive, off_diagonal_upper_mean, read_summary_json
+from .schema import (
+    load_samples_archive,
+    off_diagonal_upper_mean,
+    read_manifest_members,
+    read_summary_json,
+)
 from .uncertainty import decompose_uncertainty
 from .utils import compact_curve as _compact_curve
 from .utils import discover_archives as _discover_archives
@@ -265,7 +269,7 @@ def _aggregate_model_entries(
     return out
 
 
-def _make_subsets(
+def make_subsets(
     M: int, sizes: Sequence[int], repeats: int, seed: int
 ) -> dict[int, list[tuple[int, ...]]]:
     rng = np.random.default_rng(int(seed))
@@ -595,7 +599,7 @@ def run_calibration(
     K = int(reference["coords"].shape[1])
     n = len(reference["ids"])
     sizes = sorted({int(size) for size in m_ablation if 2 <= int(size) <= M})
-    subsets = _make_subsets(M, sizes, m_repeats, seed)
+    subsets = make_subsets(M, sizes, m_repeats, seed)
     ablation_keys = [
         (m_s, r)
         for m_s in sorted(subsets)
@@ -1505,7 +1509,9 @@ def main() -> None:
         help="directory containing model_XX/samples.npz")
     parser.add_argument("--archives", nargs="+", type=Path, default=None)
     parser.add_argument("--manifest", type=Path, default=None)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--out-dir", type=Path, required=True,
+        help="calibration output directory")
     parser.add_argument("--estimator", default="unbiased",
                         choices=["unbiased", "plugin"])
     parser.add_argument("--cutoff", type=float, default=15.0)
@@ -1530,7 +1536,7 @@ def main() -> None:
             parser.error(f"Could not read manifest metadata: {exc}")
     run_calibration(
         archives,
-        args.out,
+        args.out_dir,
         cutoff=args.cutoff,
         estimator=args.estimator,
         m_ablation=args.m_ablation,

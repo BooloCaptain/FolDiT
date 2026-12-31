@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -301,3 +302,42 @@ def test_build_protein_case_writes_standalone_html(tmp_path: Path) -> None:
     assert "Within-Chain ρ (vs. NMR var)" not in text
     assert "— / —" not in text
     assert "—%" not in text
+
+
+def test_build_protein_case_upserts_manifest(tmp_path: Path) -> None:
+    paths = _make_case_data(tmp_path)
+    out_path = tmp_path / "cases" / "3g2b-1.html"
+    manifest = tmp_path / "cases" / "manifest.json"
+    build_protein_case(
+        "3g2b-1",
+        out_path=out_path,
+        deep_ensemble=paths["deep_ensemble"],
+        single_model=paths["single_model"],
+        mc_dropout=paths["mc_dropout"],
+        plddt=paths["plddt"],
+        split="valid",
+        title="3g2b-1 case",
+        description="all four methods",
+        manifest=manifest,
+    )
+    payload = json.loads(manifest.read_text())
+    assert payload["format"] == "foldit-cases-v1"
+    assert payload["cases"] == [{
+        "label": "3g2b-1 case",
+        "href": "3g2b-1.html",
+        "description": "all four methods",
+        "protein": "3g2b-1",
+    }]
+    build_protein_case(
+        "3g2b-1",
+        out_path=out_path,
+        deep_ensemble=paths["deep_ensemble"],
+        split="valid",
+        title="Updated label",
+        description="updated description",
+        manifest=manifest,
+    )
+    payload = json.loads(manifest.read_text())
+    assert len(payload["cases"]) == 1
+    assert payload["cases"][0]["label"] == "Updated label"
+    assert payload["cases"][0]["description"] == "updated description"

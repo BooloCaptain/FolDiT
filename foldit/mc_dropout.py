@@ -23,6 +23,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -395,9 +398,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--M", type=int, default=10)
-    parser.add_argument("--K", type=int, default=25)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--num-members", type=int, default=10)
+    parser.add_argument("--num-samples", type=int, default=25)
     parser.add_argument("--split", default="valid")
     parser.add_argument("--sampler", default="sde")
     parser.add_argument("--tau", type=float, default=1.0)
@@ -409,6 +412,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-proteins", type=int, default=None,
         help="protein cap (default: 174 on valid, all others on other splits)")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument(
+        "--skip-analysis", action="store_true",
+        help="skip ensemble --report-only and calibration post-processing")
     return parser
 
 
@@ -418,12 +424,39 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(
         list(argv) if argv is not None else None)
     cfg = load_config(args.config)
-    run_mc_dropout_eval(
-        cfg, args.checkpoint, args.out, M=args.M, K=args.K,
+    archives = run_mc_dropout_eval(
+        cfg, args.checkpoint, args.out_dir,
+        M=args.num_members, K=args.num_samples,
         split=args.split, sampler=args.sampler, tau=args.tau, eta=args.eta,
         steps=args.steps, seed=args.seed,
         base_mask_seed=args.base_mask_seed, max_proteins=args.max_proteins,
         batch_size=args.batch_size)
+    if args.skip_analysis:
+        return
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    cutoff = str(float(cfg.flow.lddt_cutoff))
+    subprocess.run(
+        [
+            sys.executable, "-m", "foldit.ensemble",
+            "--archives", *[str(path) for path in archives],
+            "--out-dir", str(args.out_dir),
+            "--cutoff", cutoff,
+            "--split", str(args.split),
+            "--report-only",
+        ],
+        check=True, cwd=str(repo_root), env=env)
+    subprocess.run(
+        [
+            sys.executable, "-m", "foldit.calibration",
+            "--ensemble-dir", str(args.out_dir),
+            "--out-dir", str(Path(args.out_dir) / "calibration_report"),
+            "--estimator", "unbiased",
+            "--cutoff", cutoff,
+            "--seed", str(int(args.seed)),
+        ],
+        check=True, cwd=str(repo_root), env=env)
 
 
 if __name__ == "__main__":

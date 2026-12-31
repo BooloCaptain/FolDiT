@@ -1,11 +1,11 @@
 """Reusable four-way UQ baseline comparison engine.
 
-Consumes the completed ``valid`` split (``tau = 1.0``) artifacts:
+Consumes completed evaluation archives for the requested split and tau:
 
-* Deep Ensemble ``M=10 x K=25`` archives (read-only reference)
-* Matched-budget Single-Model Spread ``model_00`` ``K=250`` archive
-* Locked-Mask MC Dropout ``M=10 x K=25`` archives
-* Frozen-Trunk pLDDT ``SF1`` head (K=1 and K=25 mean) outputs
+* Deep Ensemble ``M x K`` distance archives (read-only reference)
+* Matched-budget Single-Model Spread ``K`` archive
+* Locked-Mask MC Dropout ``M x K`` archives
+* Frozen-Trunk pLDDT ``SF1`` head outputs
 
 Computes standardized per-method metrics, selective-prediction / ROC curves,
 and paired protein-level bootstrap differences, writing
@@ -86,6 +86,9 @@ class MethodEval:
     local_nll_protein: np.ndarray | None = None
     calibration: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    M: int | None = None
+    K: int | None = None
+    n_samples: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +347,9 @@ def load_distance_method(
         local_nll_protein=local_nll_protein,
         calibration=None,
         extra={"arrays": extra_arrays},
+        M=int(M),
+        K=int(K),
+        n_samples=int(total_draws),
     )
 
 
@@ -394,12 +400,14 @@ def load_plddt_methods(
             summary_doc = json.load(fh)
     out: dict[str, MethodEval] = {}
     head = "sf1"
+    plddt_m = int(summary_doc.get("M") or 0) or None
+    plddt_k = int(summary_doc.get("K") or 0) or 25
     specs = (
         ("k1", "plddt_sf1_k1",
          "Frozen-Trunk pLDDT SF1 (K=1)", "pLDDT SF1 K=1", 1),
         ("k25", "plddt_sf1_k25",
-         "Frozen-Trunk pLDDT SF1 (K=25 mean)",
-         "pLDDT SF1 K=25", 25),
+         f"Frozen-Trunk pLDDT SF1 (K={plddt_k} mean)",
+         f"pLDDT SF1 K={plddt_k}", 25),
     )
     for variant, key, label, short_label, n_draws in specs:
         plddt_prot = np.asarray(
@@ -449,6 +457,9 @@ def load_plddt_methods(
             local_nll_protein=None,
             calibration=calibration,
             extra={"arrays": extra_arrays},
+            M=plddt_m,
+            K=(1 if variant == "k1" else plddt_k),
+            n_samples=int(n_draws),
         )
     return out
 
@@ -609,6 +620,12 @@ def summarize_method(method: MethodEval, *, seed: int = 42) -> dict[str, Any]:
             (np.asarray(method.protein_tm) < 0.50).sum()),
         "n_res_lddt60_pos": int((lddt_flat[keep] < 0.60).sum()),
     }
+    arrays = (method.extra or {}).get("arrays") or {}
+    oracle_arr = arrays.get("tm_oracle")
+    if isinstance(oracle_arr, np.ndarray):
+        oracle_finite = oracle_arr[np.isfinite(oracle_arr)]
+        if oracle_finite.size:
+            summary["tm_oracle"] = float(oracle_finite.mean())
     if method.nll_summary is not None:
         regions = method.nll_summary.get("regions") or {}
         for region in ("global", "local"):
@@ -865,9 +882,12 @@ def write_single_model_standardized(
         "created_at": _utcnow(),
         "n_draws": int(single.n_draws),
         "n_proteins": int(len(single.ids)),
+        "M": 1,
+        "K": int(single.K or single.n_draws),
+        "n_samples": int(single.n_samples or single.n_draws),
         "tm_mean": float(np.nanmean(single.protein_tm)),
         "tm_medoid": float(np.nanmean(single.protein_tm_selected)),
-        "tm_oracle_250": _mean_arr("tm_oracle"),
+        "tm_oracle": _mean_arr("tm_oracle"),
         "hard_lddt_ca_mean": float(
             np.nanmean(single.protein_hard_lddt)),
         "bond_len_err_angstrom": raw_summary.get(
@@ -983,20 +1003,27 @@ def compare_methods(
         raise ValueError("Single-model baseline expects one archive")
     if len(mc_paths) < 2:
         raise ValueError("MC Dropout needs multiple virtual member archives")
+    def _archive_draws(path: Path) -> int:
+        with np.load(path, allow_pickle=False) as data:
+            return int(np.asarray(data["coords"]).shape[1])
+
+    deep_m, deep_k = len(deep_paths), _archive_draws(deep_paths[0])
+    single_k = _archive_draws(single_paths[0])
+    mc_m, mc_k = len(mc_paths), _archive_draws(mc_paths[0])
     methods: dict[str, MethodEval] = {}
     methods["deep_ensemble"] = load_distance_method(
         deep_paths, key="deep_ensemble",
-        label="Deep Ensemble (M=10×K=25)",
+        label=f"Deep Ensemble (M={deep_m}×K={deep_k})",
         short_label="Deep Ensemble", cutoff=cutoff,
         thresholds=thresholds, var_floor=var_floor, seed=seed)
     methods["single_model"] = load_distance_method(
         single_paths, key="single_model",
-        label="Single-Model Spread (K=250)",
+        label=f"Single-Model Spread (K={single_k})",
         short_label="Single-Model Spread", cutoff=cutoff,
         thresholds=thresholds, var_floor=var_floor, seed=seed)
     methods["mc_dropout"] = load_distance_method(
         mc_paths, key="mc_dropout",
-        label="Locked-Mask MC Dropout (M=10×K=25)",
+        label=f"Locked-Mask MC Dropout (M={mc_m}×K={mc_k})",
         short_label="Locked-Mask MC Dropout", cutoff=cutoff,
         thresholds=thresholds, var_floor=var_floor, seed=seed)
     ref = methods["deep_ensemble"]
@@ -1031,19 +1058,33 @@ def compare_methods(
     if plddt_summary_path is not None and plddt_summary_path.is_file():
         with open(plddt_summary_path) as fh:
             plddt_summary = json.load(fh)
+    source_dirs = {
+        "deep_ensemble": str(deep_ensemble_dir),
+        "single_model": str(single_model_dir),
+        "mc_dropout": str(mc_dropout_dir),
+        "plddt": str(plddt_dir),
+    }
     method_entries: dict[str, Any] = {}
     for key in METHOD_KEYS:
         if key not in entries:
             continue
         method = methods[key]
         entry = dict(entries[key])
+        summary = entry.get("summary") if isinstance(
+            entry.get("summary"), Mapping) else {}
         entry.update({
             "key": key,
             "label": method.label,
             "short_label": method.short_label,
             "family": method.family,
             "n_draws": method.n_draws,
+            "M": method.M,
+            "K": method.K,
+            "n_samples": method.n_samples,
+            "source_dir": source_dirs.get(key),
         })
+        if summary.get("tm_oracle") is not None:
+            entry["tm_oracle"] = summary.get("tm_oracle")
         method_entries[key] = entry
     random_oracle = _random_oracle_curves(ref, seed=seed)
     summary_doc: dict[str, Any] = {
@@ -1060,12 +1101,7 @@ def compare_methods(
             "n_residues": int(
                 entries["deep_ensemble"]["summary"]["n_residues"]),
         },
-        "source_dirs": {
-            "deep_ensemble": str(deep_ensemble_dir),
-            "single_model": str(single_model_dir),
-            "mc_dropout": str(mc_dropout_dir),
-            "plddt": str(plddt_dir),
-        },
+        "source_dirs": source_dirs,
         "methods": method_entries,
         "random_oracle_curves": random_oracle,
         "paired_bootstrap": paired,
@@ -1098,7 +1134,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--single-model", type=Path, required=True)
     parser.add_argument("--mc-dropout", type=Path, required=True)
     parser.add_argument("--plddt", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--cutoff", type=float, default=15.0)
     parser.add_argument("--var-floor", type=float, default=1e-2)
     parser.add_argument("--n-boot", type=int, default=1000)
@@ -1113,7 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         list(argv) if argv is not None else None)
     compare_methods(
         args.deep_ensemble, args.single_model, args.mc_dropout, args.plddt,
-        args.out, cutoff=args.cutoff, var_floor=args.var_floor,
+        args.out_dir, cutoff=args.cutoff, var_floor=args.var_floor,
         n_boot=args.n_boot, seed=args.seed, tau=args.tau,
         split=args.split)
 

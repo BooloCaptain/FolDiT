@@ -92,6 +92,27 @@ class ConditionRef:
         return (self.sampler, round(float(self.tau), 6))
 
 
+def tau_dir_text(tau: float) -> str:
+    """Format a temperature for canonical condition directory names."""
+    value = float(tau)
+    return f"{value:.1f}" if value.is_integer() else f"{value:g}"
+
+
+def canonical_run_name(sampler: str, tau: float) -> str:
+    """Canonical directory basename for a ``(sampler, tau)`` condition."""
+    return f"{str(sampler).lower()}_tau{tau_dir_text(tau)}"
+
+
+def _candidate_run_names(ref: ConditionRef) -> list[str]:
+    names = [
+        ref.run_name,
+        canonical_run_name(ref.sampler, ref.tau),
+        f"{ref.sampler}_tau{float(ref.tau):g}",
+        f"{ref.sampler}_tau{float(ref.tau):.1f}",
+    ]
+    return list(dict.fromkeys(names))
+
+
 def parse_condition_ref(text: str) -> ConditionRef:
     """Parse ``sampler:tau`` or ``sampler_tauX`` into a ConditionRef."""
     raw = str(text).strip()
@@ -176,7 +197,7 @@ def _read_cal_rows(cal_dir: Path) -> list[dict[str, Any]]:
 
 def _infer_sampler_tau(run_dir: Path) -> tuple[str, float]:
     name = run_dir.name.lower()
-    sampler = "sde"
+    sampler = "ode" if name.startswith("ode") else "sde"
     tau = 0.0
     if "tau" in name:
         tail = name.split("tau", 1)[1]
@@ -232,12 +253,32 @@ def resolve_condition_dir(
     key = ref.key()
     if key in available:
         return available[key]
-    if ref.run_name in {path.name for path in available.values()}:
-        return next(
-            path for path in available.values() if path.name == ref.run_name)
+    candidates = set(_candidate_run_names(ref))
+    for path in available.values():
+        if path.name in candidates:
+            return path
     raise FileNotFoundError(
         f"Missing completed condition directory for {ref.condition} "
-        f"under {ref.run_name!r}")
+        f"under one of {sorted(candidates)!r}")
+
+
+def discover_condition_specs(study_root: Path | str) -> list[str]:
+    """Auto-discover completed SDE condition specs sorted by temperature.
+
+    Condition labels use compact ``:g`` text (``sde:1``) to match the
+    canonical study-manifest schema, while directory lookup accepts both
+    legacy ``sde_tau1`` and canonical ``sde_tau1.0`` names.
+    """
+    available = discover_condition_dirs(Path(study_root))
+    refs = sorted(
+        (
+            ConditionRef("sde", f"{float(tau):g}", float(tau))
+            for (sampler, tau) in available
+            if sampler == "sde"
+        ),
+        key=lambda ref: ref.tau,
+    )
+    return [ref.condition for ref in refs]
 
 
 def load_condition(run_dir: Path) -> dict[str, Any]:
@@ -745,7 +786,7 @@ def execute_condition(
         "--manifest", str(manifest),
         "--num-samples", str(int(params.get("num_samples", 25))),
         "--seed", str(int(params.get("seed", 42))),
-        "--out", str(run_dir),
+        "--out-dir", str(run_dir),
         "--sampler", sampler,
         "--tau", str(tau),
     ]
@@ -757,12 +798,12 @@ def execute_condition(
         ens_cmd.extend(["--split", str(split)])
     steps = params.get("steps")
     if steps is not None:
-        ens_cmd.extend(["--sample-steps", str(int(steps))])
+        ens_cmd.extend(["--steps", str(int(steps))])
     subprocess.run(ens_cmd, check=True, cwd=str(repo_root), env=env)
     cal_cmd = [
         sys.executable, "-m", "foldit.calibration",
         "--ensemble-dir", str(run_dir),
-        "--out", str(run_dir / "calibration_report"),
+        "--out-dir", str(run_dir / "calibration_report"),
         "--estimator", "unbiased",
         "--cutoff", str(float(params.get("cutoff", 15.0))),
         "--n-boot", str(int(params.get("n_boot", 500))),
@@ -833,8 +874,14 @@ def run_study_conditions(
             {"sampler": ref.sampler, "tau": ref.tau}),
     )
     records: list[dict[str, Any]] = []
+    available = discover_condition_dirs(study_root)
     for ref in refs:
-        run_dir = study_root / ref.run_name
+        existing = available.get(ref.key())
+        run_dir = (
+            existing
+            if existing is not None
+            else study_root / canonical_run_name(ref.sampler, ref.tau)
+        )
         ready = condition_is_ready(
             run_dir, ref, M=n_members, K=num_samples, N=max_proteins,
             steps=steps, split=split)

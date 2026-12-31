@@ -25,6 +25,8 @@ COMPUTE_MODULES = (
     "foldit.calibration",
     "foldit.mc_dropout",
     "foldit.plddt",
+    "foldit.plddt_diagnostics",
+    "foldit.shift_cohorts",
     "foldit.shift_ladder",
     "foldit.compare_methods",
     "foldit.study_analysis",

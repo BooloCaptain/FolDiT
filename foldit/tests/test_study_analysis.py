@@ -12,7 +12,9 @@ import pytest
 from foldit import study_analysis as sa
 from foldit.schema import off_diagonal_upper_mean
 from foldit.study_analysis import (
+    canonical_run_name,
     condition_is_ready,
+    discover_condition_specs,
     discover_condition_dirs,
     load_condition,
     parse_condition_ref,
@@ -484,3 +486,47 @@ def test_study_analysis_run_cli_forwards_taus(
     assert seen["max_proteins"] == 12
     assert seen["manifest"] == manifest
     assert seen["study_root"] == study_root
+
+
+def test_canonical_run_name_and_legacy_condition_resolution(
+    tmp_path: Path,
+) -> None:
+    assert canonical_run_name("sde", 1.0) == "sde_tau1.0"
+    assert canonical_run_name("sde", 0.01) == "sde_tau0.01"
+    root = tmp_path / "sweep"
+    legacy = _write_run_condition(
+        root, "sde_tau1", "sde", 1.0, split="valid")
+    available = discover_condition_dirs(root)
+    for spec in ("sde:1", "sde:1.0"):
+        resolved = resolve_condition_dir(
+            available, parse_condition_ref(spec))
+        assert resolved == legacy
+    assert discover_condition_specs(root) == ["sde:1"]
+
+
+def test_run_study_conditions_writes_canonical_tau_directory(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "study"
+    manifest = _make_manifest(root, n_members=2)
+    calls: list[str] = []
+
+    def stub(_manifest, run_dir, sampler, tau, _params):
+        name = Path(run_dir).name
+        calls.append(name)
+        _write_run_condition(
+            root, name, sampler, tau, split="valid")
+
+    run_study_conditions(
+        manifest=manifest,
+        study_root=root,
+        out_dir=tmp_path / "out",
+        conditions=["sde:1.0"],
+        num_samples=2,
+        max_proteins=2,
+        steps=10,
+        split="valid",
+        execute=stub,
+    )
+    assert calls == ["sde_tau1.0"]
+    assert (root / "sde_tau1.0").is_dir()

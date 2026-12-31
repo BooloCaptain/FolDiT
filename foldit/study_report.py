@@ -38,8 +38,8 @@ from .study_analysis import (
     NLL_ENSEMBLE,
     NLL_HOMOSCEDASTIC,
     NLL_SINGLE,
-    STUDY_CONDITIONS,
     ConditionAnalysis,
+    discover_condition_specs,
     load_study_conditions,
     parse_condition_ref,
 )
@@ -59,17 +59,14 @@ _RUNG_LABELS = {
     "denovo": "Post-2023 De Novo",
     "shuffled": "Shuffled",
 }
-_BASELINE_ROWS: tuple[tuple[str, str], ...] = (
-    ("deep_ensemble", "Deep Ensemble (M=10×K=25)"),
-    ("single_model", "Single-Model Spread (K=250)"),
-    ("mc_dropout", "Locked-Mask MC Dropout (M=10×K=25)"),
-    ("plddt_sf1_k25", "pLDDT SF1 (K=25 mean)"),
+_BASELINE_KEYS: tuple[str, ...] = (
+    "deep_ensemble", "single_model", "mc_dropout", "plddt_sf1_k25",
 )
-_RISK_METHODS: tuple[tuple[str, str, str], ...] = (
-    ("deep_ensemble", "Deep Ensemble", "#2b6cb0"),
-    ("single_model", "Single-Model K=250", "#c0392b"),
-    ("mc_dropout", "MC Dropout", "#dd6b20"),
-    ("plddt_sf1_k25", "pLDDT SF1 (K=25)", "#805ad5"),
+_RISK_METHODS: tuple[tuple[str, str], ...] = (
+    ("deep_ensemble", "#2b6cb0"),
+    ("single_model", "#c0392b"),
+    ("mc_dropout", "#dd6b20"),
+    ("plddt_sf1_k25", "#805ad5"),
 )
 
 
@@ -156,16 +153,23 @@ def _find_optional_dir(
     explicit: Path | str | None,
     study_root: Path,
     default_name: str,
+    sibling_glob: str | None = None,
 ) -> Path:
     if explicit is not None:
         path = Path(explicit)
         if not path.is_dir():
             raise FileNotFoundError(f"Missing directory: {path}")
         return path
-    path = study_root.parent / default_name
-    if not path.is_dir():
-        raise FileNotFoundError(f"Missing directory: {path}")
-    return path
+    parent = study_root.parent
+    path = parent / default_name
+    if path.is_dir():
+        return path
+    if sibling_glob:
+        matches = sorted(
+            item for item in parent.glob(sibling_glob) if item.is_dir())
+        if matches:
+            return matches[0]
+    raise FileNotFoundError(f"Missing directory: {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +265,14 @@ def _build_section_one(
     baselines_dir: Path,
     diag: Mapping[str, Any] | None,
     split: str,
+    meta: Mapping[str, Any] | None = None,
 ) -> str:
+    info = meta or {
+        "deep_k": 25, "single_k": 250, "oracle_draws": 250,
+    }
+    deep_k = int(info.get("deep_k") or 25)
+    single_k = int(info.get("single_k") or 250)
+    oracle_draws = int(info.get("oracle_draws") or single_k)
     id_model = _model00_summary(shift_dir / "id_train_174")
     sm_std = read_json(
         baselines_dir / "single_model_standardized_metrics.json")
@@ -320,25 +331,27 @@ def _build_section_one(
         rows,
         note=(
             "ID fidelity is computed strictly from "
-            "id_train_174/model_00 (K = 25); Near-OOD fidelity and "
-            "reranking use the matched single-model K = 250 evaluation. "
-            "Clash excess (< 0.003 Å/res across both splits) is omitted "
-            "from the table rows. ID held-out pLDDT SF1 calibration "
-            f"(n = {n_held_text}; {n_disjoint_text}/{n_total_text} "
-            f"disjoint ID chains, {n_train_text} of {n_total_text} "
-            "ID proteins in pLDDT-train): "
+            f"id_train_174/model_00 (K = {deep_k}); Near-OOD fidelity and "
+            f"reranking use the matched single-model K = {single_k} "
+            "evaluation. Clash excess (< 0.003 Å/res across both splits) "
+            "is omitted from the table rows. ID held-out pLDDT SF1 "
+            f"calibration (n = {n_held_text}; {n_disjoint_text}/"
+            f"{n_total_text} disjoint ID chains, {n_train_text} of "
+            f"{n_total_text} ID proteins in pLDDT-train): "
             f"ECE {fmt(id_disjoint.get('ece10_residue'), 3)}, "
             f"bias {signed(id_disjoint.get('signed_bias_residue'), 3)}. "
-            f"Post-hoc pLDDT reranking on {split} (K = 250): SF1 "
+            f"Post-hoc pLDDT reranking on {split} (K = {single_k}): SF1 "
             f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs. Medoid "
-            f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs. Oracle-250 "
+            f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs. "
+            f"Oracle-{oracle_draws} "
             f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)}."),
     )
     rerank_line = (
         "In-distribution pLDDT is well calibrated, while "
         f"post-hoc reranking on {split} remains a bottleneck (pLDDT-reranked "
         f"{fmt(rerank_sf1.get('tm_reranked'), 3)} vs Medoid "
-        f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs Oracle-250 "
+        f"{fmt(rerank_sf1.get('tm_medoid'), 3)} vs "
+        f"Oracle-{oracle_draws} "
         f"{fmt(rerank_sf1.get('tm_oracle_250'), 3)})."
     )
     bullets = render_callout(
@@ -398,10 +411,12 @@ def _sde_composite_figure(
             "1c · Local NLL & 95% PI coverage",
         ),
     )
+    oracle_draws = int(analyses[0].M) * int(analyses[0].K)
     quality_specs = (
         ("tm_mean", "TM Mean", "#2b6cb0", "solid", "circle"),
         ("tm_ens_medoid", "Ens-Medoid", "#27ae60", "solid", "square"),
-        ("tm_oracle", "Oracle-250", "#8e44ad", "solid", "diamond"),
+        ("tm_oracle", f"Oracle-{oracle_draws}", "#8e44ad", "solid",
+         "diamond"),
         ("lddt_ca_hard_mean", "Hard lDDT-Cα", "#e67e22", "solid",
          "circle"),
     )
@@ -964,6 +979,151 @@ def _baseline_calibration_cell(
     return fmt(nll, 3)
 
 
+def _meta_int(*sources: Mapping[str, Any], key: str) -> int | None:
+    for source in sources:
+        value = source.get(key)
+        if value is None:
+            continue
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0:
+            return parsed
+    return None
+
+
+def _benchmark_meta(
+    comparison: Mapping[str, Any],
+    *,
+    scope_m: int,
+    scope_k: int,
+    sm_std: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Derive draw budgets from stored summary metadata (with fallbacks)."""
+    deep_entry = get_path(comparison, "methods", "deep_ensemble") or {}
+    deep_sum = _baseline_summary(comparison, "deep_ensemble")
+    single_entry = get_path(comparison, "methods", "single_model") or {}
+    single_sum = _baseline_summary(comparison, "single_model")
+    mc_entry = get_path(comparison, "methods", "mc_dropout") or {}
+    mc_sum = _baseline_summary(comparison, "mc_dropout")
+    plddt_sum = get_path(comparison, "plddt", "summary") or {}
+    plddt_entry = get_path(comparison, "methods", "plddt_sf1_k25") or {}
+    plddt_s = _baseline_summary(comparison, "plddt_sf1_k25")
+    deep_m = (
+        _meta_int(deep_entry, deep_sum, key="M")
+        or int(scope_m or 0) or None
+    )
+    deep_k = (
+        _meta_int(deep_entry, deep_sum, key="K")
+        or int(scope_k or 0) or None
+    )
+    if deep_m and not deep_k:
+        n_draws = _meta_int(deep_entry, deep_sum, key="n_draws")
+        if n_draws:
+            deep_k = max(1, n_draws // deep_m)
+    if not deep_m:
+        deep_m = 1
+    single_k = (
+        _meta_int(single_entry, single_sum, key="K")
+        or _meta_int(single_entry, single_sum, key="n_samples")
+        or _meta_int(single_entry, single_sum, key="n_draws")
+        or int(sm_std.get("K") or sm_std.get("n_draws") or 0)
+        or None
+    )
+    mc_m = (
+        _meta_int(mc_entry, mc_sum, key="M")
+        or int(scope_m or 0) or None
+    )
+    mc_k = (
+        _meta_int(mc_entry, mc_sum, key="K")
+        or int(scope_k or 0) or None
+    )
+    if mc_m and not mc_k:
+        n_draws = _meta_int(mc_entry, mc_sum, key="n_draws")
+        if n_draws:
+            mc_k = max(1, n_draws // mc_m)
+    plddt_k = (
+        _meta_int(plddt_sum, plddt_entry, plddt_s, key="K")
+        or _meta_int(plddt_entry, plddt_s, key="n_draws")
+        or 25
+    )
+    plddt_m = (
+        _meta_int(plddt_sum, plddt_entry, plddt_s, key="M")
+        or int(scope_m or 0) or None
+    )
+    deep_k = deep_k or 1
+    single_k = single_k or 1
+    mc_m = mc_m or 1
+    mc_k = mc_k or 1
+    oracle_draws = int(deep_m) * int(deep_k)
+    return {
+        "deep_m": int(deep_m), "deep_k": int(deep_k),
+        "single_k": int(single_k),
+        "mc_m": int(mc_m), "mc_k": int(mc_k),
+        "plddt_m": plddt_m, "plddt_k": int(plddt_k),
+        "oracle_draws": oracle_draws,
+        "labels": {
+            "deep_ensemble": (
+                f"Deep Ensemble (M={int(deep_m)}×K={int(deep_k)})"),
+            "single_model": f"Single-Model Spread (K={int(single_k)})",
+            "mc_dropout": (
+                f"Locked-Mask MC Dropout (M={int(mc_m)}×K={int(mc_k)})"),
+            "plddt_sf1_k25": f"pLDDT SF1 (K={int(plddt_k)} mean)",
+        },
+        "risk_labels": {
+            "deep_ensemble": "Deep Ensemble",
+            "single_model": f"Single-Model K={int(single_k)}",
+            "mc_dropout": "MC Dropout",
+            "plddt_sf1_k25": f"pLDDT SF1 (K={int(plddt_k)})",
+        },
+    }
+
+
+def _mc_dropout_oracle(
+    comparison: Mapping[str, Any],
+    baselines_dir: Path | None = None,
+) -> float:
+    """Read MC Dropout oracle TM from comparison summary, else source CSV."""
+    method = get_path(comparison, "methods", "mc_dropout") or {}
+    summary = _baseline_summary(comparison, "mc_dropout")
+    for value in (method.get("tm_oracle"), summary.get("tm_oracle")):
+        parsed = number(value)
+        if np.isfinite(parsed):
+            return parsed
+    paths: list[Path] = []
+    source = (
+        get_path(comparison, "source_dirs", "mc_dropout")
+        or (method.get("source_dir") if isinstance(method, Mapping) else None)
+    )
+    if source:
+        paths.append(Path(str(source)) / "ensemble_per_protein.csv")
+    if baselines_dir is not None:
+        paths.extend(sorted(
+            Path(baselines_dir).glob("mc_dropout_*/ensemble_per_protein.csv")
+        ))
+    for path in paths:
+        parsed = _oracle_from_csv(path)
+        if np.isfinite(parsed):
+            return parsed
+    return float("nan")
+
+
+def _single_model_oracle(
+    comparison: Mapping[str, Any], sm_std: Mapping[str, Any]
+) -> float:
+    for source in (
+        sm_std,
+        _baseline_summary(comparison, "single_model"),
+        get_path(comparison, "methods", "single_model") or {},
+    ):
+        for key in ("tm_oracle", "tm_oracle_250"):
+            parsed = number(source.get(key))
+            if np.isfinite(parsed):
+                return parsed
+    return float("nan")
+
+
 def _master_benchmark_table(
     comparison: Mapping[str, Any],
     *,
@@ -972,9 +1132,15 @@ def _master_benchmark_table(
     sm_std: Mapping[str, Any],
     split: str,
     n_proteins: int,
+    scope_m: int = 1,
+    scope_k: int = 1,
 ) -> str:
+    meta = _benchmark_meta(
+        comparison, scope_m=scope_m, scope_k=scope_k, sm_std=sm_std)
+    labels = meta["labels"]
+    oracle_draws = meta["oracle_draws"]
     rows: list[list[str]] = []
-    for key, label in _BASELINE_ROWS:
+    for key in _BASELINE_KEYS:
         entry = get_path(comparison, "methods", key)
         if not isinstance(entry, Mapping):
             continue
@@ -983,7 +1149,7 @@ def _master_benchmark_table(
         if key == "deep_ensemble":
             oracle = deep_oracle
         elif key == "single_model":
-            oracle = number(sm_std.get("tm_oracle_250"))
+            oracle = _single_model_oracle(comparison, sm_std)
         elif key == "mc_dropout":
             oracle = mc_oracle
         selected = fmt(s.get("tm_selected"), 3)
@@ -991,7 +1157,7 @@ def _master_benchmark_table(
             f"{selected} ({fmt(oracle, 3)})"
             if np.isfinite(oracle) else selected)
         rows.append([
-            label,
+            labels[key],
             tm_cell,
             fmt(s.get("across_protein_rho"), 3),
             fmt(s.get("pooled_residue_rho"), 3),
@@ -1028,14 +1194,14 @@ def _master_benchmark_table(
         f"Table 4 — Master UQ Benchmark ({split}, τ = 1.0, "
         f"N = {n_proteins})",
         [
-            "Method", "TM Selected (Oracle-250)", "Protein ρ",
+            "Method", f"TM Selected (Oracle-{oracle_draws})", "Protein ρ",
             "Pooled Res ρ", "Retained TM @ 80%", "AUROC (TM < 0.5)",
             "Calibration",
         ],
         rows,
         note=(
             "TM Selected is the ensemble/medoid or pLDDT-selected draw; "
-            "Oracle-250 appears in parentheses where available. "
+            f"Oracle-{oracle_draws} appears in parentheses where available. "
             "Calibration column: distance-UQ rows show Local Gaussian NLL "
             "[95% PI coverage]; pLDDT rows show 10-bin residue ECE. "
             "pLDDT SF1 (K=1) single-shot: Protein ρ "
@@ -1054,13 +1220,16 @@ def _master_benchmark_table(
 def _baseline_callout_bullets(
     comparison: Mapping[str, Any],
     diag: Mapping[str, Any] | None,
+    *,
+    single_k: int = 250,
+    plddt_k: int = 25,
 ) -> list[str]:
     paired = comparison.get("paired_bootstrap") or {}
     parts: list[str] = []
     for key, label in (
         ("deep_vs_single_model", "Single-Model"),
         ("deep_vs_mc_dropout", "MC Dropout"),
-        ("deep_vs_plddt_sf1_k25", "pLDDT SF1 K=25"),
+        ("deep_vs_plddt_sf1_k25", f"pLDDT SF1 K={plddt_k}"),
     ):
         item = (paired.get(key) or {}).get("metrics") or {}
         rho = item.get("across_protein_rho") or {}
@@ -1082,17 +1251,17 @@ def _baseline_callout_bullets(
             rerank, head, setting, "rho_tm", "mean"))
 
     bullet_b = (
-        "Same-model K=250 vs cross-member reranking rules out latent "
-        "mismatch: within-protein ρ(TM) "
+        f"Same-model K={single_k} vs cross-member reranking rules out "
+        "latent mismatch: within-protein ρ(TM) "
         f"{fmt(_rho('sf1', 'single_model_k250'), 3)} (SF1 own draws) vs "
         f"{fmt(_rho('sf1', 'deep_ensemble_250'), 3)} cross-member."
     )
     single_rerank = get_path(
         diag, "reranking", "single_model_reranking", "sf1") or {}
     bullet_c = (
-        "Single-Model K=250 pLDDT SF1 reranking: TM "
+        f"Single-Model K={single_k} pLDDT SF1 reranking: TM "
         f"{fmt(single_rerank.get('tm_reranked'), 3)} vs medoid "
-        f"{fmt(single_rerank.get('tm_medoid'), 3)} vs oracle-250 "
+        f"{fmt(single_rerank.get('tm_medoid'), 3)} vs oracle-{single_k} "
         f"{fmt(single_rerank.get('tm_oracle_250'), 3)}."
     )
     return [bullet_a, bullet_b, bullet_c]
@@ -1101,6 +1270,8 @@ def _baseline_callout_bullets(
 def _baseline_utility_figure(
     comparison: Mapping[str, Any],
     reliability: Sequence[Mapping[str, Any]],
+    *,
+    risk_labels: Mapping[str, str] | None = None,
 ) -> Any:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
@@ -1112,7 +1283,9 @@ def _baseline_utility_figure(
             "3b · pLDDT SF1 reliability across shift regimes",
         ),
     )
-    for key, label, color in _RISK_METHODS:
+    labels = risk_labels or {}
+    for key, color in _RISK_METHODS:
+        label = labels.get(key, key)
         curves = get_path(
             comparison, "methods", key, "curves", "protein")
         cov, risk = _pair_curve(curves)
@@ -1233,7 +1406,11 @@ def _build_section_four(
     sm_std: Mapping[str, Any],
     split: str,
     n_proteins: int,
+    scope_m: int = 1,
+    scope_k: int = 1,
 ) -> str:
+    meta = _benchmark_meta(
+        comparison, scope_m=scope_m, scope_k=scope_k, sm_std=sm_std)
     table = _master_benchmark_table(
         comparison,
         deep_oracle=deep_oracle,
@@ -1241,12 +1418,21 @@ def _build_section_four(
         sm_std=sm_std,
         split=split,
         n_proteins=n_proteins,
+        scope_m=scope_m,
+        scope_k=scope_k,
     )
     callout = render_callout(
         "Baselines — key statistical checks",
-        _baseline_callout_bullets(comparison, diag),
+        _baseline_callout_bullets(
+            comparison, diag,
+            single_k=int(meta["single_k"]),
+            plddt_k=int(meta["plddt_k"]),
+        ),
     )
-    figure = _baseline_utility_figure(comparison, reliability)
+    figure = _baseline_utility_figure(
+        comparison, reliability,
+        risk_labels=meta["risk_labels"],
+    )
     return render_section(
         "uq-baselines",
         f"4 · UQ Baselines Benchmark & Shift Overconfidence ({split}, "
@@ -1742,7 +1928,7 @@ def build_study_report(
     *,
     study_root: Path | str,
     out_dir: Path | str,
-    conditions: Sequence[str] = STUDY_CONDITIONS,
+    conditions: Sequence[str] | None = None,
     locked_tau: float = LOCKED_TAU,
     shift_dir: Path | str | None = None,
     baselines_dir: Path | str | None = None,
@@ -1755,19 +1941,30 @@ def build_study_report(
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     shift_path = _find_optional_dir(
-        shift_dir, study_root_path, "shift_ladder_k25_tau1.0")
+        shift_dir, study_root_path, "shift_ladder_k25_tau1.0",
+        sibling_glob="shift_ladder_*_tau1.0")
     baselines_path = _find_optional_dir(
-        baselines_dir, study_root_path, "baselines_valid_k25_tau1.0")
-    plddt_path = (
-        Path(plddt_dir) if plddt_dir is not None
-        else study_root_path.parent / "plddt_sf1_replay_m00_tau1.0"
-        / "eval_last"
-    )
+        baselines_dir, study_root_path, "baselines_valid_k25_tau1.0",
+        sibling_glob="baselines_valid_*")
+    plddt_root = study_root_path.parent / "plddt_sf1_replay_m00_tau1.0"
+    if plddt_dir is not None:
+        plddt_path = Path(plddt_dir)
+    elif (plddt_root / "eval_last").is_dir():
+        plddt_path = plddt_root / "eval_last"
+    elif plddt_root.is_dir():
+        plddt_path = plddt_root
+    else:
+        plddt_path = plddt_root / "eval_last"
     plddt_opt = plddt_path if plddt_path.is_dir() else None
     cases_path = (
         Path(cases_dir) if cases_dir is not None
         else out_dir_path / "cases"
     )
+    if conditions is None:
+        conditions = discover_condition_specs(study_root_path)
+    if not conditions:
+        raise ValueError(
+            f"No completed SDE condition directories under {study_root_path}")
     refs = _parse_refs(conditions)
     analyses = load_study_conditions(study_root_path, refs)
     if not analyses:
@@ -1794,15 +1991,20 @@ def build_study_report(
         split=split,
     )
     deep_oracle = number(lock.quality.get("tm_oracle"))
-    mc_oracle = _oracle_from_csv(
-        baselines_path / "mc_dropout_m10_k25"
-        / "ensemble_per_protein.csv")
+    if not np.isfinite(deep_oracle):
+        deep_oracle = number(_baseline_summary(
+            comparison, "deep_ensemble").get("tm_oracle"))
+    mc_oracle = _mc_dropout_oracle(comparison, baselines_path)
 
+    meta = _benchmark_meta(
+        comparison, scope_m=int(scope.M), scope_k=int(scope.K),
+        sm_std=sm_std)
     section_one = _build_section_one(
         shift_dir=shift_path,
         baselines_dir=baselines_path,
         diag=diag,
         split=split,
+        meta=meta,
     )
     section_two = _build_section_two(analyses, locked_tau, split)
     section_three = _build_section_three(shift_summary, diag, split)
@@ -1810,6 +2012,7 @@ def build_study_report(
         comparison, diag, reliability,
         deep_oracle=deep_oracle, mc_oracle=mc_oracle, sm_std=sm_std,
         split=split, n_proteins=int(scope.N),
+        scope_m=int(scope.M), scope_k=int(scope.K),
     )
     section_five = _build_section_five(
         sumo_doc=sumo_doc,
@@ -1914,9 +2117,10 @@ def build_study_report(
 
 def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--study-root", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument(
-        "--conditions", nargs="+", default=list(STUDY_CONDITIONS))
+        "--conditions", nargs="+", default=None,
+        help="explicit SDE condition specs (default: auto-discover)")
     parser.add_argument("--locked-tau", type=float, default=LOCKED_TAU)
     parser.add_argument("--shift-dir", type=Path, default=None)
     parser.add_argument("--baselines-dir", type=Path, default=None)
@@ -1943,7 +2147,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error(f"Unknown command: {args.command}")
     outputs = build_study_report(
         study_root=args.study_root,
-        out_dir=args.out,
+        out_dir=args.out_dir,
         conditions=args.conditions,
         locked_tau=args.locked_tau,
         shift_dir=args.shift_dir,

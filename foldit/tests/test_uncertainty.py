@@ -237,7 +237,7 @@ def test_run_checkpoints_restores_rng_states(tmp_path, monkeypatch) -> None:
     args = argparse.Namespace(
         config=None,
         checkpoints=[tmp_path / "a.pt", tmp_path / "b.pt"],
-        out=tmp_path / "out",
+        out_dir=tmp_path / "out",
         seed=7,
         num_samples=2,
         max_proteins=1,

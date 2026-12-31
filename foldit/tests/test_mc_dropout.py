@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 
+from foldit import config as config_module
+from foldit import mc_dropout as mc
 from foldit.mc_dropout import (
     LockedMCDropoutContext,
+    _build_parser,
     audit_dropout,
     dropout_modules,
 )
@@ -120,3 +125,47 @@ def test_audit_covers_esm_and_block_dropouts() -> None:
                if item["p"] == 0.05) == expected
     assert isinstance(model.esm_drop, nn.Dropout)
     assert model.esm_drop.p == 0.1
+
+
+def test_mc_dropout_parser_uses_normalized_flags() -> None:
+    args = _build_parser().parse_args([
+        "--config", "cfg.yaml", "--checkpoint", "best.pt",
+        "--out-dir", "out", "--num-members", "3",
+        "--num-samples", "15", "--skip-analysis",
+    ])
+    assert args.out_dir == Path("out")
+    assert args.num_members == 3
+    assert args.num_samples == 15
+    assert args.skip_analysis is True
+
+
+def test_mc_dropout_cli_runs_analysis_unless_skipped(
+    tmp_path, monkeypatch
+) -> None:
+    cfg = make_cfg()
+    monkeypatch.setattr(config_module, "load_config", lambda _: cfg)
+    archives = [tmp_path / "out" / "model_00" / "samples.npz"]
+    monkeypatch.setattr(mc, "run_mc_dropout_eval", lambda *a, **k: archives)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        mc.subprocess, "run", lambda cmd, **kw: calls.append(list(cmd)))
+    out_dir = tmp_path / "out"
+    mc.main([
+        "--config", "cfg.yaml", "--checkpoint", "best.pt",
+        "--out-dir", str(out_dir), "--num-members", "3",
+        "--num-samples", "15", "--split", "valid",
+    ])
+    assert len(calls) == 2
+    ens_cmd, cal_cmd = calls
+    assert ens_cmd[:3] == [mc.sys.executable, "-m", "foldit.ensemble"]
+    assert "--report-only" in ens_cmd
+    assert "--out-dir" in ens_cmd
+    assert cal_cmd[:3] == [mc.sys.executable, "-m", "foldit.calibration"]
+    assert "--out-dir" in cal_cmd
+    assert "--manifest" not in cal_cmd
+    calls.clear()
+    mc.main([
+        "--config", "cfg.yaml", "--checkpoint", "best.pt",
+        "--out-dir", str(out_dir), "--skip-analysis",
+    ])
+    assert calls == []

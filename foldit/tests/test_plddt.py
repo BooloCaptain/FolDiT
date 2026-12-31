@@ -17,7 +17,6 @@ from foldit.cache import (
 from foldit.metrics import per_residue_lddt_hard
 from foldit.model import MiniSimpleFoldDiT
 from foldit.plddt import (
-    DIAG_RELIABILITY_ARRAYS,
     N_PLDDT_BINS,
     NDimRoPE,
     PlddtHeadSF1,
@@ -26,9 +25,8 @@ from foldit.plddt import (
     _StandardTransformerBlock,
     _apply_ndim_rope,
     _lr_for_step,
-    _rollout_batch_data,
     _resolve_plddt_archive_paths,
-    build_plddt_diagnostics,
+    _rollout_batch_data,
     calibration_stats,
     evaluate_rollout_set,
     expected_plddt,
@@ -39,6 +37,10 @@ from foldit.plddt import (
     select_best_history_row,
     select_replay_records,
     swiglu_hidden_dim,
+)
+from foldit.plddt_diagnostics import (
+    DIAG_RELIABILITY_ARRAYS,
+    build_plddt_diagnostics,
 )
 
 from conftest import esm_dim_for, make_cfg, write_sidecar

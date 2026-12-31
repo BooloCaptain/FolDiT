@@ -236,6 +236,22 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     sf1 = summary["methods"]["plddt_sf1_k25"]["summary"]
     assert np.isfinite(sf1["plddt_residue_ece"])
     assert np.isfinite(sf1["plddt_residue_mae"])
+    # Dynamic draw-budget metadata and MC Dropout oracle/source are stored.
+    deep_entry = summary["methods"]["deep_ensemble"]
+    assert (deep_entry["M"], deep_entry["K"], deep_entry["n_samples"]) == (
+        3, 3, 9)
+    assert deep_entry["label"] == "Deep Ensemble (M=3×K=3)"
+    single_entry = summary["methods"]["single_model"]
+    assert single_entry["K"] == 6
+    assert single_entry["label"] == "Single-Model Spread (K=6)"
+    mc_entry = summary["methods"]["mc_dropout"]
+    assert (mc_entry["M"], mc_entry["K"]) == (3, 3)
+    assert mc_entry["label"] == "Locked-Mask MC Dropout (M=3×K=3)"
+    assert np.isfinite(mc_entry["tm_oracle"])
+    assert mc_entry["source_dir"] == str(mc)
+    plddt_entry = summary["methods"]["plddt_sf1_k25"]
+    assert plddt_entry["K"] == 3
+    assert "K=3" in plddt_entry["label"]
     # Paired bootstrap comparisons vs deep are present.
     for comp in (
         "deep_vs_single_model", "deep_vs_mc_dropout",
@@ -257,6 +273,8 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     std = json.loads((single / "standardized_metrics.json").read_text())
     assert "tm_mean" in std and "nll" in std
     assert "regions" in std["nll"]
+    assert std["K"] == 6
+    assert np.isfinite(std["tm_oracle"])
     # CSV has one row per method and includes the SF1 pLDDT entries.
     import csv
 

@@ -1,0 +1,488 @@
+# Reproducing the FolDiT Study
+
+This document is the canonical Stage 0–6 command sequence for the five-section
+study, the overnight mini-reproduction, and the locked held-out `test` pass.
+Run commands from the repository root.
+
+> **Data guard:** Stage 0–5 use only `train` and `valid`. The `test` split is
+> sealed until Stage 6. Never run `prepare_data --splits test` or
+> `cache --split test` before the valid study is frozen.
+
+## Environment
+
+```bash
+export TMPDIR=/dev/shm/foldit_tmp
+export TEMP=$TMPDIR
+export TMP=$TMPDIR
+export PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$TMPDIR"
+
+export HF_HOME=/mnt/d/models/huggingface   # frozen ESM-C 600M weights
+export TORCH_HOME=/mnt/d/models/torch      # ESM-2 weights if selected
+
+CFG=configs/sf2_mini_ens5.yaml
+DATA=/mnt/d/foldit_data
+```
+
+`configs/sf2_mini_ens5.yaml` is the canonical production config with canonical
+SHA-256 `2e883c6700e15f02e84be3f574ab12232523495b796cabc3a4eb12678b4999bc`.
+All `--out-dir` flags are canonical; `study_report report` takes
+`--study-root` (input sweep) and `--out-dir` (report directory).
+
+---
+
+## Full Study (`M=10, K=25`, `sf2_mini_ens10`)
+
+```bash
+BASE=/mnt/d/foldit_data/runs/sf2_mini_ens10
+```
+
+### Stage 0 — Parse sidecars and build ESM-C 600M caches
+
+```bash
+python -m foldit.prepare_data \
+  --config "$CFG" \
+  --dataset-dir /mnt/d/proteinflow_data/proteinflow_20230102_stable \
+  --splits train valid \
+  --parsed-dir "$DATA/parsed"
+
+python -m foldit.cache \
+  --config "$CFG" \
+  --cache-dir "$DATA/esm_cache"
+```
+
+The external `proteinflow_20230102_stable` clustered dataset is an input
+artifact; curation/clustering is not implemented in this repository. Passing
+`--splits train valid` explicitly keeps the sealed split untouched.
+
+### Stage 1 — 10-member backbone ensemble
+
+```bash
+python -m foldit.train_ensemble \
+  --config "$CFG" \
+  --out-dir "$BASE" \
+  --num-models 10 \
+  --base-seed 42 \
+  --val-seed 1042
+```
+
+Fresh provenance: this single command creates `member_00_seed42` through
+`member_09_seed51` with a frozen `config.yaml` and `manifest.json`. The
+archived `sf2_mini_ens10/manifest.json` was stitched from the completed
+`sf2_mini_ens5` and `sf2_mini_ens5_b` member directories (member symlinks +
+`source_dir` metadata); the resulting checkpoints are the same 10-member
+ensemble referenced below. Per-member wall time is ~120 min (~20 h total on
+an AMD Radeon RX 9070 XT).
+
+### Stage 2 — 8-temperature SDE τ-sweep on `valid` (`M=10 × K=25`)
+
+```bash
+python -m foldit.study_analysis run \
+  --manifest "$BASE/manifest.json" \
+  --study-root "$BASE/tau_sweep_valid_k25" \
+  --out-dir "$BASE/tau_sweep_valid_k25" \
+  --split valid \
+  --taus 0.01 0.1 0.3 0.7 1.0 1.5 2.0 3.0 \
+  --num-samples 25 \
+  --max-proteins 174 \
+  --steps 200 \
+  --seed 42 \
+  --cutoff 15 \
+  --n-boot 500 \
+  --m-ablation 10
+```
+
+Condition directories are written canonically (`sde_tau0.01`, `sde_tau1.0`,
+`sde_tau2.0`, `sde_tau3.0`, …). The reader also resolves legacy `sde_tau1`
+directories. Stage 2 does **not** require Stage 3 or Stage 4 to exist.
+
+### Stage 3 — 4-rung distribution-shift ladder + SUMO-1 NMR
+
+```bash
+python -m foldit.shift_ladder run \
+  --manifest "$BASE/manifest.json" \
+  --out-dir "$BASE/shift_ladder_k25_tau1.0" \
+  --valid-ref "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --parsed-dir "$DATA/parsed" \
+  --esm-cache-dir "$DATA/esm_cache" \
+  --stages id denovo shuffled sumo \
+  --num-samples 25 \
+  --steps 200 \
+  --tau 1.0 \
+  --eta 0.05 \
+  --seed 42 \
+  --id-size 174 \
+  --denovo-n 50 \
+  --shuffled-n 50 \
+  --sumo-taus 0.01 1.0 1.5 \
+  --n-boot 500
+```
+
+For a frozen-cohort reproduction without live RCSB queries, add
+`--reuse-cohorts-from "$BASE/shift_ladder_k25_tau1.0"` (or point at another
+completed shift directory). The source is copied read-only; all new outputs
+and embedding caches stay inside `--out-dir`. The de novo cohort targets
+post-2023 RCSB entries (observed `n=31` in the archived run, within the
+allowed 25–60 range). Stage-3 report-only regeneration, when needed:
+
+```bash
+python -m foldit.shift_ladder report \
+  --out-dir "$BASE/shift_ladder_k25_tau1.0" \
+  --valid-ref "$BASE/tau_sweep_valid_k25/sde_tau1.0"
+```
+
+### Stage 4 — UQ baselines and 4-way comparison
+
+**4a — Single-Model Spread (`K=250`)**
+
+```bash
+python -m foldit.evaluate \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --num-samples 250 \
+  --sampler sde \
+  --tau 1.0 \
+  --eta 0.05 \
+  --steps 200 \
+  --split valid \
+  --max-proteins 174 \
+  --out-dir "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
+  --save-samples \
+  --seed 42
+```
+
+**4b — Locked-Mask MC Dropout (`M=10 × K=25`, self-contained analysis)**
+
+```bash
+python -m foldit.mc_dropout \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --out-dir "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
+  --num-members 10 \
+  --num-samples 25 \
+  --split valid \
+  --sampler sde \
+  --tau 1.0 \
+  --eta 0.05 \
+  --steps 200 \
+  --seed 42 \
+  --base-mask-seed 42 \
+  --max-proteins 174
+```
+
+This command now runs `foldit.ensemble --report-only` and `foldit.calibration`
+automatically after generating member draws. Pass `--skip-analysis` only when
+you want to run those steps yourself; calibration does not require a manifest.
+
+**4c — Frozen-trunk pLDDT SF1 replay head: train, eval, diagnostics**
+
+```bash
+PLDDT="$BASE/plddt_sf1_replay_m00_tau1.0"
+
+python -m foldit.plddt train-onthefly \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --out-dir "$PLDDT" \
+  --id-subset "$BASE/shift_ladder_k25_tau1.0/id_subset_174.json" \
+  --parsed-dir "$DATA/parsed" \
+  --esm-cache-dir "$DATA/esm_cache"
+
+python -m foldit.plddt eval \
+  --config "$CFG" \
+  --head-dir "$PLDDT" \
+  --archives-dir "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --out-dir "$PLDDT/eval_last/eval_valid" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --head-checkpoint "$PLDDT/last.pt" \
+  --chunk-size 64 \
+  --split valid
+
+python -m foldit.plddt eval \
+  --config "$CFG" \
+  --head-dir "$PLDDT" \
+  --archives-dir "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
+  --out-dir "$PLDDT/eval_last/eval_single_model_k250" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --head-checkpoint "$PLDDT/last.pt" \
+  --chunk-size 64 \
+  --split valid
+
+python -m foldit.plddt diagnostics \
+  --config "$CFG" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --head-dir "$PLDDT" \
+  --head-checkpoint "$PLDDT/last.pt" \
+  --shift-dir "$BASE/shift_ladder_k25_tau1.0" \
+  --eval-dir "$PLDDT/eval_last/eval_valid" \
+  --single-eval-dir "$PLDDT/eval_last/eval_single_model_k250" \
+  --archives-dir "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --single-samples "$BASE/baselines_valid_k25_tau1.0/single_model_k250/samples.npz" \
+  --out-dir "$BASE/baselines_valid_k25_tau1.0/plddt_diagnostics" \
+  --split valid
+```
+
+`--train-manifest` defaults to `<head-dir>/train_manifest.json` when omitted.
+The archived report evaluates the final replay checkpoint (`last.pt`); passing
+`--head-checkpoint` explicitly is required to match those numbers.
+
+**4d — 4-way comparison**
+
+```bash
+python -m foldit.compare_methods \
+  --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
+  --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
+  --plddt "$PLDDT/eval_last" \
+  --out-dir "$BASE/baselines_valid_k25_tau1.0" \
+  --n-boot 1000 \
+  --seed 42 \
+  --tau 1.0 \
+  --split valid
+```
+
+### Stage 5 — study report and case viewers
+
+```bash
+python -m foldit.study_report report \
+  --study-root "$BASE/tau_sweep_valid_k25" \
+  --out-dir "$BASE/study_report_valid" \
+  --shift-dir "$BASE/shift_ladder_k25_tau1.0" \
+  --baselines-dir "$BASE/baselines_valid_k25_tau1.0" \
+  --plddt-dir "$PLDDT/eval_last" \
+  --cases-dir "$BASE/study_report_valid/cases" \
+  --plotly-js directory
+```
+
+Omit `--conditions` to auto-discover every completed `sde_tau*` condition under
+`--study-root`. Optional sibling `shift_ladder_*_tau1.0` /
+`baselines_valid_*` directories are discovered when explicit dirs are omitted.
+Regenerate case pages and keep `cases/manifest.json` in sync with:
+
+```bash
+python -m foldit.protein_viewer \
+  --protein 1a5r --chain A \
+  --nmr "$BASE/shift_ladder_k25_tau1.0/sumo1_nmr" \
+  --deep-ensemble "$BASE/shift_ladder_k25_tau1.0/sumo1_nmr/tau_1" \
+  --out "$BASE/study_report_valid/cases/1a5r.html" \
+  --manifest "$BASE/study_report_valid/cases/manifest.json" \
+  --title "SUMO-1 (1A5R) NMR flexibility" \
+  --description "Deep Ensemble + NMR bundle at τ = 1.0"
+
+python -m foldit.protein_viewer \
+  --protein 3i35-1 --chain A \
+  --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
+  --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
+  --plddt "$PLDDT/eval_last" \
+  --out "$BASE/study_report_valid/cases/3i35-1.html" \
+  --manifest "$BASE/study_report_valid/cases/manifest.json" \
+  --title "3i35-1 high-confidence monomer" \
+  --description "High-confidence well-folded monomer — all 4 UQ methods at τ = 1.0"
+
+python -m foldit.protein_viewer \
+  --protein 4x8w-3 --chain H \
+  --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
+  --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
+  --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
+  --plddt "$PLDDT/eval_last" \
+  --out "$BASE/study_report_valid/cases/4x8w-3.html" \
+  --manifest "$BASE/study_report_valid/cases/manifest.json" \
+  --title "4x8w-3 high-uncertainty OOD failure" \
+  --description "High-uncertainty OOD failure correctly flagged — all 4 UQ methods at τ = 1.0"
+```
+
+---
+
+## Overnight Mini-Reproduction (`M=3, K=15`, ~7.7 h)
+
+Verified settings from `mini_repro_ens3`: seeds `[142, 143, 144]`,
+`val_seed=1042`, `50,000` backbone steps/member, 4 SDE temperatures
+`{0.01, 0.5, 1.0, 1.5}`, `K=15`, single-model `K=45`, and frozen Step-3
+cohorts reused from `sf2_mini_ens10/shift_ladder_k25_tau1.0`. Observed stage
+wall times on an RX 9070 XT: training 6.05 h, τ-sweep 0.66 h, shift ladder
+0.24 h, baselines + pLDDT + report ~0.72 h (~7.7 h total).
+
+```bash
+MINI=/mnt/d/foldit_data/runs/mini_repro_ens3
+
+# Stage 1 — 3 members
+python -m foldit.train_ensemble \
+  --config "$CFG" --out-dir "$MINI" \
+  --num-models 3 --base-seed 142 --val-seed 1042
+
+# Stage 2 — 4-temperature SDE sweep
+python -m foldit.study_analysis run \
+  --manifest "$MINI/manifest.json" \
+  --study-root "$MINI/tau_sweep_valid_k15" \
+  --out-dir "$MINI/tau_sweep_valid_k15" \
+  --split valid --taus 0.01 0.5 1.0 1.5 \
+  --num-samples 15 --max-proteins 174 --steps 200 --seed 142 \
+  --cutoff 15 --n-boot 500 --m-ablation 10
+
+# Stage 3 — shift ladder with frozen cohorts (no live RCSB queries)
+python -m foldit.shift_ladder run \
+  --manifest "$MINI/manifest.json" \
+  --out-dir "$MINI/shift_ladder_k15_tau1.0" \
+  --valid-ref "$MINI/tau_sweep_valid_k15/sde_tau1.0" \
+  --parsed-dir "$DATA/parsed" --esm-cache-dir "$DATA/esm_cache" \
+  --reuse-cohorts-from "$BASE/shift_ladder_k25_tau1.0" \
+  --stages id denovo shuffled sumo \
+  --num-samples 15 --steps 200 --tau 1.0 --eta 0.05 --seed 142 \
+  --id-size 174 --denovo-n 50 --shuffled-n 50 \
+  --sumo-taus 0.01 1.0 1.5 --n-boot 500
+
+# Stage 4a — single-model spread (K=45)
+python -m foldit.evaluate \
+  --config "$CFG" --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --num-samples 45 --sampler sde --tau 1.0 --eta 0.05 --steps 200 \
+  --split valid --max-proteins 174 \
+  --out-dir "$MINI/baselines_valid_k15_tau1.0/single_model_k45" \
+  --save-samples --seed 142
+
+# Stage 4b — MC Dropout (M=3 x K=15, integrated analysis)
+python -m foldit.mc_dropout \
+  --config "$CFG" --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --out-dir "$MINI/baselines_valid_k15_tau1.0/mc_dropout_m3_k15" \
+  --num-members 3 --num-samples 15 --split valid \
+  --sampler sde --tau 1.0 --eta 0.05 --steps 200 \
+  --seed 142 --base-mask-seed 142 --max-proteins 174
+
+# Stage 4c — pLDDT SF1 replay head
+MINI_PLDDT="$MINI/plddt_sf1_replay_m00_tau1.0"
+python -m foldit.plddt train-onthefly \
+  --config "$CFG" --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --out-dir "$MINI_PLDDT" \
+  --id-subset "$MINI/shift_ladder_k15_tau1.0/id_subset_174.json" \
+  --parsed-dir "$DATA/parsed" --esm-cache-dir "$DATA/esm_cache"
+
+python -m foldit.plddt eval \
+  --config "$CFG" --head-dir "$MINI_PLDDT" \
+  --archives-dir "$MINI/tau_sweep_valid_k15/sde_tau1.0" \
+  --out-dir "$MINI_PLDDT/eval_valid" \
+  --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --head-checkpoint "$MINI_PLDDT/last.pt" \
+  --chunk-size 25 --split valid
+
+python -m foldit.plddt eval \
+  --config "$CFG" --head-dir "$MINI_PLDDT" \
+  --archives-dir "$MINI/baselines_valid_k15_tau1.0/single_model_k45" \
+  --out-dir "$MINI_PLDDT/eval_single_model_k45" \
+  --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --head-checkpoint "$MINI_PLDDT/last.pt" \
+  --chunk-size 25 --split valid
+
+python -m foldit.plddt diagnostics \
+  --config "$CFG" --checkpoint "$MINI/member_00_seed142/best.pt" \
+  --head-dir "$MINI_PLDDT" --head-checkpoint "$MINI_PLDDT/last.pt" \
+  --shift-dir "$MINI/shift_ladder_k15_tau1.0" \
+  --eval-dir "$MINI_PLDDT/eval_valid" \
+  --single-eval-dir "$MINI_PLDDT/eval_single_model_k45" \
+  --archives-dir "$MINI/tau_sweep_valid_k15/sde_tau1.0" \
+  --single-samples "$MINI/baselines_valid_k15_tau1.0/single_model_k45/samples.npz" \
+  --out-dir "$MINI/baselines_valid_k15_tau1.0/plddt_diagnostics" \
+  --split valid
+
+# Stage 4d — 4-way comparison
+python -m foldit.compare_methods \
+  --deep-ensemble "$MINI/tau_sweep_valid_k15/sde_tau1.0" \
+  --single-model "$MINI/baselines_valid_k15_tau1.0/single_model_k45" \
+  --mc-dropout "$MINI/baselines_valid_k15_tau1.0/mc_dropout_m3_k15" \
+  --plddt "$MINI_PLDDT" \
+  --out-dir "$MINI/baselines_valid_k15_tau1.0" \
+  --n-boot 1000 --seed 142 --tau 1.0 --split valid
+
+# Stage 5 — report auto-discovers the 4 tau conditions and sibling dirs
+python -m foldit.study_report report \
+  --study-root "$MINI/tau_sweep_valid_k15" \
+  --out-dir "$MINI/study_report_valid" \
+  --plotly-js directory
+```
+
+The archived `mini_repro_ens3` uses legacy `sde_tau1` naming for the τ=1.0
+directory; the reader resolves both `sde_tau1` and `sde_tau1.0` while new runs
+write canonical `sde_tau1.0`.
+
+---
+
+## Locked Step 4 Held-Out `test` Protocol (`N = 344`, τ* = 1.0)
+
+Run only after the valid study and report are frozen. Expected wall time is
+~4.5 h on an AMD Radeon RX 9070 XT.
+
+```bash
+TEST_ROOT=/mnt/d/foldit_data/runs/sf2_mini_ens10_test
+
+# Stage 6.0 — sealed split sidecars + embedding cache
+python -m foldit.prepare_data \
+  --config "$CFG" \
+  --dataset-dir /mnt/d/proteinflow_data/proteinflow_20230102_stable \
+  --splits test \
+  --parsed-dir "$DATA/parsed"
+
+python -m foldit.cache --config "$CFG" --split test --cache-dir "$DATA/esm_cache"
+
+# Stage 6.1 — Deep Ensemble (M=10 x K=25)
+python -m foldit.ensemble \
+  --manifest "$BASE/manifest.json" \
+  --split test --num-samples 25 --max-proteins 344 \
+  --sampler sde --tau 1.0 --eta 0.05 --steps 200 --seed 42 \
+  --out-dir "$TEST_ROOT/deep_test"
+
+python -m foldit.calibration \
+  --ensemble-dir "$TEST_ROOT/deep_test" \
+  --out-dir "$TEST_ROOT/deep_test/calibration_report" \
+  --estimator unbiased --cutoff 15 --m-ablation 10 \
+  --n-boot 500 --seed 42
+
+# Stage 6.2 — Single-Model Spread (K=250)
+python -m foldit.evaluate \
+  --config "$CFG" --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --split test --num-samples 250 --sampler sde --tau 1.0 --eta 0.05 \
+  --steps 200 --max-proteins 344 \
+  --out-dir "$TEST_ROOT/single_model_k250_test" \
+  --save-samples --seed 42
+
+# Stage 6.3 — Locked-Mask MC Dropout (M=10 x K=25, integrated analysis)
+python -m foldit.mc_dropout \
+  --config "$CFG" --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --out-dir "$TEST_ROOT/mc_dropout_m10_k25_test" \
+  --num-members 10 --num-samples 25 --split test \
+  --max-proteins 344 --sampler sde --tau 1.0 --eta 0.05 \
+  --steps 200 --seed 42 --base-mask-seed 42
+
+# Stage 6.4 — pLDDT SF1 eval on the immutable replay head (last.pt)
+python -m foldit.plddt eval \
+  --config "$CFG" \
+  --head-dir "$BASE/plddt_sf1_replay_m00_tau1.0" \
+  --archives-dir "$TEST_ROOT/deep_test" \
+  --out-dir "$BASE/plddt_sf1_replay_m00_tau1.0/eval_test" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --head-checkpoint "$BASE/plddt_sf1_replay_m00_tau1.0/last.pt" \
+  --split test --max-proteins 344
+
+# Stage 6.5 — 4-way comparison (comparison summary records split=test)
+python -m foldit.compare_methods \
+  --deep-ensemble "$TEST_ROOT/deep_test" \
+  --single-model "$TEST_ROOT/single_model_k250_test" \
+  --mc-dropout "$TEST_ROOT/mc_dropout_m10_k25_test" \
+  --plddt "$BASE/plddt_sf1_replay_m00_tau1.0/eval_test" \
+  --out-dir "$TEST_ROOT/comparison_test" \
+  --split test --tau 1.0 --n-boot 1000 --seed 42
+
+# Stage 6.6 (optional) — ID vs. Test distribution-shift check
+python -m foldit.shift_ladder run \
+  --manifest "$BASE/manifest.json" \
+  --out-dir "$TEST_ROOT/shift_ladder_k25_tau1.0_test" \
+  --valid-ref "$TEST_ROOT/deep_test" \
+  --reuse-cohorts-from "$BASE/shift_ladder_k25_tau1.0" \
+  --parsed-dir "$DATA/parsed" --esm-cache-dir "$DATA/esm_cache" \
+  --stages id denovo shuffled sumo \
+  --num-samples 25 --steps 200 --tau 1.0 --eta 0.05 --seed 42 \
+  --id-size 174 --denovo-n 50 --shuffled-n 50 \
+  --sumo-taus 0.01 1.0 1.5 --n-boot 500
+```
+
+`compare_methods` writes dynamic labels and the MC Dropout oracle/source
+metadata into `comparison_summary.json`; `study_report report` reads those
+fields and auto-discovers the completed conditions instead of relying on
+hardcoded `M=10×K=25`, `K=250`, or `K=25` text.

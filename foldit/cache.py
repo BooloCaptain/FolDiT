@@ -10,15 +10,18 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
 import torch
 
-from .config import (DEFAULT_CONFIG_PATH, load_config,
+from .config import (DEFAULT_CONFIG_PATH, Config, load_config,
                      resolve_split_filters)
 from .embedders import (DEFAULT_EMBED_DIM, EmbedderSpec, ProteinEmbedder,
                         load_embedder, resolve_embedder_spec)
+
+if TYPE_CHECKING:
+    from .data import ProteinFlowMonomerDataset
 
 CACHE_FORMAT = "esm-dedup-v1"
 LEGACY_FORMAT = "esm2-3b-layer36-bf16-int16-dedup-apc-uint8-v1"
@@ -200,6 +203,52 @@ class DedupESMCacheReader:
 def open_cache_reader(cache_dir: str, name: str,
                       drop_pages: bool = True) -> DedupESMCacheReader:
     return DedupESMCacheReader(cache_dir, name, drop_pages=drop_pages)
+
+
+
+def attach_cache(
+    dataset: "ProteinFlowMonomerDataset",
+    cfg: Config,
+    split: str,
+    cache_dir: Optional[str] = None,
+) -> "ProteinFlowMonomerDataset":
+    """Attach a signature-validated deduplicated ESM cache to ``dataset``."""
+    if not cfg.cache.enabled:
+        raise RuntimeError(
+            "ESM cache is disabled in config; set cache.enabled: true and "
+            "extract it with `python -m foldit.cache`.")
+    name = cache_pool_name(cfg, split)
+    reader = open_cache_reader(
+        cache_dir or cfg.cache.dir, name,
+        drop_pages=bool(getattr(cfg.cache, "drop_pages", True)))
+    if not isinstance(reader, DedupESMCacheReader):
+        raise RuntimeError("Expected a deduplicated ESM cache.")
+    expected_sig = cache_signature_hash(cfg, split)
+    stored_sig = reader.meta.get("signature")
+    if stored_sig != expected_sig:
+        raise ValueError(
+            f"ESM cache '{name}' does not match config for split '{split}': "
+            f"expected signature {expected_sig[:8]}, found "
+            f"{str(stored_sig)[:8] if stored_sig else 'none'}. Re-extract "
+            f"with `python -m foldit.cache --config <config> --split "
+            f"{split} --overwrite`.")
+    spec = resolve_embedder_spec(cfg)
+    if reader.embed_dim != spec.embed_dim:
+        raise ValueError(
+            f"ESM cache '{name}' embed_dim ({reader.embed_dim}) does not "
+            f"match cache.embedder '{spec.name}' ({spec.embed_dim}). "
+            f"Re-extract with `python -m foldit.cache --config <config> "
+            f"--split {split} --overwrite`.")
+    missing = [
+        i for i in range(len(dataset))
+        if sequence_checksum(dataset.sequence(i)) not in reader
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Cache '{name}' missing {len(missing)}/{len(dataset)} sequences "
+            f"(first at {missing[0]}).")
+    dataset.cache = reader
+    return dataset
 
 
 def _pack_batches(lengths: List[int], max_batch_tokens: int,

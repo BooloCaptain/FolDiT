@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -34,7 +35,7 @@ from .presentation import (
     resolve_plotlyjs,
 )
 from .schema import load_samples_archive, off_diagonal_upper_mean
-from .shift_ladder import nmr_local_variance, rigid_core_rmsf
+from .shift_cohorts import nmr_local_variance, rigid_core_rmsf
 from .uncertainty import decompose_uncertainty
 from .utils import nanmean
 
@@ -1542,6 +1543,47 @@ def render_case_html(
     )
 
 
+def upsert_case_manifest(
+    manifest_path: Path | str,
+    *,
+    out_path: Path | str,
+    protein: str,
+    title: str | None = None,
+    description: str | None = None,
+) -> Path:
+    """Insert or update a case entry in ``cases/manifest.json``."""
+    manifest_path = Path(manifest_path)
+    out_path = Path(out_path)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if manifest_path.is_file():
+        with open(manifest_path) as fh:
+            payload = json.load(fh)
+    else:
+        payload = {"format": "foldit-cases-v1", "cases": []}
+    cases = [
+        dict(item) for item in (payload.get("cases") or [])
+        if isinstance(item, Mapping)
+    ]
+    href = Path(os.path.relpath(out_path, manifest_path.parent)).as_posix()
+    entry = {
+        "label": str(title or protein),
+        "href": href,
+        "description": str(description or ""),
+        "protein": str(protein),
+    }
+    for index, item in enumerate(cases):
+        if str(item.get("href") or "") == href:
+            cases[index] = {**item, **entry}
+            break
+    else:
+        cases.append(entry)
+    payload.update({"format": "foldit-cases-v1", "cases": cases})
+    manifest_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    return manifest_path
+
+
 def build_protein_case(
     protein: str,
     *,
@@ -1554,6 +1596,8 @@ def build_protein_case(
     chain: str | None = None,
     split: str | None = None,
     title: str | None = None,
+    description: str | None = None,
+    manifest: Path | str | None = None,
     plotly_js: str = "directory",
     back_link: tuple[str, str] | None = None,
 ) -> Path:
@@ -1574,6 +1618,10 @@ def build_protein_case(
     page = render_case_html(
         case, plotly_js_src=js_src, title=title, back_link=back_link)
     out_path.write_text(page, encoding="utf-8")
+    if manifest is not None:
+        upsert_case_manifest(
+            manifest, out_path=out_path, protein=protein,
+            title=title, description=description)
     return out_path
 
 
@@ -1589,6 +1637,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nmr", type=Path, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--title", default=None)
+    parser.add_argument("--description", default=None)
+    parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument(
         "--plotly-js", default="directory",
         choices=["directory", "cdn", "inline"])
@@ -1609,6 +1659,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         chain=args.chain,
         split=args.split,
         title=args.title,
+        description=args.description,
+        manifest=args.manifest,
         plotly_js=args.plotly_js,
     )
     print(f"[VIEWER] wrote {path}")

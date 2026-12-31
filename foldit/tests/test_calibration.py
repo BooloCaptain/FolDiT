@@ -11,7 +11,7 @@ import pytest
 from foldit.calibration import (
     CalibrationDataset,
     ProteinCalibrationRecord,
-    _make_subsets,
+    make_subsets,
     run_calibration,
 )
 from foldit.metrics import (
@@ -74,8 +74,8 @@ def test_fast_anova_matches_decompose_uncertainty() -> None:
     np.testing.assert_allclose(between, scores["between_unbiased"], atol=1e-10)
 
 
-def test_make_subsets_contract() -> None:
-    subsets = _make_subsets(5, [1, 2, 5, 9], repeats=4, seed=3)
+def testmake_subsets_contract() -> None:
+    subsets = make_subsets(5, [1, 2, 5, 9], repeats=4, seed=3)
     assert 1 not in subsets and 9 not in subsets
     assert subsets[5] == [(0, 1, 2, 3, 4)]
     assert len(subsets[2]) == 4

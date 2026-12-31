@@ -439,7 +439,7 @@ def build_train_command(
         str(config_path),
         "--seed",
         str(int(seed)),
-        "--output-dir",
+        "--out-dir",
         str(member_dir),
         "--val-seed",
         str(int(val_seed)),
@@ -692,7 +692,7 @@ def _manifest_mismatch(
         return (
             f"Config drift detected for existing ensemble: manifest hash "
             f"{str(manifest.get('config_hash'))[:12]} != current "
-            f"{config_hash[:12]}. Use a new --output-dir or restore the "
+            f"{config_hash[:12]}. Use a new --out-dir or restore the "
             f"original config."
         )
     manifest_seeds = [int(seed) for seed in manifest.get("seeds", [])]
@@ -739,8 +739,8 @@ def run_ensemble(args: argparse.Namespace) -> int:
     )
     config_hash = canonical_config_hash(cfg)
     out_dir = (
-        Path(args.output_dir)
-        if args.output_dir is not None
+        Path(args.out_dir)
+        if args.out_dir is not None
         else Path(cfg.training.output_dir) / "ensemble"
     )
     validation_base = (
@@ -956,7 +956,7 @@ def run_ensemble(args: argparse.Namespace) -> int:
     )
     print(
         "[ENSEMBLE] next: python -m foldit.ensemble --manifest "
-        f"{manifest_path} --out {out_dir / 'uncertainty'}"
+        f"{manifest_path} --out-dir {out_dir / 'uncertainty'}"
     )
     return 0
 
@@ -965,7 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument(
-        "--output-dir",
+        "--out-dir",
         type=Path,
         default=None,
         help="ensemble output directory "

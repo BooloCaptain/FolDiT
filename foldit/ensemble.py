@@ -26,6 +26,7 @@ from .metrics import (
 from .schema import (
     load_samples_archive,
     off_diagonal_upper_mean,
+    read_manifest_members,
     read_summary_json,
 )
 from .uncertainty import decompose_uncertainty
@@ -305,22 +306,6 @@ def _best_step_from_csv(member_dir: Path) -> int | None:
     return best_step
 
 
-def read_manifest_members(
-    manifest_path: Path | str
-) -> list[dict[str, Any]]:
-    """Read manifest member entries with the manifest directory attached."""
-    manifest_path = Path(manifest_path)
-    with open(manifest_path) as fh:
-        manifest = json.load(fh)
-    members = manifest.get("members") or []
-    out: list[dict[str, Any]] = []
-    for member in members:
-        entry = dict(member)
-        entry.setdefault("root", str(manifest_path.parent))
-        out.append(entry)
-    return out
-
-
 def _member_record(
     path: Path,
     index: int,
@@ -593,7 +578,7 @@ def run_checkpoints(args: argparse.Namespace) -> list[Path]:
     )
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH)
-        out = Path(args.out)
+        out = Path(args.out_dir)
         paths = []
         for i, checkpoint in enumerate(args.checkpoints):
             folder = out / f"model_{i:02d}"
@@ -610,7 +595,7 @@ def run_checkpoints(args: argparse.Namespace) -> list[Path]:
                 sampler=getattr(args, "sampler", None),
                 tau=getattr(args, "tau", None),
                 eta=getattr(args, "eta", None),
-                sample_steps=getattr(args, "sample_steps", None),
+                sample_steps=getattr(args, "steps", None),
                 seed=args.seed + i,
             )
             paths.append(folder / "samples.npz")
@@ -645,16 +630,16 @@ def main() -> None:
               "evaluation.max_proteins on valid; all filtered proteins "
               "on other splits)"))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out", type=Path, default=Path("runs/ensemble"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/ensemble"))
     parser.add_argument("--cutoff", type=float, default=15.0)
     parser.add_argument("--split", default=None)
     parser.add_argument("--sampler", default=None, choices=["sde", "ode"])
     parser.add_argument("--tau", type=float, default=None)
     parser.add_argument("--eta", type=float, default=None)
-    parser.add_argument("--sample-steps", type=int, default=None)
+    parser.add_argument("--steps", type=int, default=None)
     parser.add_argument(
         "--report-only", action="store_true",
-        help="analyze existing archives into --out without evaluating")
+        help="analyze existing archives into --out-dir without evaluating")
     args = parser.parse_args()
     if args.max_proteins is None and args.split is None:
         # Preserve the historical no-flag ensemble CLI default on valid.
@@ -706,7 +691,7 @@ def main() -> None:
     source_paths = args.archives or run_checkpoints(args)
     analyze(
         source_paths,
-        args.out,
+        args.out_dir,
         args.cutoff,
         report_only=bool(args.report_only),
         manifest_meta=manifest_meta,

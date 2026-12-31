@@ -14,9 +14,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 
-from .cache import (DedupESMCacheReader, cache_pool_name,
-                    cache_signature_hash, open_cache_reader,
-                    sequence_checksum)
+from .cache import attach_cache
 from .config import DEFAULT_CONFIG_PATH, Config, load_config, save_config
 from .data import (ProteinFlowMonomerDataset, build_train_loader,
                    build_val_loader)
@@ -27,6 +25,7 @@ from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
                       helix_labels_from_ca, kabsch_align, mean_ignore_nan,
                       rmsd_after_alignment)
 from .model import MiniSimpleFoldDiT, count_parameters
+from .utils import EMA, strip_orig_mod
 
 
 def seed_everything(seed: int) -> None:
@@ -34,32 +33,6 @@ def seed_everything(seed: int) -> None:
     random.seed(int(seed))
     np.random.seed(int(seed))
     torch.manual_seed(int(seed))
-
-
-class EMA:
-    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
-        self.decay = decay
-        self.shadow = {n: p.detach().clone().float()
-                       for n, p in model.named_parameters() if p.requires_grad}
-
-    @torch.no_grad()
-    def update(self, model: torch.nn.Module, step: int = 0) -> None:
-        d = min(self.decay, (1.0 + step) / (10.0 + step))
-        for n, p in model.named_parameters():
-            if n in self.shadow:
-                self.shadow[n].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
-
-    def state_dict(self) -> Dict[str, torch.Tensor]:
-        return dict(self.shadow)
-
-    def load_state_dict(self, sd: Dict[str, torch.Tensor]) -> None:
-        self.shadow = {k: v.clone().float() for k, v in sd.items()}
-
-    def copy_to(self, model: torch.nn.Module) -> None:
-        with torch.no_grad():
-            for n, p in model.named_parameters():
-                if n in self.shadow:
-                    p.copy_(self.shadow[n].to(p.dtype))
 
 
 def build_ema_eval_model(model, ema: EMA, device) -> torch.nn.Module:
@@ -344,13 +317,6 @@ def build_lr_scheduler(opt, cfg: Config):
         torch.optim.lr_scheduler.LambdaLR(opt.adamw, lr_lambda))
 
 
-def strip_orig_mod(state_dict: Dict[str, torch.Tensor]
-                   ) -> Dict[str, torch.Tensor]:
-    prefix = "_orig_mod."
-    return {k[len(prefix):] if k.startswith(prefix) else k: v
-            for k, v in state_dict.items()}
-
-
 def save_resume_checkpoint(path, model, ema, opt, scheduler, step: int,
                            tokens_seen: int, best_val_tm: float) -> None:
     torch.save({"model_state": model.state_dict(),
@@ -409,44 +375,6 @@ def save_step_snapshot(out_dir: Path, step: int, model, ema,
     snapshots.append(snap)
     prune_snapshots(snapshots, keep)
     return snap
-
-
-def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config, split: str,
-                 cache_dir: Optional[str] = None) -> ProteinFlowMonomerDataset:
-    if not cfg.cache.enabled:
-        raise RuntimeError(
-            "ESM cache is disabled in config; set cache.enabled: true and "
-            "extract it with `python -m foldit.cache`.")
-    name = cache_pool_name(cfg, split)
-    reader = open_cache_reader(cache_dir or cfg.cache.dir, name,
-                               drop_pages=bool(getattr(cfg.cache,
-                                                       "drop_pages", True)))
-    if not isinstance(reader, DedupESMCacheReader):
-        raise RuntimeError("Expected a deduplicated ESM cache.")
-    expected_sig = cache_signature_hash(cfg, split)
-    stored_sig = reader.meta.get("signature")
-    if stored_sig != expected_sig:
-        raise ValueError(
-            f"ESM cache '{name}' does not match config for split '{split}': "
-            f"expected signature {expected_sig[:8]}, found "
-            f"{str(stored_sig)[:8] if stored_sig else 'none'}. Re-extract "
-            f"with `python -m foldit.cache --config <config> --split "
-            f"{split} --overwrite`.")
-    spec = resolve_embedder_spec(cfg)
-    if reader.embed_dim != spec.embed_dim:
-        raise ValueError(
-            f"ESM cache '{name}' embed_dim ({reader.embed_dim}) does not "
-            f"match cache.embedder '{spec.name}' ({spec.embed_dim}). "
-            f"Re-extract with `python -m foldit.cache --config <config> "
-            f"--split {split} --overwrite`.")
-    missing = [i for i in range(len(dataset))
-               if sequence_checksum(dataset.sequence(i)) not in reader]
-    if missing:
-        raise RuntimeError(
-            f"Cache '{name}' missing {len(missing)}/{len(dataset)} sequences "
-            f"(first at {missing[0]}).")
-    dataset.cache = reader
-    return dataset
 
 
 def make_datasets(cfg: Config, cache_dir: Optional[str] = None):
@@ -678,7 +606,7 @@ def main() -> None:
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--out-dir", default=None)
     parser.add_argument(
         "--resume", action=argparse.BooleanOptionalAction, default=None,
         help="override training.resume (default: use config)")
@@ -688,7 +616,7 @@ def main() -> None:
     args = parser.parse_args()
     cfg = load_config(args.config)
     train(cfg, cache_dir=args.cache_dir, seed=args.seed,
-          output_dir=args.output_dir, resume=args.resume,
+          output_dir=args.out_dir, resume=args.resume,
           val_seed=args.val_seed)
 
 

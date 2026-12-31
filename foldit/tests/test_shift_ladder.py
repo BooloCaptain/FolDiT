@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from foldit import shift_cohorts as sc
 from foldit import shift_ladder as sh
 
 
@@ -45,7 +46,7 @@ def _make_cif(
     model: int = 1,
     chain: str = "A",
 ) -> str:
-    aa3 = {v: k for k, v in sh.AA3_TO_1.items()}
+    aa3 = {v: k for k, v in sc.AA3_TO_1.items()}
     lines = [
         "data_test",
         "loop_",
@@ -80,22 +81,22 @@ def _make_cif(
 
 def test_blosum62_identity_and_internal_dedup() -> None:
     rng = np.random.default_rng(7)
-    alphabet = list(sh.STANDARD_AA)
+    alphabet = list(sc.STANDARD_AA)
     s1 = "".join(rng.choice(alphabet, size=90))
     mutated = list(s1)
     for pos in (5, 20, 35, 50):
         mutated[pos] = alphabet[(alphabet.index(mutated[pos]) + 1) % 20]
     s2 = "".join(mutated)
     s3 = "".join(rng.choice(alphabet, size=90))
-    assert sh.local_alignment_identity(s1, s1) == pytest.approx(1.0)
-    assert sh.local_alignment_identity(s1, s2) >= 0.80
-    assert sh.local_alignment_identity(s1, s3) < 0.30
+    assert sc.local_alignment_identity(s1, s1) == pytest.approx(1.0)
+    assert sc.local_alignment_identity(s1, s2) >= 0.80
+    assert sc.local_alignment_identity(s1, s3) < 0.30
     items = [
         {"id": "a", "seq": s1},
         {"id": "b", "seq": s2},
         {"id": "c", "seq": s3},
     ]
-    kept = sh.deduplicate_by_identity(
+    kept = sc.deduplicate_by_identity(
         items, lambda r: str(r["seq"]), max_identity=0.30)
     assert [r["id"] for r in kept] == ["a", "c"]
 
@@ -115,29 +116,29 @@ def test_stratified_train_subset_matches_length_distribution() -> None:
     train.append(_record("bad-1.pickle", 60, missing_frac=0.2))
     train.append(_record("multi-1.pickle", 60, n_chains_biounit=2))
 
-    first = sh.stratified_train_subset(
+    first = sc.stratified_train_subset(
         train, valid, seed=42, is_present=lambda _rec: True)
-    second = sh.stratified_train_subset(
+    second = sc.stratified_train_subset(
         train, valid, seed=42, is_present=lambda _rec: True)
     assert len(first) == len(valid)
     assert Counter(r["length"] for r in first) == Counter(valid_lengths)
     valid_ids = {(r["file"], r["chain"]) for r in valid}
     assert all((r["file"], r["chain"]) not in valid_ids for r in first)
     assert [r["file"] for r in first] == [r["file"] for r in second]
-    assert all(sh._record_passes_monomer_filter(r) for r in first)
+    assert all(sc.record_passes_monomer_filter(r) for r in first)
 
 
 def test_shuffle_sequence_preserves_composition_and_identity() -> None:
     rng = np.random.default_rng(11)
-    seq = "".join(rng.choice(list(sh.STANDARD_AA), size=120))
-    out1 = sh.shuffle_sequence(seq, np.random.default_rng(42))
-    out2 = sh.shuffle_sequence(seq, np.random.default_rng(42))
+    seq = "".join(rng.choice(list(sc.STANDARD_AA), size=120))
+    out1 = sc.shuffle_sequence(seq, np.random.default_rng(42))
+    out2 = sc.shuffle_sequence(seq, np.random.default_rng(42))
     assert out1 == out2
     assert len(out1) == len(seq)
     assert Counter(out1) == Counter(seq)
-    assert sh._positional_identity(seq, out1) < 0.25
+    assert sc._positional_identity(seq, out1) < 0.25
     with pytest.raises(ValueError):
-        sh.shuffle_sequence("A" * 50, np.random.default_rng(42))
+        sc.shuffle_sequence("A" * 50, np.random.default_rng(42))
 
 
 def test_build_shuffled_controls_length_stratified() -> None:
@@ -145,9 +146,9 @@ def test_build_shuffled_controls_length_stratified() -> None:
     records = []
     lengths = [30 + i for i in range(30)] + [60, 61, 62, 90, 91, 92, 120]
     for i, length in enumerate(lengths):
-        seq = "".join(rng.choice(list(sh.STANDARD_AA), size=length))
+        seq = "".join(rng.choice(list(sc.STANDARD_AA), size=length))
         records.append(_record(f"p{i}-1.pickle", length, seq=seq))
-    controls = sh.build_shuffled_controls(records, n=20, seed=42)
+    controls = sc.build_shuffled_controls(records, n=20, seed=42)
     assert len(controls) == 20
     for item in controls:
         original = str(item["seq"])
@@ -155,14 +156,14 @@ def test_build_shuffled_controls_length_stratified() -> None:
         assert len(shuffled) == len(original)
         assert Counter(shuffled) == Counter(original)
         assert float(item["identity_to_original"]) < 0.25
-    again = sh.build_shuffled_controls(records, n=20, seed=42)
+    again = sc.build_shuffled_controls(records, n=20, seed=42)
     assert [c["shuffled_seq"] for c in controls] == [
         c["shuffled_seq"] for c in again]
 
 
 def test_mmcif_parser_resolved_sequence_one_to_one() -> None:
     seq = "ACDEFGHILK"
-    models = sh.parse_mmcif_models(_make_cif(seq))
+    models = sc.parse_mmcif_models(_make_cif(seq))
     assert set(models) == {1}
     rec = models[1]["A"]
     assert rec["seq"] == seq
@@ -171,7 +172,7 @@ def test_mmcif_parser_resolved_sequence_one_to_one() -> None:
     assert rec["missing_frac"] == 0.0
     assert rec["n_breaks"] == 0
     assert int(rec["residue_ids"][0]) == 1
-    gapped = sh.parse_mmcif_models(_make_cif(seq, gap_indices=(4,)))
+    gapped = sc.parse_mmcif_models(_make_cif(seq, gap_indices=(4,)))
     rec_g = gapped[1]["A"]
     assert rec_g["seq"] == "ACDFGHILK"
     assert rec_g["coords"].shape == (len(rec_g["seq"]), 3)
@@ -188,13 +189,13 @@ def test_nmr_local_variance_and_rigid_core_rmsf() -> None:
     for k in range(n_models):
         models[k, :10] += rng.normal(0.0, 1.0, size=(10, 3))
         models[k, 30:] += rng.normal(0.0, 1.5, size=(10, 3))
-    scores = sh.nmr_local_variance(models, cutoff=15.0)
+    scores = sc.nmr_local_variance(models, cutoff=15.0)
     local = scores["local_variance"]
     assert local.shape == (length,)
     tail = np.concatenate([local[:8], local[32:]])
     core = local[12:28]
     assert np.nanmean(tail) > np.nanmean(core)
-    rmsf, core_mask, aligned = sh.rigid_core_rmsf(models, ref_index=0)
+    rmsf, core_mask, aligned = sc.rigid_core_rmsf(models, ref_index=0)
     assert rmsf.shape == (length,)
     assert aligned.shape == models.shape
     assert core_mask.dtype == bool
@@ -465,7 +466,7 @@ def test_import_frozen_cohorts_copies_inputs_read_only(tmp_path: Path) -> None:
     for name in ("1a5r.cif.gz", "sumo1_manifest.json", "nmr_models.npz"):
         (sumo / name).write_bytes(b"sumo")
     out_root.mkdir()
-    sh._import_frozen_cohorts(
+    sc.import_frozen_cohorts(
         source, out_root, id_size=60,
         stages=("id", "denovo", "shuffled", "sumo"))
     assert (out_root / "denovo_manifest.json").read_text() == '{"n": 2}'

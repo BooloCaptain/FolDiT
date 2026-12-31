@@ -53,6 +53,22 @@ CANONICAL_SCALAR_KEYS: tuple[str, ...] = (
 )
 
 
+def read_manifest_members(
+    manifest_path: Path | str,
+) -> list[dict[str, Any]]:
+    """Read manifest member entries with the manifest directory attached."""
+    manifest_path = Path(manifest_path)
+    with open(manifest_path) as fh:
+        manifest = json.load(fh)
+    members = manifest.get("members") or []
+    out: list[dict[str, Any]] = []
+    for member in members:
+        entry = dict(member)
+        entry.setdefault("root", str(manifest_path.parent))
+        out.append(entry)
+    return out
+
+
 def normalize_metrics(values: Mapping[str, Any]) -> dict[str, Any]:
     """Return ``values`` with legacy scalar keys mapped to canonical names."""
     out = dict(values)

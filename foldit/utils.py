@@ -1,7 +1,7 @@
-"""Small shared I/O and numeric helpers for the compute layer.
+"""Small shared I/O, numeric, and model-state helpers for the compute layer.
 
-Pure Python/NumPy only: this module must never import Plotly or any HTML
-rendering helper so that compute modules stay presentation-free.
+This module must never import Plotly or any HTML rendering helper so that
+compute modules stay presentation-free.
 """
 
 from __future__ import annotations
@@ -13,6 +13,49 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
+import torch
+
+
+class EMA:
+    """Exponential moving average of trainable model parameters."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
+        self.decay = decay
+        self.shadow = {
+            n: p.detach().clone().float()
+            for n, p in model.named_parameters() if p.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module, step: int = 0) -> None:
+        d = min(self.decay, (1.0 + step) / (10.0 + step))
+        for n, p in model.named_parameters():
+            if n in self.shadow:
+                self.shadow[n].mul_(d).add_(
+                    p.detach().float(), alpha=1.0 - d)
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return dict(self.shadow)
+
+    def load_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
+        self.shadow = {k: v.clone().float() for k, v in sd.items()}
+
+    def copy_to(self, model: torch.nn.Module) -> None:
+        with torch.no_grad():
+            for n, p in model.named_parameters():
+                if n in self.shadow:
+                    p.copy_(self.shadow[n].to(p.dtype))
+
+
+def strip_orig_mod(
+    state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Remove the ``torch.compile`` ``_orig_mod.`` prefix from keys."""
+    prefix = "_orig_mod."
+    return {
+        k[len(prefix):] if k.startswith(prefix) else k: v
+        for k, v in state_dict.items()
+    }
 
 
 def utcnow() -> str:

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 import torch
 
+from .cache import attach_cache
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .data import ProteinFlowMonomerDataset, collate_fn
 from .flow import per_residue_smooth_lddt, sample
@@ -32,7 +33,7 @@ from .metrics import (
     rmsd_after_alignment,
 )
 from .model import MiniSimpleFoldDiT
-from .train import EMA, attach_cache, strip_orig_mod
+from .utils import EMA, strip_orig_mod
 
 
 def _seed_everything(seed: int) -> None:
@@ -330,10 +331,10 @@ def main() -> None:
                         choices=["sde", "ode"])
     parser.add_argument("--tau", type=float, default=None)
     parser.add_argument("--eta", type=float, default=None)
-    parser.add_argument("--sample-steps", type=int, default=None)
+    parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--split", default=None)
     parser.add_argument("--max-proteins", type=int, default=None)
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--out-dir", default=None)
     parser.add_argument("--save-samples",
                         action=argparse.BooleanOptionalAction, default=None,
                         help="save samples.npz (default: evaluation.save_samples)")
@@ -342,8 +343,8 @@ def main() -> None:
     cfg = load_config(args.config)
     evaluate(cfg, checkpoint_path=args.checkpoint,
              num_samples=args.num_samples, sampler=args.sampler,
-             tau=args.tau, sample_steps=args.sample_steps, eta=args.eta,
-             max_proteins=args.max_proteins, output_dir=args.output_dir,
+             tau=args.tau, sample_steps=args.steps, eta=args.eta,
+             max_proteins=args.max_proteins, output_dir=args.out_dir,
              save_samples=args.save_samples, split=args.split,
              seed=args.seed)
 
