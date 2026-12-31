@@ -761,7 +761,7 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Table 3" in plain and "Table 4" in plain
     assert "Table 5" in plain
     assert "Table 5a" not in plain and "Table 5b" not in plain
-    assert "8-Row SDE" in plain and "★" in plain
+    assert "9-Row SDE" in plain and "★" in plain
     assert "pLDDT-reranked" in plain
     assert "3g2b-1" not in plain and "7vz2-1" not in plain
     assert "1A5R" in plain
@@ -812,11 +812,11 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     summary = json.loads(outputs["summary_json"].read_text())
     assert summary["format"] == "foldit-study-report-v1"
     assert summary["study"]["locked_tau"] == 1.0
-    assert len(summary["study"]["conditions"]) == 8
+    assert len(summary["study"]["conditions"]) == 9
     assert all(
         cond.startswith("sde:")
         for cond in summary["study"]["conditions"])
-    assert len(summary["conditions"]) == 8
+    assert len(summary["conditions"]) == 9
     assert summary["conditions"][0]["condition"] == "sde:0.01"
     assert "failure_autopsy" not in summary
     assert "failures" not in summary["baselines"]
@@ -828,7 +828,7 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert abs(rel["ID"]["ece"] - 0.0086) < 1e-9
     with open(outputs["summary_csv"], newline="") as fh:
         rows = list(csv.DictReader(fh))
-    assert len(rows) == 8
+    assert len(rows) == 9
     assert rows[0]["condition"] == "sde:0.01"
     assert not (out / "failure_autopsy.json").exists()
     assert not (out / "failure_autopsy.csv").exists()
@@ -913,7 +913,7 @@ def test_study_report_renders_four_tau_mini_grid(tmp_path: Path) -> None:
     assert "4-Row SDE" in plain
     assert "4 SDE temperatures" in plain
     assert "4 SDE τ" in plain
-    assert "8-Row SDE" not in plain
+    assert "9-Row SDE" not in plain
     summary = json.loads(outputs["summary_json"].read_text())
     assert len(summary["study"]["conditions"]) == 4
     assert summary["study"]["conditions"] == conditions

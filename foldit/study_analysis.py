@@ -39,7 +39,7 @@ from .utils import (
 # ---------------------------------------------------------------------------
 
 SDE_TEMPERATURES: tuple[float, ...] = (
-    0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5,
+    0.01, 0.1, 0.3, 0.7, 1.0, 1.25, 1.5, 2.0, 3.0,
 )
 STUDY_CONDITIONS: tuple[str, ...] = tuple(
     f"sde:{tau:g}" for tau in SDE_TEMPERATURES

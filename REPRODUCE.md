@@ -80,7 +80,7 @@ archived `sf2_mini_ens10/manifest.json` was stitched from the completed
 ensemble referenced below. Per-member wall time is ~120 min (~20 h total on
 an AMD Radeon RX 9070 XT).
 
-### Stage 2 — 8-temperature SDE τ-sweep on `valid` (`M=10 × K=25`)
+### Stage 2 — 9-temperature SDE τ-sweep on `valid` (`M=10 × K=25`)
 
 ```bash
 python -m foldit.study_analysis run \
@@ -96,10 +96,12 @@ python -m foldit.study_analysis run \
   --m-ablation 10
 ```
 
-The default 8-point SDE grid is `τ ∈ {0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0,
-1.5}`. Condition directories are written canonically (`sde_tau0.01`,
-`sde_tau1.0`, …). The reader also resolves legacy `sde_tau1` directories.
-Stage 2 does **not** require Stage 3 or Stage 4 to exist.
+The default 9-point SDE grid is `τ ∈ {0.01, 0.1, 0.3, 0.7, 1.0, 1.25, 1.5,
+2.0, 3.0}` (preserving the original 0.01–3.0 range, including the 2.0–3.0
+collapse/upturn regimes, with 1.25 resolving the 1.0→1.5 NLL/PI95 trade-off).
+Condition directories are written canonically (`sde_tau0.01`, `sde_tau1.0`,
+…). The reader also resolves legacy `sde_tau1` directories. Stage 2 does
+**not** require Stage 3 or Stage 4 to exist.
 
 ### Stage 3 — 4-rung distribution-shift ladder + SUMO-1 NMR
 

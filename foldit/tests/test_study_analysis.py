@@ -345,7 +345,9 @@ def test_parse_condition_ref_accepts_both_forms() -> None:
     assert colon.condition == "sde:0.01"
     assert colon.label == "SDE τ = 0.01"
     assert parse_condition_ref("sde:1.0").tau_label == "1"
-    assert len(sa.STUDY_CONDITIONS) == 8
+    assert len(sa.STUDY_CONDITIONS) == 9
+    assert sa.SDE_TEMPERATURES == (
+        0.01, 0.1, 0.3, 0.7, 1.0, 1.25, 1.5, 2.0, 3.0)
     assert all(
         parse_condition_ref(spec).sampler == "sde"
         for spec in sa.STUDY_CONDITIONS)
