@@ -18,6 +18,8 @@ from .plddt import (
     load_plddt_head,
     plddt_bin_centers,
 )
+from .utils import finite_std as _finite_std
+from .utils import finite_values as _finite_values
 from .utils import read_json as _read_json
 from .utils import utcnow as _utcnow
 from .utils import write_json as _write_json
@@ -50,7 +52,8 @@ def _rung_metrics(
     finite = np.isfinite(p_res) & np.isfinite(t_res)
     p_res, t_res = p_res[finite], t_res[finite]
     diff = p_res - t_res
-    ece_res = calibration_stats(plddt_res, true_res, mask, n_bins=10)["ece"]
+    cal_res = calibration_stats(plddt_res, true_res, mask, n_bins=10)
+    ece_res = cal_res["ece"]
     ece_prot = calibration_stats(
         plddt_prot, true_prot, None, n_bins=10)["ece"]
     prot_rho = spearman(
@@ -76,11 +79,8 @@ def _rung_metrics(
         "mean_true_lddt_protein": float(np.nanmean(true_prot)),
         "signed_bias_residue": (
             float(np.nanmean(diff)) if diff.size else float("nan")),
-        "mae_residue": (
-            float(np.nanmean(np.abs(diff))) if diff.size else float("nan")),
-        "rmse_residue": (
-            float(np.sqrt(np.nanmean(diff ** 2)))
-            if diff.size else float("nan")),
+        "mae_residue": float(cal_res["mae"]),
+        "rmse_residue": float(cal_res["rmse"]),
         "ece10_residue": float(ece_res),
         "ece10_protein": float(ece_prot),
         "protein_rho_vs_1mTM": float(prot_rho),
@@ -129,8 +129,8 @@ def _auroc_pair(
     return float(auroc(np.r_[sa, sb], labels))
 
 def _mean_std(values: np.ndarray) -> dict[str, Any]:
-    finite = np.asarray(values, dtype=np.float64)
-    finite = finite[np.isfinite(finite)]
+    """Summary block under the shared ``foldit.utils`` finite contract."""
+    finite = _finite_values(values)
     if finite.size == 0:
         return {
             "mean": None,
@@ -142,7 +142,7 @@ def _mean_std(values: np.ndarray) -> dict[str, Any]:
     return {
         "mean": float(finite.mean()),
         "median": float(np.median(finite)),
-        "std": float(finite.std(ddof=1)) if finite.size > 1 else 0.0,
+        "std": _finite_std(finite),
         "fraction_positive": float((finite > 0).mean()),
         "n": int(finite.size),
     }

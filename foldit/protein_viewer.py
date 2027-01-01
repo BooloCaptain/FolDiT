@@ -23,6 +23,7 @@ import numpy as np
 from .metrics import (
     calculate_tm_score,
     kabsch_align,
+    medoid_index,
     pairwise_tm,
     spearman,
 )
@@ -37,7 +38,7 @@ from .presentation import (
 from .schema import load_samples_archive, off_diagonal_upper_mean
 from .shift_cohorts import nmr_local_variance, rigid_core_rmsf
 from .uncertainty import decompose_uncertainty
-from .utils import nanmean
+from .utils import local_neighbor_mean, nanmean, pairwise_distances
 
 METHOD_ORDER: tuple[str, ...] = (
     "deep_ensemble", "single_model", "mc_dropout", "nmr",
@@ -208,22 +209,11 @@ def _single_model_uncertainty(
     draws: np.ndarray,
 ) -> tuple[np.ndarray, float]:
     """Within-model local/global distance variance across K draws."""
-    distances = np.linalg.norm(
-        draws[:, :, None, :] - draws[:, None, :, :], axis=-1)
+    distances = pairwise_distances(draws)
     within = distances.var(axis=0, ddof=1) if draws.shape[0] > 1 else (
         np.zeros(distances.shape[1:], dtype=np.float64))
     mean_distance = distances.mean(axis=0)
-    length = mean_distance.shape[0]
-    neighbours = (
-        (mean_distance <= CUTOFF) & ~np.eye(length, dtype=bool)
-    )
-    counts = neighbours.sum(axis=1)
-    local = np.divide(
-        (within * neighbours).sum(axis=1),
-        counts,
-        out=np.full(length, np.nan, dtype=np.float64),
-        where=counts > 0,
-    )
+    local = local_neighbor_mean(within, mean_distance, CUTOFF)
     return local, off_diagonal_upper_mean(within)
 
 
@@ -292,7 +282,7 @@ def _load_ensemble_like(
         draws[m, medoid_indices[m]] for m in range(draws.shape[0])
     ], axis=0)
     pair_tm = pairwise_tm([member_medoids[m] for m in range(len(member_medoids))])
-    best = int(np.argmax(pair_tm.sum(axis=1)))
+    best = medoid_index(pair_tm)
     medoid = member_medoids[best]
     n_models, n_draws = draws.shape[:2]
     n_res = draws.shape[2]
@@ -410,7 +400,7 @@ def _load_nmr(
                 np.asarray(data["nmr_medoid_index"]).reshape(-1)[0])
         else:
             tms = pairwise_tm([models[i] for i in range(models.shape[0])])
-            medoid_idx = int(np.argmax(tms.sum(axis=1)))
+            medoid_idx = medoid_index(tms)
     var_scores = nmr_local_variance(models, cutoff=CUTOFF)
     nmr_var = np.asarray(var_scores["local_variance"], dtype=np.float64)
     rmsf, core_mask, _aligned = rigid_core_rmsf(
@@ -431,8 +421,7 @@ def _load_nmr(
     )
     global_var = float("nan")
     if models.shape[0] > 1:
-        distances = np.linalg.norm(
-            models[:, :, None, :] - models[:, None, :, :], axis=-1)
+        distances = pairwise_distances(models)
         within = distances.var(axis=0, ddof=1)
         upper = np.triu_indices(models.shape[1], k=1)
         if upper[0].size:

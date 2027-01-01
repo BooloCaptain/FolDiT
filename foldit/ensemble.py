@@ -18,8 +18,10 @@ from typing import Any
 import numpy as np
 
 from .metrics import (
+    best_mirror_tm,
     calculate_tm_score,
     kabsch_align,
+    medoid_index,
     pairwise_tm,
     per_residue_lddt_hard,
 )
@@ -178,12 +180,10 @@ def _ground_truth_record(
         tms_all.append(tm_i)
         tm_medoid.append(float(tm_i[medoid]))
         for k in range(draws.shape[0]):
-            draw = draws[k]
-            positive = float(tm_i[k])
-            negative = calculate_tm_score(
-                kabsch_align(t_valid, -draw), t_valid)
-            tm_mirror.append(max(positive, negative))
-            flips += int(negative > positive)
+            _direct, best_tm, flipped = best_mirror_tm(
+                draws[k], t_valid, tm_direct=float(tm_i[k]))
+            tm_mirror.append(best_tm)
+            flips += int(flipped)
             draws_count += 1
         hard = archive["lddt_hard"]
         if hard is None:
@@ -242,11 +242,9 @@ def _consensus_record(
         medoid = int(archive["medoid"][row])
         draw = archive["coords"][row][medoid][valid]
         candidates.append(draw)
-        positive = calculate_tm_score(kabsch_align(t_valid, draw), t_valid)
-        negative = calculate_tm_score(
-            kabsch_align(t_valid, -draw), t_valid)
+        positive, best_tm, _flipped = best_mirror_tm(draw, t_valid)
         member_tm.append(positive)
-        member_mirror.append(max(positive, negative))
+        member_mirror.append(best_tm)
         hard = archive["lddt_hard"]
         if hard is not None:
             member_hard.append(
@@ -255,12 +253,9 @@ def _consensus_record(
             member_hard.append(float(per_residue_lddt_hard(
                 draw, t_valid, np.ones(draw.shape[0])).mean()))
     tm_mat = pairwise_tm(candidates)
-    best = int(np.argmax(tm_mat.sum(axis=1)))
+    best = medoid_index(tm_mat)
     ens_draw = candidates[best]
-    ens_positive = calculate_tm_score(
-        kabsch_align(t_valid, ens_draw), t_valid)
-    ens_negative = calculate_tm_score(
-        kabsch_align(t_valid, -ens_draw), t_valid)
+    ens_positive, ens_best, _flipped = best_mirror_tm(ens_draw, t_valid)
     hard_best = archives[best]["lddt_hard"]
     if hard_best is not None:
         ens_hard = float(np.asarray(
@@ -274,8 +269,7 @@ def _consensus_record(
         "member_tm_medoid_mean": float(np.mean(member_tm)),
         "ensemble_medoid_tm_mean": float(ens_positive),
         "member_tm_mirror_inv_mean": float(np.mean(member_mirror)),
-        "ensemble_medoid_tm_mirror_inv_mean": float(
-            max(ens_positive, ens_negative)),
+        "ensemble_medoid_tm_mirror_inv_mean": float(ens_best),
         "member_lddt_ca_hard_mean": float(np.mean(member_hard)),
         "ensemble_medoid_lddt_ca_hard_mean": ens_hard,
     }

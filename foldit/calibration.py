@@ -23,10 +23,13 @@ from .metrics import (
     PI95_Z,
     aligned_residue_errors,
     auroc,
+    best_mirror_tm,
     bootstrap_ci,
     calculate_tm_score,
     cv_scale_calibrated_nll,
     kabsch_align,
+    kfold_indices,
+    medoid_index,
     pairwise_distance_gaussian_nll,
     pairwise_tm,
     pearson,
@@ -42,8 +45,12 @@ from .schema import (
 from .uncertainty import decompose_uncertainty
 from .utils import compact_curve as _compact_curve
 from .utils import discover_archives as _discover_archives
+from .utils import distance_moments as _distance_moments
+from .utils import finite_std as _finite_std
+from .utils import finite_values as _finite_values
 from .utils import local_neighbor_mean as _local_neighbor_mean
 from .utils import nanmean as _nanmean
+from .utils import pairwise_distances as _pairwise_distances
 from .utils import utcnow as _utcnow
 from .utils import write_json
 
@@ -170,12 +177,8 @@ def _cv_constant_variance_nll(
             "nll": out_nll, "rms_z": out_rms_z,
             "pi95_coverage": out_cov,
         }
-    rng = np.random.default_rng(int(seed))
-    order = rng.permutation(n)
-    effective = max(1, min(int(n_folds), n))
-    folds = [
-        arr for arr in np.array_split(order, effective) if len(arr) > 0
-    ]
+    folds = kfold_indices(n, n_folds, seed)
+    effective = len(folds)
     eps = float(var_floor)
     all_idx = np.arange(n)
     for fold in folds:
@@ -248,14 +251,12 @@ def _nll_summary_entry(
 def _mean_std_across_models(
     values: Sequence[float]
 ) -> dict[str, float]:
-    arr = np.asarray(values, dtype=np.float64)
-    finite = arr[np.isfinite(arr)]
+    finite = _finite_values(values)
     if finite.size == 0:
         return {"mean": float("nan"), "std": float("nan")}
     return {
         "mean": float(finite.mean()),
-        "std": (
-            float(finite.std(ddof=1)) if finite.size > 1 else 0.0),
+        "std": _finite_std(finite),
     }
 
 
@@ -448,41 +449,50 @@ def _selective_core(uncertainties: np.ndarray, risks: np.ndarray) -> dict[str, A
 
 
 def _selective_bootstrap(
-    uncertainties: np.ndarray,
-    risks: np.ndarray,
+    uncertainty_groups: np.ndarray | Sequence[np.ndarray],
+    risk_groups: np.ndarray | Sequence[np.ndarray],
     *,
     n_boot: int,
     seed: int,
+    grouped: bool = False,
 ) -> dict[str, list[float]]:
-    n = len(uncertainties)
+    """Percentile CIs for the selective-prediction AURC and E-AURC.
+
+    With ``grouped=False`` the two inputs are 1-D arrays and individual
+    items are resampled; with ``grouped=True`` they are equal-length
+    sequences of per-protein arrays and whole groups are resampled so
+    within-protein structure is preserved.
+    """
     rng = np.random.default_rng(int(seed))
     aurc: list[float] = []
     e_aurc: list[float] = []
+    if grouped:
+        uncertainty = [
+            np.asarray(g, dtype=np.float64) for g in uncertainty_groups
+        ]
+        risks = [np.asarray(g, dtype=np.float64) for g in risk_groups]
+        if len(uncertainty) != len(risks):
+            raise ValueError("group lists must have the same length")
+        n_groups = len(uncertainty)
+        if n_groups == 0:
+            return {"aurc_ci": _ci(aurc), "e_aurc_ci": _ci(e_aurc)}
+        for _ in range(int(n_boot)):
+            idx = rng.integers(0, n_groups, n_groups)
+            x = np.concatenate([uncertainty[g] for g in idx])
+            y = np.concatenate([risks[g] for g in idx])
+            curve = risk_coverage_curve(x, y)
+            if np.isfinite(curve["aurc"]):
+                aurc.append(float(curve["aurc"]))
+                e_aurc.append(float(curve["e_aurc"]))
+        return {"aurc_ci": _ci(aurc), "e_aurc_ci": _ci(e_aurc)}
+    x_all = np.asarray(uncertainty_groups, dtype=np.float64)
+    y_all = np.asarray(risk_groups, dtype=np.float64)
+    n = len(x_all)
+    if n == 0:
+        return {"aurc_ci": _ci(aurc), "e_aurc_ci": _ci(e_aurc)}
     for _ in range(int(n_boot)):
         idx = rng.integers(0, n, n)
-        curve = risk_coverage_curve(uncertainties[idx], risks[idx])
-        if np.isfinite(curve["aurc"]):
-            aurc.append(float(curve["aurc"]))
-            e_aurc.append(float(curve["e_aurc"]))
-    return {"aurc_ci": _ci(aurc), "e_aurc_ci": _ci(e_aurc)}
-
-
-def _selective_grouped_bootstrap(
-    uncertainty_groups: Sequence[np.ndarray],
-    risk_groups: Sequence[np.ndarray],
-    *,
-    n_boot: int,
-    seed: int,
-) -> dict[str, list[float]]:
-    n_groups = len(uncertainty_groups)
-    rng = np.random.default_rng(int(seed))
-    aurc: list[float] = []
-    e_aurc: list[float] = []
-    for _ in range(int(n_boot)):
-        idx = rng.integers(0, n_groups, n_groups)
-        x = np.concatenate([uncertainty_groups[g] for g in idx])
-        y = np.concatenate([risk_groups[g] for g in idx])
-        curve = risk_coverage_curve(x, y)
+        curve = risk_coverage_curve(x_all[idx], y_all[idx])
         if np.isfinite(curve["aurc"]):
             aurc.append(float(curve["aurc"]))
             e_aurc.append(float(curve["e_aurc"]))
@@ -734,19 +744,15 @@ def run_calibration(
         ens_rmsf = np.mean(np.stack(rmsf_arrays), axis=0)
         tm_stack = np.stack(tm_draws)
         scores = decompose_uncertainty(coords_stack, cutoff)
-        model_dists = np.empty(
-            (M, K, length, length), dtype=np.float64)
+        model_means = np.empty((M, length, length), dtype=np.float64)
+        model_vars = np.empty((M, length, length), dtype=np.float64)
         for m in range(M):
-            model_dists[m] = np.linalg.norm(
-                coords_stack[m][:, :, None, :]
-                - coords_stack[m][:, None, :, :],
-                axis=-1,
-            )
-        model_means = model_dists.mean(axis=1)
-        model_vars = model_dists.var(axis=1, ddof=1)
-        mu_ens = model_dists.mean(axis=(0, 1))
-        d_true = np.linalg.norm(
-            t_valid[:, None, :] - t_valid[None, :, :], axis=-1)
+            mean_m, _var_m, var_unbiased_m = _distance_moments(
+                coords_stack[m])
+            model_means[m] = mean_m
+            model_vars[m] = var_unbiased_m
+        mu_ens = model_means.mean(axis=0)
+        d_true = _pairwise_distances(t_valid)
         upper = np.triu(np.ones((length, length), dtype=bool), k=1)
         region_masks = {
             "global": upper,
@@ -859,13 +865,12 @@ def run_calibration(
             aligned_errors.append(err_valid)
             rmsd_all.append(np.sqrt(np.nanmean(err_valid ** 2, axis=1)))
             for k in range(K):
-                draw = coords_stack[m][k]
-                positive = float(tm_stack[m, k])
-                negative = calculate_tm_score(
-                    kabsch_align(t_valid, -draw), t_valid)
-                tm_mirror_all.append(max(positive, negative))
-                flips += int(negative > positive)
-                flips_margin += int(negative > positive + 0.05)
+                positive, best_tm, flipped = best_mirror_tm(
+                    coords_stack[m][k], t_valid,
+                    tm_direct=float(tm_stack[m, k]))
+                tm_mirror_all.append(best_tm)
+                flips += int(flipped)
+                flips_margin += int(best_tm - positive > 0.05)
                 draws_count += 1
         res_err_lddt = 1.0 - hard_stack.mean(axis=(0, 1))
         res_err_ca = np.stack(aligned_errors).mean(axis=(0, 1))
@@ -875,12 +880,10 @@ def run_calibration(
             coords_stack[m][medoids[m]] for m in range(M)
         ])
         pair_tm = pairwise_tm(candidates)
-        best = int(np.argmax(pair_tm.sum(axis=1)))
+        best = medoid_index(pair_tm)
         ens_draw = candidates[best]
         tm_ens = calculate_tm_score(
             kabsch_align(t_valid, ens_draw), t_valid)
-        tm_ens_neg = calculate_tm_score(
-            kabsch_align(t_valid, -ens_draw), t_valid)
         hard_ens = float(hard_stack[best, medoids[best]].mean())
 
         bias = "_unbiased" if estimator == "unbiased" else ""
@@ -1004,31 +1007,18 @@ def run_calibration(
         pairwise_medoid_tm[i] = pair_tm
 
         if ablation_keys:
-            diff = (
-                coords_stack[:, :, :, None, :]
-                - coords_stack[:, :, None, :, :])
-            distances = np.linalg.norm(diff, axis=-1)
-            mu = distances.mean(axis=1)
-            var = distances.var(axis=1, ddof=1)
-            eye = np.eye(length, dtype=bool)
             for m_s in sorted(subsets):
                 for r, subset in enumerate(subsets[m_s]):
                     key = (m_s, r)
                     idx = list(subset)
-                    mu_s = mu[idx]
-                    var_s = var[idx]
+                    mu_s = model_means[idx]
+                    var_s = model_vars[idx]
                     within = var_s.mean(axis=0)
                     mean_dist = mu_s.mean(axis=0)
                     between = np.maximum(
                         0.0, mu_s.var(axis=0, ddof=1) - within / K)
-                    neighbours = (mean_dist <= cutoff) & ~eye
-                    counts = neighbours.sum(axis=1)
-                    local_epi_s = np.divide(
-                        (between * neighbours).sum(axis=1),
-                        counts,
-                        out=np.full(length, np.nan, dtype=np.float64),
-                        where=counts > 0,
-                    )
+                    local_epi_s = _local_neighbor_mean(
+                        between, mean_dist, cutoff)
                     global_epi_store[key][record_pos] = (
                         off_diagonal_upper_mean(between))
                     local_epi_store[key][record_pos] = local_epi_s
@@ -1300,9 +1290,9 @@ def run_calibration(
         x_all = np.concatenate(groups)
         y_all = np.concatenate(residue_risk_groups)
         core = _selective_core(x_all, y_all)
-        core.update(_selective_grouped_bootstrap(
+        core.update(_selective_bootstrap(
             groups, residue_risk_groups, n_boot=n_boot,
-            seed=seed + 500 + k_idx))
+            seed=seed + 500 + k_idx, grouped=True))
         block_res[ranker] = core
     selective_residue["1 - lddt_ca_hard"] = block_res
 
@@ -1384,7 +1374,7 @@ def run_calibration(
                 for pi in range(len(records)):
                     sub = pairwise_medoid_tm[
                         records[pi].index][np.ix_(idx, idx)]
-                    best_local = int(np.argmax(sub.sum(axis=1)))
+                    best_local = medoid_index(sub)
                     tm_ens_medoid[pi] = member_tm_medoid[
                         records[pi].index, idx[best_local]]
                 tm_ens_mean = member_tm_mean[

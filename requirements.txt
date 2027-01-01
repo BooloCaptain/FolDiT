@@ -1,5 +1,7 @@
 torch>=2.1
 numpy>=1.22
+scipy>=1.11
+biopython>=1.81
 pyyaml>=6.0
 joblib>=1.2
 fair-esm>=2.0

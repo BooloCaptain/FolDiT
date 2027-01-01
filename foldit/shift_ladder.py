@@ -79,11 +79,13 @@ from .metrics import (
     bootstrap_auroc_ci,
     calculate_tm_score,
     kabsch_align,
+    medoid_index,
     pairwise_tm,
     per_residue_lddt_hard,
     spearman,
 )
 from .uncertainty import decompose_uncertainty
+from .utils import finite_values as _finite_values
 from .utils import json_safe as _json_safe
 from .utils import nanmean as _nanmean
 from .utils import nanmedian as _nanmedian
@@ -145,17 +147,13 @@ def _flt(value: Any, default: float = float("nan")) -> float:
         return default
 
 
-def _finite_values(values: Any) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    return arr[np.isfinite(arr)]
-
-
 def _nanquantile(values: Any, q: float) -> float:
     arr = _finite_values(values)
     return float(np.quantile(arr, q)) if arr.size else float("nan")
 
 
 def _summary_stats(values: Any) -> dict[str, Any]:
+    """Summary block under the shared finite-value contract."""
     arr = _finite_values(values)
     if not arr.size:
         return {
@@ -402,7 +400,7 @@ def evaluate_proteins(
                             medoid_list.append(int(extras["medoid"]))
                         else:
                             tm_mat = pairwise_tm(samples_full)
-                            medoid = int(np.argmax(tm_mat.sum(axis=1)))
+                            medoid = medoid_index(tm_mat)
                             records.append({
                                 "id": spec.protein_id,
                                 "chain": spec.chain,
@@ -735,7 +733,7 @@ def analyze_sumo(
             tm_grid[mi, medoids[mi]] for mi in range(n_models)])
         medoid_tm_mat = pairwise_tm([
             member_medoids[mi] for mi in range(n_models)])
-        best_member = int(np.argmax(medoid_tm_mat.sum(axis=1)))
+        best_member = medoid_index(medoid_tm_mat)
         tm_ens_medoid = float(member_tm_medoid[best_member])
         hard = per_residue_lddt_hard(
             draws, gt, mask_ones, cutoff=LADDER_CUTOFF)

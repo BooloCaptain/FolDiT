@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 import numpy as np
 import torch
+from scipy.spatial.distance import cdist
 
 
 class EMA:
@@ -118,25 +119,98 @@ def get_path(
     return current
 
 
+def finite_values(values: Any) -> np.ndarray:
+    """Return the finite entries of ``values`` as a 1-D float64 array.
+
+    This is the single finite-filtering contract for numeric summaries:
+    ``np.isfinite`` filtering drops ``NaN`` and ``±inf``, input order is
+    preserved and the result is always 1-D.
+    """
+    if isinstance(values, np.ndarray):
+        arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    else:
+        arr = np.asarray(list(values), dtype=np.float64).reshape(-1)
+    return arr[np.isfinite(arr)]
+
+
 def nanmean(values: Any) -> float:
-    """Mean of finite values (NaN when none are finite)."""
-    arr = np.asarray(list(values), dtype=np.float64)
-    finite = arr[np.isfinite(arr)]
-    return float(finite.mean()) if finite.size else float("nan")
+    """Mean of finite values (``nan`` when none are finite)."""
+    arr = finite_values(values)
+    return float(arr.mean()) if arr.size else float("nan")
 
 
 def nanmedian(values: Any) -> float:
-    """Median of finite values (NaN when none are finite)."""
-    arr = np.asarray(list(values), dtype=np.float64)
-    finite = arr[np.isfinite(arr)]
-    return float(np.median(finite)) if finite.size else float("nan")
+    """Median of finite values (``nan`` when none are finite)."""
+    arr = finite_values(values)
+    return float(np.median(arr)) if arr.size else float("nan")
+
+
+def finite_std(values: Any, *, ddof: int = 1) -> float:
+    """Standard deviation of finite values.
+
+    Returns ``nan`` when no value is finite and ``0.0`` when the sample has
+    no degrees of freedom left (e.g. a single value with ``ddof=1``).
+    """
+    arr = finite_values(values)
+    if not arr.size:
+        return float("nan")
+    if int(ddof) >= arr.size:
+        return 0.0
+    return float(arr.std(ddof=int(ddof)))
 
 
 def pairwise_distances(x: np.ndarray) -> np.ndarray:
-    """Pairwise Euclidean distances over the last spatial dimension."""
+    """Euclidean distance matrix over the last spatial dimension.
+
+    Accepts ``(..., L, D)`` input and returns ``(..., L, L)``.  Each leading
+    slice is evaluated with :func:`scipy.spatial.distance.cdist` so no
+    ``(..., L, L, D)`` broadcast temporary is materialised and float64
+    precision is preserved.
+    """
     arr = np.asarray(x, dtype=np.float64)
-    diff = arr[..., :, None, :] - arr[..., None, :, :]
-    return np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0))
+    if arr.ndim < 2:
+        raise ValueError("x must have shape (..., L, D)")
+    if arr.ndim == 2:
+        return cdist(arr, arr)
+    length = arr.shape[-2]
+    flat = arr.reshape(-1, length, arr.shape[-1])
+    out = np.empty((flat.shape[0], length, length), dtype=np.float64)
+    for i in range(flat.shape[0]):
+        out[i] = cdist(flat[i], flat[i])
+    return out.reshape(arr.shape[:-2] + (length, length))
+
+
+def distance_moments(
+    coords: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-draw pairwise-distance mean and variance for one model.
+
+    ``coords`` has shape ``(K, L, 3)``.  Returns ``(mean, var, var_unbiased)``
+    each of shape ``(L, L)``, matching ``np.mean``/``np.var`` over the draw
+    axis bit for bit while computing each distance matrix with
+    :func:`scipy.spatial.distance.cdist` in two passes so only ``O(L^2)``
+    temporaries are allocated.  ``var_unbiased`` is ``nan`` when ``K < 2``.
+    """
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[-1] != 3:
+        raise ValueError("coords must have shape (K, L, 3)")
+    draws, length = arr.shape[:2]
+    if draws < 1:
+        raise ValueError("need at least one draw")
+    total = np.zeros((length, length), dtype=np.float64)
+    for d in range(draws):
+        total += cdist(arr[d], arr[d])
+    mean = total / draws
+    sq = np.zeros((length, length), dtype=np.float64)
+    for d in range(draws):
+        dev = cdist(arr[d], arr[d]) - mean
+        sq += dev * dev
+    var = sq / draws
+    if draws > 1:
+        var_unbiased = sq / (draws - 1)
+    else:
+        var_unbiased = np.full((length, length), np.nan, dtype=np.float64)
+    return mean, var, var_unbiased
 
 
 def compact_curve(

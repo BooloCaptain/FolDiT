@@ -22,10 +22,10 @@ from .embedders import resolve_embedder_spec
 from .flow import build_multicopy_batch, sample, training_step
 from .metrics import (bond_len_err, calculate_gdt_ts, calculate_steric_clashes,
                       calculate_tm_score, chirality_right_pct,
-                      helix_labels_from_ca, kabsch_align, mean_ignore_nan,
+                      helix_labels_from_ca, kabsch_align,
                       rmsd_after_alignment)
 from .model import MiniSimpleFoldDiT, count_parameters
-from .utils import EMA, strip_orig_mod
+from .utils import EMA, nanmean, strip_orig_mod
 
 
 def seed_everything(seed: int) -> None:
@@ -88,11 +88,11 @@ def validate_sampled(model, loader, cfg: Config, device,
         torch.set_rng_state(cpu_rng)
         if cuda_rng is not None:
             torch.cuda.set_rng_state(cuda_rng)
-    return {"val_tm": mean_ignore_nan(tms), "val_rmsd": mean_ignore_nan(rmsds),
-            "val_gdt": mean_ignore_nan(gdts),
-            "val_bond_len_err": mean_ignore_nan(bonds),
-            "val_clash": mean_ignore_nan(clashes),
-            "val_chirality_right_pct": mean_ignore_nan(chir),
+    return {"val_tm": nanmean(tms), "val_rmsd": nanmean(rmsds),
+            "val_gdt": nanmean(gdts),
+            "val_bond_len_err": nanmean(bonds),
+            "val_clash": nanmean(clashes),
+            "val_chirality_right_pct": nanmean(chir),
             "val_n_proteins": n}
 
 

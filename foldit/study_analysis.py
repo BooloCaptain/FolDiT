@@ -23,11 +23,18 @@ from typing import Any
 
 import numpy as np
 
-from .metrics import kabsch_align, rmsd_after_alignment, spearman
+from .metrics import (
+    kabsch_align,
+    pairwise_rmsd,
+    rmsd_after_alignment,
+    spearman,
+)
 from .schema import read_per_protein_json
 from .utils import (
+    finite_values,
     get_path,
     nanmean,
+    nanmedian,
     number,
     read_json,
     utcnow,
@@ -965,19 +972,10 @@ def length_extrap_bin_label(lo: int, hi: int) -> str:
     return f"{lo}-{hi}"
 
 
-def _finite_vector(values: Any) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    return arr[np.isfinite(arr)]
-
-
-def _finite_mean(values: Any) -> float:
-    arr = _finite_vector(values)
-    return float(arr.mean()) if arr.size else float("nan")
-
-
-def _finite_median(values: Any) -> float:
-    arr = _finite_vector(values)
-    return float(np.median(arr)) if arr.size else float("nan")
+# Finite-aggregation aliases on the shared ``foldit.utils`` contract.
+_finite_vector = finite_values
+_finite_mean = nanmean
+_finite_median = nanmedian
 
 
 def _length_extrap_sidecar(
@@ -1045,14 +1043,13 @@ def _length_extrap_per_protein(
         aligned = kabsch_align(truth, samples[med])
         out["rmsd_medoid"][idx] = rmsd_after_alignment(aligned, truth)
         out["rmsf_mean"][idx] = _finite_mean(rmsf[idx, :length][mask])
-        pair = []
-        for i in range(k_total):
-            for j in range(i + 1, k_total):
-                aligned_pair = kabsch_align(samples[i], samples[j])
-                pair.append(
-                    rmsd_after_alignment(aligned_pair, samples[i]))
-        out["pairwise_rmsd_mean"][idx] = (
-            float(np.mean(pair)) if pair else float("nan"))
+        if k_total > 1:
+            rmsd_mat = pairwise_rmsd(samples)
+            upper = np.triu_indices(k_total, k=1)
+            out["pairwise_rmsd_mean"][idx] = float(
+                np.mean(rmsd_mat[upper]))
+        else:
+            out["pairwise_rmsd_mean"][idx] = float("nan")
     return out
 
 

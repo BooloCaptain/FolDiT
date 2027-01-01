@@ -15,9 +15,10 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from .cache import DedupESMCacheReader, sequence_checksum
 from .config import is_eval_split, resolve_split_filters
 from .embedders import DEFAULT_EMBED_DIM
-from .metrics import kabsch_align, rmsd_after_alignment
+from .metrics import pairwise_rmsd
 
-BOND_MIN, BOND_MAX = 2.0, 4.5
+CA_BOND_MIN = 2.0
+CA_BOND_MAX = 4.5
 
 
 def _record_key(record: Mapping[str, Any]) -> tuple[str, str]:
@@ -52,21 +53,6 @@ def _load_ca_and_finite_mask(
     raw_mask = np.asarray(mask_mmap[offset: offset + length], dtype=np.uint8)
     finite = np.isfinite(ca).all(axis=-1)
     return ca, (raw_mask > 0) & finite
-
-
-def _pairwise_rmsd(
-    coords_a: np.ndarray,
-    mask_a: np.ndarray,
-    coords_b: np.ndarray,
-    mask_b: np.ndarray,
-) -> float:
-    """Proper-rotation Kabsch C-alpha RMSD on the shared finite mask."""
-    shared = mask_a & mask_b
-    if int(shared.sum()) < 3:
-        return float("inf")
-    reference = coords_a[shared]
-    aligned = kabsch_align(reference, coords_b[shared])
-    return float(rmsd_after_alignment(aligned, reference))
 
 
 def deduplicate_records_by_sequence(
@@ -125,12 +111,8 @@ def deduplicate_records_by_sequence(
             coords.append(ca)
             masks.append(mask)
         count = len(members)
-        dist = np.zeros((count, count), dtype=np.float64)
-        for i in range(count):
-            for j in range(i + 1, count):
-                value = _pairwise_rmsd(
-                    coords[i], masks[i], coords[j], masks[j])
-                dist[i, j] = dist[j, i] = value
+        dist = pairwise_rmsd(
+            np.stack(coords, axis=0), np.stack(masks, axis=0))
         mean = dist.sum(axis=1) / max(count - 1, 1)
         finite = np.isfinite(mean)
         if bool(finite.any()):
@@ -154,8 +136,8 @@ def deduplicate_records_by_sequence(
 
 
 def compute_masks_and_segments(coords: np.ndarray, raw_mask: np.ndarray,
-                               bond_min: float = BOND_MIN,
-                               bond_max: float = BOND_MAX):
+                               bond_min: float = CA_BOND_MIN,
+                               bond_max: float = CA_BOND_MAX):
     """Return (mask_1d [L], segment_ids [L]) with breaks at gaps/bad bonds."""
     L = coords.shape[0]
     finite = np.isfinite(coords).all(axis=-1).astype(np.float32)

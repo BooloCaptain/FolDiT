@@ -70,6 +70,9 @@ def _write_single_dir(root: Path, *, k: int = 4, seed: int = 3) -> Path:
     for i in range(len(IDS)):
         coords[i] = true[i][None] + rng.normal(
             scale=0.15, size=(k, LMAX, 3))
+    lddt_row = np.linspace(0.6, 0.9, LMAX, dtype=np.float32)
+    lddt_hard = np.broadcast_to(
+        lddt_row, (len(IDS), k, LMAX)).astype(np.float32).copy()
     root.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         root / "samples.npz",
@@ -80,7 +83,7 @@ def _write_single_dir(root: Path, *, k: int = 4, seed: int = 3) -> Path:
         ids=np.array(IDS),
         chains=np.array(CHAINS),
         lengths=np.array(LENGTHS, dtype=np.int64),
-        lddt_hard=np.full((len(IDS), k, LMAX), 0.8, dtype=np.float32),
+        lddt_hard=lddt_hard,
         tm_vs_true=np.full((len(IDS), k), 0.75, dtype=np.float32),
     )
     return root

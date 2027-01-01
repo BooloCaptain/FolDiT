@@ -14,9 +14,9 @@ from typing import Dict, List
 import numpy as np
 
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
+from .data import CA_BOND_MAX, CA_BOND_MIN
 
 CA_IDX = 2
-BOND_MIN, BOND_MAX = 2.0, 4.5
 STORE_MIN_LEN = 10
 
 
@@ -62,7 +62,8 @@ def _parse_one(args):
         missing_frac = n_missing / max(L, 1)
         if L > 1 and finite:
             d = np.linalg.norm(ca[1:] - ca[:-1], axis=-1)
-            bad = ~np.isfinite(d) | (d > BOND_MAX) | (d < BOND_MIN)
+            bad = (
+                ~np.isfinite(d) | (d > CA_BOND_MAX) | (d < CA_BOND_MIN))
         else:
             bad = np.zeros(max(L - 1, 0), dtype=bool)
         entry = {
@@ -131,7 +132,7 @@ def prepare_split(dataset_dir: str, split: str, parsed_dir: str,
         np.zeros((0,), dtype=np.uint8).tofile(mask_path)
     meta = {"format": "mini-simplefold-parsed-sidecar-v1", "split": split,
             "store_min_len": STORE_MIN_LEN, "store_max_len": int(store_max_len),
-            "bond_min": BOND_MIN, "bond_max": BOND_MAX,
+            "bond_min": CA_BOND_MIN, "bond_max": CA_BOND_MAX,
             "num_chains": len(meta_records), "total_rows": row_cursor,
             "records": meta_records}
     tmp = out_dir / f"{split}_meta.json.tmp"

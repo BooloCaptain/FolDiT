@@ -4,20 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-
-def _local_average(
-    matrix: np.ndarray,
-    mask: np.ndarray,
-    counts: np.ndarray,
-) -> np.ndarray:
-    """Average rows of ``matrix`` over each residue's neighbor mask."""
-    sums = (matrix * mask).sum(axis=1)
-    return np.divide(
-        sums,
-        counts,
-        out=np.full(len(sums), np.nan),
-        where=counts > 0,
-    )
+from .utils import distance_moments, local_neighbor_mean
 
 
 def decompose_uncertainty(
@@ -41,6 +28,13 @@ def decompose_uncertainty(
         ``local_*``/``neighbor_count`` companions) plus finite-K
         bias-corrected fields (``*_unbiased``). Unbiased fields are NaN when
         ``M < 2`` or ``K < 2``.
+
+    Notes
+    -----
+    Pairwise distances are evaluated draw-by-draw with
+    :func:`scipy.spatial.distance.cdist` (via :func:`utils.distance_moments`)
+    so peak temporary memory is ``O(M * L^2)`` rather than the
+    ``O(M * K * L^2 * 3)`` broadcast temporary used previously.
     """
     x = np.asarray(samples, dtype=np.float64)
     if (
@@ -54,35 +48,42 @@ def decompose_uncertainty(
     if not np.isfinite(x).all() or not np.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Need finite coordinates and a positive, finite cutoff")
 
-    distances = np.linalg.norm(x[:, :, :, None] - x[:, :, None, :], axis=-1)
-    model_means = distances.mean(axis=1)
-    within = distances.var(axis=1).mean(axis=0)
+    m_count, k_count, length = x.shape[:3]
+    model_means = np.empty((m_count, length, length), dtype=np.float64)
+    within_stack = np.empty((m_count, length, length), dtype=np.float64)
+    unbiased = m_count >= 2 and k_count >= 2
+    wu_stack = (
+        np.empty((m_count, length, length), dtype=np.float64)
+        if unbiased else None
+    )
+    for m in range(m_count):
+        mean_m, var_m, var_unbiased_m = distance_moments(x[m])
+        model_means[m] = mean_m
+        within_stack[m] = var_m
+        if wu_stack is not None:
+            wu_stack[m] = var_unbiased_m
+
+    within = within_stack.mean(axis=0)
     between = model_means.var(axis=0)
     total = within + between
 
     # Same predicted neighborhood for every model; self-pairs are excluded.
     mean_distance = model_means.mean(axis=0)
-    length = x.shape[2]
-    neighbors = (mean_distance <= cutoff) & ~np.eye(length, dtype=bool)
-    counts = neighbors.sum(axis=1)
-
-    local_within = _local_average(within, neighbors, counts)
-    local_between = _local_average(between, neighbors, counts)
+    local_within = local_neighbor_mean(within, mean_distance, cutoff)
+    local_between = local_neighbor_mean(between, mean_distance, cutoff)
     local_total = local_within + local_between
 
-    if x.shape[0] >= 2 and x.shape[1] >= 2:
-        within_unbiased = distances.var(axis=1, ddof=1).mean(axis=0)
+    if wu_stack is not None:
+        within_unbiased = wu_stack.mean(axis=0)
         mean_var = model_means.var(axis=0, ddof=1)
         between_unbiased = np.maximum(
-            0.0, mean_var - within_unbiased / x.shape[1]
+            0.0, mean_var - within_unbiased / k_count
         )
         total_unbiased = within_unbiased + between_unbiased
-        local_within_unbiased = _local_average(
-            within_unbiased, neighbors, counts
-        )
-        local_between_unbiased = _local_average(
-            between_unbiased, neighbors, counts
-        )
+        local_within_unbiased = local_neighbor_mean(
+            within_unbiased, mean_distance, cutoff)
+        local_between_unbiased = local_neighbor_mean(
+            between_unbiased, mean_distance, cutoff)
         local_total_unbiased = local_within_unbiased + local_between_unbiased
     else:
         nan_matrix = np.full((length, length), np.nan, dtype=np.float64)
@@ -93,6 +94,9 @@ def decompose_uncertainty(
         local_within_unbiased = nan_vector.copy()
         local_between_unbiased = nan_vector.copy()
         local_total_unbiased = nan_vector.copy()
+
+    neighbors = (mean_distance <= cutoff) & ~np.eye(length, dtype=bool)
+    counts = neighbors.sum(axis=1)
 
     return {
         "within": within,

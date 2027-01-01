@@ -16,11 +16,15 @@ import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from Bio.Align import PairwiseAligner, substitution_matrices
 
+from .data import CA_BOND_MAX, CA_BOND_MIN
+from .metrics import kabsch_fit, medoid_index, pairwise_tm
 from .uncertainty import decompose_uncertainty
 from .utils import read_json as _read_json
 from .utils import utcnow as _utcnow
@@ -64,34 +68,43 @@ for _idx, _char in enumerate(STANDARD_AA.encode("ascii"), start=1):
     _AA_CODE_LUT[_char] = _idx
 
 
-_BLOSUM62_ALPHABET = "ARNDCQEGHILKMFPSTWYV"
-_BLOSUM62_SCORES: tuple[tuple[int, ...], ...] = (
-    (4,-1,-2,-2,0,-1,-1,0,-2,-1,-1,-1,-1,-2,-1,1,0,-3,-2,0),
-    (-1,5,0,-2,-3,1,0,-2,0,-3,-2,2,-1,-3,-2,-1,-1,-3,-2,-3),
-    (-2,0,6,1,-3,0,0,0,1,-3,-3,0,-2,-3,-2,1,0,-4,-2,-3),
-    (-2,-2,1,6,-3,0,2,-1,-1,-3,-4,-1,-3,-3,-1,0,-1,-4,-3,-3),
-    (0,-3,-3,-3,9,-3,-4,-3,-3,-1,-1,-3,-1,-2,-3,-1,-1,-2,-2,-1),
-    (-1,1,0,0,-3,5,2,-2,0,-3,-2,1,0,-3,-1,0,-1,-2,-1,-2),
-    (-1,0,0,2,-4,2,5,-2,0,-3,-3,1,-2,-3,-1,0,-1,-3,-2,-2),
-    (0,-2,0,-1,-3,-2,-2,6,-2,-4,-4,-2,-3,-3,-2,0,-2,-2,-3,-3),
-    (-2,0,1,-1,-3,0,0,-2,8,-3,-3,-1,-2,-1,-2,-1,-2,-2,2,-3),
-    (-1,-3,-3,-3,-1,-3,-3,-4,-3,4,2,-3,1,0,-3,-2,-1,-3,-1,3),
-    (-1,-2,-3,-4,-1,-2,-3,-4,-3,2,4,-2,2,0,-3,-2,-1,-2,-1,1),
-    (-1,2,0,-1,-3,1,1,-2,-1,-3,-2,5,-1,-3,-1,0,-1,-3,-2,-2),
-    (-1,-1,-2,-3,-1,0,-2,-3,-2,1,2,-1,5,0,-2,-1,-1,-1,-1,1),
-    (-2,-3,-3,-3,-2,-3,-3,-3,-1,0,0,-3,0,6,-4,-2,-2,1,3,-1),
-    (-1,-2,-2,-1,-3,-1,-1,-2,-2,-3,-3,-1,-2,-4,7,-1,-1,-4,-3,-2),
-    (1,-1,1,0,-1,0,0,0,-1,-2,-2,0,-1,-2,-1,4,1,-3,-2,-2),
-    (0,-1,0,-1,-1,-1,-1,-2,-2,-1,-1,-1,-1,-2,-1,1,5,-2,-2,0),
-    (-3,-3,-4,-4,-2,-2,-3,-2,-2,-3,-2,-3,-1,1,-4,-3,-2,11,2,-3),
-    (-2,-2,-2,-3,-2,-1,-2,-3,2,-1,-1,-2,-1,3,-3,-2,-2,2,7,-1),
-    (0,-3,-3,-3,-1,-2,-2,-3,-3,3,1,-2,1,-1,-2,-2,0,-3,-1,4),
-)
-_BLOSUM62_LUT: list[list[int]] = [[-1] * 26 for _ in range(26)]
-for _bi, _ba in enumerate(_BLOSUM62_ALPHABET):
-    for _bj, _bb in enumerate(_BLOSUM62_ALPHABET):
-        _BLOSUM62_LUT[ord(_ba) - 65][ord(_bb) - 65] = int(
-            _BLOSUM62_SCORES[_bi][_bj])
+_ALIGNMENT_ALPHABET = STANDARD_AA + "X"
+
+
+@lru_cache(maxsize=None)
+def _blosum62_matrix() -> substitution_matrices.Array:
+    """BLOSUM62 on the standard 20 residues plus an unknown-residue row.
+
+    The ``X`` row/column scores ``-1`` against every symbol, reproducing the
+    legacy lookup-table treatment of non-standard residues, while the
+    standard-residue block is copied from BioPython's ``BLOSUM62``.
+    """
+    source = substitution_matrices.load("BLOSUM62")
+    values = np.full((21, 21), -1.0, dtype=np.float64)
+    for i, a in enumerate(STANDARD_AA):
+        for j, b in enumerate(STANDARD_AA):
+            values[i, j] = float(source[a, b])
+    matrix = substitution_matrices.Array(
+        alphabet=_ALIGNMENT_ALPHABET, dims=2)
+    matrix[:] = values
+    return matrix
+
+
+@lru_cache(maxsize=None)
+def _local_aligner(gap_open: int, gap_extend: int) -> PairwiseAligner:
+    """Local BLOSUM62 aligner with affine gaps (open ``gap_open``)."""
+    aligner = PairwiseAligner()
+    aligner.mode = "local"
+    aligner.substitution_matrix = _blosum62_matrix()
+    aligner.open_gap_score = -int(gap_open)
+    aligner.extend_gap_score = -int(gap_extend)
+    return aligner
+
+
+def _clean_sequence(seq: str) -> str:
+    """Upper-case and map non-standard residues to the unknown symbol ``X``."""
+    return "".join(
+        ch if ch in STANDARD_AA else "X" for ch in str(seq).upper())
 
 
 def kmer_codes(seq: str, k: int = 5) -> np.ndarray:
@@ -105,43 +118,6 @@ def kmer_codes(seq: str, k: int = 5) -> np.ndarray:
     weights = (32 ** np.arange(k - 1, -1, -1)).astype(np.uint32)
     return np.ascontiguousarray(windows @ weights)
 
-def sliding_identity(
-    a: str,
-    b: str,
-    min_overlap: int | None = None,
-) -> float:
-    """Best ungapped sliding-window sequence identity between ``a`` and ``b``.
-
-    All diagonal offsets are scanned and the overlap must cover the full
-    shorter sequence by default (a sliding window of the shorter sequence
-    across the longer one).
-    """
-    a_arr = np.frombuffer(
-        str(a).upper().encode("ascii", "ignore"), dtype=np.uint8)
-    b_arr = np.frombuffer(
-        str(b).upper().encode("ascii", "ignore"), dtype=np.uint8)
-    la, lb = len(a_arr), len(b_arr)
-    if la == 0 or lb == 0:
-        return 0.0
-    if la > lb:
-        a_arr, b_arr = b_arr, a_arr
-        la, lb = lb, la
-    if min_overlap is None:
-        min_overlap = la
-    best = 0.0
-    for offset in range(-(la - 1), lb):
-        b0 = max(0, offset)
-        a0 = max(0, -offset)
-        overlap = min(la - a0, lb - b0)
-        if overlap < int(min_overlap):
-            continue
-        matches = int(np.count_nonzero(
-            a_arr[a0:a0 + overlap] == b_arr[b0:b0 + overlap]))
-        ident = matches / float(overlap)
-        if ident > best:
-            best = ident
-    return float(best)
-
 def local_alignment_identity(
     a: str,
     b: str,
@@ -152,9 +128,14 @@ def local_alignment_identity(
     """BLOSUM62 affine-gap Smith-Waterman identity over shorter sequence.
 
     Mirrors ProteinFlow's clustering basis (``mmseqs easy-cluster
-    --min-seq-id 0.3``): BLOSUM62 with affine gaps (open 11, extend 1) is
-    used to obtain the optimal local alignment, and the reported identity
-    is exact identical matches divided by the shorter sequence length.
+    --min-seq-id 0.3``): :class:`Bio.Align.PairwiseAligner` in local mode
+    with BLOSUM62 and affine gaps (open 11, extend 1) yields the optimal
+    local alignment, and the reported identity is exact identical matches
+    divided by the shorter sequence length.  Non-standard letters are
+    mapped to the unknown symbol ``X`` for scoring only (``-1`` against
+    every symbol, matching the legacy lookup-table semantics) while the
+    match count is taken over the original residue letters; empty inputs
+    and no-alignment outcomes both give ``0.0``.
     """
     sa = str(a).upper()
     sb = str(b).upper()
@@ -162,109 +143,20 @@ def local_alignment_identity(
         return 0.0
     if len(sa) > len(sb):
         sa, sb = sb, sa
-    n, m = len(sa), len(sb)
-    ca = [ord(ch) - 65 for ch in sa]
-    cb = [ord(ch) - 65 for ch in sb]
-    neg = -10 ** 7
-    m_mat = [[0] * (m + 1) for _ in range(n + 1)]
-    x_mat = [[neg] * (m + 1) for _ in range(n + 1)]
-    y_mat = [[neg] * (m + 1) for _ in range(n + 1)]
-    tm = [bytearray(m + 1) for _ in range(n + 1)]
-    tx = [bytearray(m + 1) for _ in range(n + 1)]
-    ty = [bytearray(m + 1) for _ in range(n + 1)]
-    best_score = 0
-    best_state = 0
-    best_i = 0
-    best_j = 0
-    for i in range(1, n + 1):
-        ai = ca[i - 1]
-        lut = _BLOSUM62_LUT[ai]
-        pm, px, py = m_mat[i - 1], x_mat[i - 1], y_mat[i - 1]
-        rm, rx, ry = m_mat[i], x_mat[i], y_mat[i]
-        rtm, rtx, rty = tm[i], tx[i], ty[i]
-        for j in range(1, m + 1):
-            score = lut[cb[j - 1]]
-            bm = pm[j - 1]
-            src = 1
-            if px[j - 1] > bm:
-                bm = px[j - 1]
-                src = 2
-            if py[j - 1] > bm:
-                bm = py[j - 1]
-                src = 3
-            vm = bm + score
-            if vm > 0:
-                rm[j] = vm
-                rtm[j] = src
-                if vm > best_score:
-                    best_score = vm
-                    best_state = 1
-                    best_i = i
-                    best_j = j
-            c1 = pm[j] - gap_open
-            c2 = px[j] - gap_extend
-            c3 = py[j] - gap_open
-            bx = c1
-            src = 1
-            if c2 > bx:
-                bx = c2
-                src = 2
-            if c3 > bx:
-                bx = c3
-                src = 3
-            if bx > 0:
-                rx[j] = bx
-                rtx[j] = src
-                if bx > best_score:
-                    best_score = bx
-                    best_state = 2
-                    best_i = i
-                    best_j = j
-            c1 = rm[j - 1] - gap_open
-            c2 = ry[j - 1] - gap_extend
-            c3 = rx[j - 1] - gap_open
-            by = c1
-            src = 1
-            if c2 > by:
-                by = c2
-                src = 2
-            if c3 > by:
-                by = c3
-                src = 3
-            if by > 0:
-                ry[j] = by
-                rty[j] = src
-                if by > best_score:
-                    best_score = by
-                    best_state = 3
-                    best_i = i
-                    best_j = j
-    if best_score <= 0:
+    alignments = _local_aligner(int(gap_open), int(gap_extend)).align(
+        _clean_sequence(sa), _clean_sequence(sb))
+    if len(alignments) == 0:
         return 0.0
-    i, j, state = best_i, best_j, best_state
+    coords = np.asarray(alignments[0].coordinates)
     matches = 0
-    while state:
-        if state == 1:
-            if i <= 0 or j <= 0 or m_mat[i][j] <= 0:
-                break
-            matches += int(ca[i - 1] == cb[j - 1])
-            src = tm[i][j]
-            i -= 1
-            j -= 1
-            state = int(src)
-        elif state == 2:
-            if i <= 0 or x_mat[i][j] <= 0:
-                break
-            src = tx[i][j]
-            i -= 1
-            state = int(src)
-        else:
-            if j <= 0 or y_mat[i][j] <= 0:
-                break
-            src = ty[i][j]
-            j -= 1
-            state = int(src)
-    return float(matches) / float(n)
+    for k in range(coords.shape[1] - 1):
+        a0, a1 = int(coords[0, k]), int(coords[0, k + 1])
+        b0, b1 = int(coords[1, k]), int(coords[1, k + 1])
+        if a1 - a0 == b1 - b0:
+            matches += sum(
+                1 for x, y in zip(sa[a0:a1], sb[b0:b1], strict=True)
+                if x == y)
+    return float(matches) / float(len(sa))
 
 def query_max_identity(
     queries: Sequence[str],
@@ -686,7 +578,7 @@ def parse_mmcif_models(text: str) -> dict[int, dict[str, dict[str, Any]]]:
                     n_breaks += 1
                     continue
                 dist = float(np.linalg.norm(coords[k] - coords[k - 1]))
-                if dist < 2.0 or dist > 4.5:
+                if dist < CA_BOND_MIN or dist > CA_BOND_MAX:
                     n_breaks += 1
             out[model][chain] = {
                 "chain": str(chain),
@@ -740,24 +632,6 @@ def nmr_local_variance(
             scores["mean_distance"], dtype=np.float64),
     }
 
-def _fit_rigid(
-    moving: np.ndarray,
-    target: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    moving = np.asarray(moving, dtype=np.float64)
-    target = np.asarray(target, dtype=np.float64)
-    m_mean = moving.mean(axis=0)
-    t_mean = target.mean(axis=0)
-    mc = moving - m_mean
-    tc = target - t_mean
-    u, _, vh = np.linalg.svd(mc.T @ tc)
-    rot = u @ vh
-    if np.linalg.det(rot) < 0:
-        vh[-1, :] *= -1.0
-        rot = u @ vh
-    trans = t_mean - m_mean @ rot
-    return rot, trans
-
 def rigid_core_rmsf(
     models: np.ndarray,
     *,
@@ -779,7 +653,7 @@ def rigid_core_rmsf(
         raise ValueError("Need at least two models and two residues")
     if ref_index is None:
         tms = pairwise_tm([arr[i] for i in range(k)])
-        ref_index = int(np.argmax(tms.sum(axis=1)))
+        ref_index = medoid_index(tms)
     ref = arr[int(ref_index)]
     core = np.ones(length, dtype=bool)
     rmsf = np.zeros(length, dtype=np.float64)
@@ -789,7 +663,7 @@ def rigid_core_rmsf(
             core = np.ones(length, dtype=bool)
         new_aligned = np.empty_like(arr)
         for idx in range(k):
-            rot, trans = _fit_rigid(arr[idx][core], ref[core])
+            rot, trans = kabsch_fit(arr[idx][core], ref[core])
             new_aligned[idx] = arr[idx] @ rot + trans
         aligned = new_aligned
         mean = aligned.mean(axis=0)
@@ -808,7 +682,7 @@ def rigid_core_rmsf(
 def select_model_medoid(models: np.ndarray) -> int:
     arr = np.asarray(models, dtype=np.float64)
     tms = pairwise_tm([arr[i] for i in range(arr.shape[0])])
-    return int(np.argmax(tms.sum(axis=1)))
+    return medoid_index(tms)
 
 def _http_json(
     url: str,

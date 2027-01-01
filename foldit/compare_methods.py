@@ -28,6 +28,8 @@ import numpy as np
 
 from .metrics import (
     auroc,
+    e_aurc,
+    medoid_index,
     pairwise_distance_gaussian_nll,
     pairwise_tm,
     cv_scale_calibrated_nll,
@@ -254,7 +256,7 @@ def load_distance_method(
                 for m in range(M)
             ], axis=0)
             pair_mat = pairwise_tm(candidates)
-            best_m = int(np.argmax(pair_mat.sum(axis=1)))
+            best_m = medoid_index(pair_mat)
             sel_idx = best_m * K + int(medoid_stack[best_m, i])
             protein_tm_selected[i] = float(tm_draws[sel_idx])
         else:
@@ -472,6 +474,14 @@ def load_plddt_methods(
 def _roc_curve(
     scores: Any, labels: Any, *, max_points: int = 100
 ) -> dict[str, Any]:
+    """Tie-grouped ROC curve with exact AUC and display downsampling.
+
+    Equal scores are collapsed into one threshold point so the trapezoidal
+    area of the full polyline equals :func:`foldit.metrics.auroc` exactly;
+    ``max_points`` downsampling is applied to the returned curve points
+    only, never before the AUC is computed.
+    """
+    empty = {"fpr": [0.0, 1.0], "tpr": [0.0, 1.0], "auc": float("nan")}
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
     y = np.asarray(labels).reshape(-1).astype(bool)
     keep = np.isfinite(s)
@@ -479,76 +489,30 @@ def _roc_curve(
     y = y[keep]
     auc = auroc(s, y)
     if not np.isfinite(auc) or len(s) == 0:
-        return {"fpr": [0.0, 1.0], "tpr": [0.0, 1.0], "auc": float("nan")}
+        return empty
+    pos = float(y.sum())
+    neg = float(len(y) - pos)
+    if pos <= 0 or neg <= 0:
+        return empty
     order = np.argsort(-s, kind="mergesort")
     ys = y[order].astype(np.float64)
-    pos = float(ys.sum())
-    neg = float(len(ys) - pos)
-    if pos <= 0 or neg <= 0:
-        return {"fpr": [0.0, 1.0], "tpr": [0.0, 1.0], "auc": float("nan")}
-    tp = np.cumsum(ys)
-    fp = np.cumsum(1.0 - ys)
-    fpr = np.concatenate([[0.0], fp / neg])
-    tpr = np.concatenate([[0.0], tp / pos])
-    points = np.column_stack([fpr, tpr])
-    # Keep only points where the curve changes.
-    changed = np.ones(len(points), dtype=bool)
-    if len(points) > 2:
-        changed[1:-1] = (
-            (points[1:-1] != points[:-2]).any(axis=1)
-            | (points[1:-1] != points[2:]).any(axis=1))
-    points = points[changed]
-    if len(points) > int(max_points):
+    thresholds = s[order]
+    ends = np.concatenate((
+        np.flatnonzero(np.diff(thresholds) != 0), [len(ys) - 1]))
+    tp = np.cumsum(ys)[ends]
+    fp = (ends + 1) - tp
+    fpr = np.concatenate(([0.0], fp / neg))
+    tpr = np.concatenate(([0.0], tp / pos))
+    if len(fpr) > int(max_points):
         idx = np.unique(np.linspace(
-            0, len(points) - 1, int(max_points)).astype(int))
-        points = points[idx]
+            0, len(fpr) - 1, int(max_points)).astype(int))
+        fpr = fpr[idx]
+        tpr = tpr[idx]
     return {
-        "fpr": points[:, 0].tolist(),
-        "tpr": points[:, 1].tolist(),
+        "fpr": fpr.tolist(),
+        "tpr": tpr.tolist(),
         "auc": float(auc),
     }
-
-
-def _fast_auroc(scores: Any, labels: Any) -> float:
-    s = np.asarray(scores, dtype=np.float64).ravel()
-    yb = np.asarray(labels).ravel().astype(bool)
-    keep = np.isfinite(s)
-    s = s[keep]
-    yb = yb[keep]
-    n = s.size
-    n_pos = int(yb.sum())
-    n_neg = n - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return float("nan")
-    _, inv, counts = np.unique(
-        s, return_inverse=True, return_counts=True)
-    avg = np.cumsum(counts) - (counts - 1) / 2.0
-    ranks = avg[inv]
-    ustat = float(ranks[yb].sum()) - n_pos * (n_pos + 1) / 2.0
-    return float(ustat / (n_pos * n_neg))
-
-
-def _fast_e_aurc(unc: Any, risk: Any) -> float:
-    u = np.asarray(unc, dtype=np.float64).ravel()
-    r = np.asarray(risk, dtype=np.float64).ravel()
-    keep = np.isfinite(u) & np.isfinite(r)
-    u = u[keep]
-    r = r[keep]
-    n = u.size
-    if n == 0:
-        return float("nan")
-    order = np.argsort(u, kind="mergesort")
-    us = u[order]
-    rs = r[order]
-    boundaries = np.flatnonzero(np.diff(us) != 0) + 1
-    starts = np.concatenate(([0], boundaries))
-    counts = np.diff(np.append(starts, n))
-    group_means = np.add.reduceat(rs, starts) / counts
-    tie_risks = np.repeat(group_means, counts)
-    prefix = np.arange(1, n + 1, dtype=np.float64)
-    selective = np.cumsum(tie_risks) / prefix
-    oracle = np.cumsum(np.sort(r)) / prefix
-    return float(selective.mean() - oracle.mean())
 
 
 def _within_chain_rhos(method: MethodEval) -> np.ndarray:
@@ -766,8 +730,8 @@ def paired_bootstrap(
             boot_vals[key]["within_chain_median_rho"][b] = (
                 float(np.median(finite_rhos)) if finite_rhos.size
                 else np.nan)
-            boot_vals[key]["protein_e_aurc"][b] = _fast_e_aurc(pu, risk)
-            boot_vals[key]["auroc_tm50"][b] = _fast_auroc(
+            boot_vals[key]["protein_e_aurc"][b] = e_aurc(pu, risk)
+            boot_vals[key]["auroc_tm50"][b] = auroc(
                 pu, pt < 0.50)
             if item["local_nll"] is not None:
                 nll = item["local_nll"][idx]
@@ -783,9 +747,9 @@ def paired_bootstrap(
                 rl = rl[keep]
                 boot_vals[key]["pooled_residue_rho"][b] = spearman(
                     ru, 1.0 - rl)
-                boot_vals[key]["residue_e_aurc"][b] = _fast_e_aurc(
+                boot_vals[key]["residue_e_aurc"][b] = e_aurc(
                     ru, 1.0 - rl)
-                boot_vals[key]["auroc_res_lddt60"][b] = _fast_auroc(
+                boot_vals[key]["auroc_res_lddt60"][b] = auroc(
                     ru, rl < 0.60)
     higher_better = {
         "across_protein_rho": True,

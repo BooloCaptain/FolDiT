@@ -35,7 +35,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .metrics import auroc, per_residue_lddt_hard, spearman
+from .metrics import auroc, medoid_index, per_residue_lddt_hard, spearman
+from .shift_cohorts import record_passes_monomer_filter
 from .utils import read_json as _read_json
 from .utils import utcnow as _utcnow
 from .utils import write_json as _write_json
@@ -482,19 +483,10 @@ def count_parameters(head: nn.Module) -> int:
 
 
 def _passes_monomer_filters(rec: Mapping[str, Any]) -> bool:
-    try:
-        length = int(rec["length"])
-        missing = float(rec["missing_frac"])
-        n_chains = int(rec.get("n_chains_biounit", 0))
-    except (KeyError, TypeError, ValueError):
-        return False
-    return (
-        bool(rec.get("finite", False))
-        and rec.get("offset") is not None
-        and n_chains == 1
-        and MIN_LEN <= length <= MAX_LEN
-        and missing <= MAX_MISSING_FRAC
-    )
+    """Monomer filter predicate; delegates to the shared shift-cohort check."""
+    return record_passes_monomer_filter(
+        rec, min_len=MIN_LEN, max_len=MAX_LEN,
+        max_missing=MAX_MISSING_FRAC)
 
 
 def _sequence_hash(seq: str) -> str:
@@ -1968,7 +1960,7 @@ def evaluate_plddt_heads(
                 coords_models[m, i, int(m250[m]), :length]
                 for m in range(M)], axis=0)
             pair_mat = pairwise_tm(candidates)
-            best_m = int(np.argmax(pair_mat.sum(axis=1)))
+            best_m = medoid_index(pair_mat)
             ens_idx = best_m * K + int(m250[best_m])
             shared["tm_mean_250"][i] = float(t250.mean())
             shared["tm_ens_medoid"][i] = float(t250[ens_idx])

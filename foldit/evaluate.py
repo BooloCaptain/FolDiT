@@ -27,6 +27,7 @@ from .flow import (
     sample,
 )
 from .metrics import (
+    best_mirror_tm,
     bond_len_err,
     calculate_gdt_ts,
     calculate_steric_clashes,
@@ -34,12 +35,13 @@ from .metrics import (
     chirality_right_pct,
     helix_labels_from_ca,
     kabsch_align,
+    medoid_index,
     pairwise_tm,
     per_residue_lddt_hard,
     rmsd_after_alignment,
 )
 from .model import MiniSimpleFoldDiT
-from .utils import EMA, strip_orig_mod
+from .utils import EMA, pairwise_distances, strip_orig_mod
 
 
 def _seed_everything(seed: int) -> None:
@@ -74,8 +76,7 @@ def _aleatoric_spread(samples: List[np.ndarray]) -> Dict[str, float]:
             "pairwise_dist_std_mean_angstrom": float("nan"),
             "rmsf_mean_angstrom": float("nan"),
         }
-    D = np.stack([np.linalg.norm(s[:, None] - s[None], axis=-1)
-                  for s in samples])
+    D = np.stack([pairwise_distances(s) for s in samples])
     mean = np.stack(samples).mean(axis=0)
     rmsf = float(np.sqrt(((np.stack(samples) - mean[None]) ** 2)
                          .sum(-1).mean(axis=0)).mean())
@@ -135,7 +136,7 @@ def _protein_metrics(
     tms = np.array([calculate_tm_score(kabsch_align(t, s), t)
                     for s in samples])
     tm_mat = pairwise_tm(samples)
-    medoid = int(np.argmax(tm_mat.sum(axis=1))) if len(samples) > 1 else 0
+    medoid = medoid_index(tm_mat) if len(samples) > 1 else 0
     out: Dict[str, Any] = {
         "tm_mean": float(tms.mean()),
         "tm_medoid": float(tms[medoid]),
@@ -144,9 +145,10 @@ def _protein_metrics(
     }
     mir, flips = [], 0
     for k, s in enumerate(samples):
-        tm_neg = calculate_tm_score(kabsch_align(t, -s), t)
-        mir.append(max(float(tms[k]), tm_neg))
-        flips += int(tm_neg > float(tms[k]))
+        _direct, best_tm, flipped = best_mirror_tm(
+            s, t, tm_direct=float(tms[k]))
+        mir.append(best_tm)
+        flips += int(flipped)
     out["tm_mirror_inv_mean"] = float(np.mean(mir))
     out["mirror_flip_pct"] = 100.0 * flips / len(samples)
     s0 = kabsch_align(t, samples[medoid])

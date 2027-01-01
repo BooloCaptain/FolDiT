@@ -1,11 +1,17 @@
-"""Structure metrics and small numpy helpers."""
+"""Structure metrics and small numpy helpers.
+
+The module is part of the pure compute layer: it depends only on NumPy and
+SciPy and never imports ``torch`` or any presentation helper.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import numpy as np
+from scipy.spatial.distance import cdist
+from scipy.stats import rankdata
 
 BOND_LEN = 3.80
 PI95_Z = 1.959964
@@ -30,18 +36,33 @@ def dihedral(a, b, c, d) -> float:
     return float(np.arctan2(np.dot(np.cross(b1n, v), w), np.dot(v, w)))
 
 
-def kabsch_align(reference: np.ndarray, candidate: np.ndarray) -> np.ndarray:
-    """Rigid-body align candidate onto reference (proper rotation)."""
-    reference = np.asarray(reference, dtype=np.float32)
-    candidate = np.asarray(candidate, dtype=np.float32)
-    ref_c = reference - reference.mean(axis=0)
-    cand_c = candidate - candidate.mean(axis=0)
-    u, _, vh = np.linalg.svd(cand_c.T @ ref_c)
+def kabsch_fit(
+    mobile: np.ndarray, target: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Proper-rotation Kabsch fit mapping ``mobile`` onto ``target``.
+
+    Returns ``(R, t)`` in float64 minimising ``||mobile @ R + t - target||``
+    with ``det(R) == +1`` (reflections are rejected by flipping the last
+    singular vector).  ``mobile`` and ``target`` must share shape ``(L, 3)``.
+    """
+    m = np.asarray(mobile, dtype=np.float64)
+    tgt = np.asarray(target, dtype=np.float64)
+    if m.shape != tgt.shape or m.ndim != 2 or m.shape[1] != 3:
+        raise ValueError("mobile and target must share shape (L, 3)")
+    m_mean = m.mean(axis=0)
+    t_mean = tgt.mean(axis=0)
+    u, _, vh = np.linalg.svd((m - m_mean).T @ (tgt - t_mean))
+    if np.linalg.det(u @ vh) < 0:
+        vh = vh.copy()
+        vh[-1, :] *= -1.0
     rot = u @ vh
-    if np.linalg.det(rot) < 0:
-        vh[-1, :] *= -1
-        rot = u @ vh
-    return cand_c @ rot + reference.mean(axis=0)
+    return rot, t_mean - m_mean @ rot
+
+
+def kabsch_align(reference: np.ndarray, candidate: np.ndarray) -> np.ndarray:
+    """Rigid-body align candidate onto reference (proper rotation, float64)."""
+    rot, trans = kabsch_fit(candidate, reference)
+    return np.asarray(candidate, dtype=np.float64) @ rot + trans
 
 
 def rmsd_after_alignment(aligned: np.ndarray,
@@ -68,7 +89,7 @@ def calculate_steric_clashes(pred_coords: np.ndarray, seq_sep: int = 3,
     L = len(pred_coords)
     if L < seq_sep:
         return 0.0
-    dists = np.linalg.norm(pred_coords[:, None] - pred_coords[None], axis=-1)
+    dists = cdist(pred_coords, pred_coords)
     i, j = np.triu_indices(L, k=seq_sep)
     return float(np.maximum(0.0, clash_threshold - dists[i, j]).sum() / L)
 
@@ -121,12 +142,17 @@ def chirality_right_pct(pred: np.ndarray, valid: np.ndarray,
 
 
 def spearman(a: np.ndarray, b: np.ndarray) -> float:
+    """Spearman rank correlation with tie-averaged ranks.
+
+    Matches ``scipy.stats.spearmanr`` on the shared finite entries; returns
+    ``nan`` when fewer than three pairs are finite or either input is
+    constant.
+    """
     m = np.isfinite(a) & np.isfinite(b)
     if m.sum() < 3:
         return float("nan")
-    a, b = a[m], b[m]
-    ra = np.argsort(np.argsort(a)).astype(float)
-    rb = np.argsort(np.argsort(b)).astype(float)
+    ra = _average_ranks(np.asarray(a)[m])
+    rb = _average_ranks(np.asarray(b)[m])
     if ra.std() == 0 or rb.std() == 0:
         return float("nan")
     return float(np.corrcoef(ra, rb)[0, 1])
@@ -153,9 +179,79 @@ def pairwise_tm(samples) -> np.ndarray:
     return tm
 
 
-def mean_ignore_nan(values) -> float:
-    vals = [v for v in values if v == v]
-    return float(np.mean(vals)) if vals else float("nan")
+def medoid_index(
+    matrix: np.ndarray, *, mode: Literal["max", "min"] = "max"
+) -> int:
+    """Index of the row with the extremal summed pairwise score.
+
+    ``mode="max"`` selects the medoid of a similarity matrix (TM score),
+    ``mode="min"`` the medoid of a cost matrix (RMSD).
+    """
+    if mode not in ("max", "min"):
+        raise ValueError("mode must be 'max' or 'min'")
+    scores = np.asarray(matrix, dtype=np.float64).sum(axis=1)
+    if mode == "max":
+        return int(np.argmax(scores))
+    return int(np.argmin(scores))
+
+
+def pairwise_rmsd(
+    coords: np.ndarray, mask: np.ndarray | None = None
+) -> np.ndarray:
+    """K x K C-alpha RMSD matrix after proper Kabsch alignment.
+
+    ``coords`` has shape ``(K, L, 3)``; the optional boolean ``mask`` has
+    shape ``(K, L)`` or ``(L,)`` and marks valid residues.  Each pair is
+    scored on the shared valid mask; the diagonal is ``0.0`` and pairs with
+    fewer than three shared valid residues are ``inf``.
+    """
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("coords must have shape (K, L, 3)")
+    k, length = arr.shape[:2]
+    if mask is None:
+        masks = np.ones((k, length), dtype=bool)
+    else:
+        masks = np.asarray(mask, dtype=bool)
+        if masks.ndim == 1:
+            masks = np.broadcast_to(masks, (k, length)).copy()
+        elif masks.shape != (k, length):
+            raise ValueError("mask must have shape (K, L) or (L,)")
+    out = np.zeros((k, k), dtype=np.float64)
+    for i in range(k):
+        for j in range(i + 1, k):
+            shared = masks[i] & masks[j]
+            if int(shared.sum()) < 3:
+                value = float("inf")
+            else:
+                ref = arr[i][shared]
+                value = rmsd_after_alignment(
+                    kabsch_align(ref, arr[j][shared]), ref)
+            out[i, j] = out[j, i] = value
+    return out
+
+
+def best_mirror_tm(
+    pred: np.ndarray,
+    target: np.ndarray,
+    *,
+    tm_direct: float | None = None,
+) -> tuple[float, float, bool]:
+    """TM-score of ``pred`` against ``target`` allowing a mirror flip.
+
+    Returns ``(tm_direct, tm_best, is_mirrored)`` where ``tm_direct`` is the
+    proper-rotation TM score (recomputed unless supplied), ``tm_best`` is
+    ``max(tm_direct, tm_mirrored)`` and ``is_mirrored`` reports whether the
+    inverted structure scored strictly higher.
+    """
+    t = np.asarray(target, dtype=np.float64)
+    p = np.asarray(pred, dtype=np.float64)
+    direct = (
+        float(tm_direct) if tm_direct is not None
+        else calculate_tm_score(kabsch_align(t, p), t)
+    )
+    mirrored = calculate_tm_score(kabsch_align(t, -p), t)
+    return direct, max(direct, mirrored), mirrored > direct
 
 
 def per_residue_lddt_hard(
@@ -193,7 +289,7 @@ def per_residue_lddt_hard(
     out = np.full(p.shape[:-1], np.nan, dtype=np.float64)
     if length == 0 or not v.any() or not thresholds:
         return out
-    d_true = np.linalg.norm(t[:, None, :] - t[None, :, :], axis=-1)
+    d_true = cdist(t, t)
     neighbours = (
         (v[:, None] & v[None, :])
         & ~np.eye(length, dtype=bool)
@@ -202,9 +298,11 @@ def per_residue_lddt_hard(
     counts = neighbours.sum(axis=1)
     if counts.max() <= 0:
         return out
-    d_pred = np.linalg.norm(
-        p[..., :, None, :] - p[..., None, :, :], axis=-1
-    )
+    flat_pred = p.reshape(-1, length, 3)
+    d_pred = np.empty(p.shape[:-1] + (length,), dtype=np.float64)
+    flat_out = d_pred.reshape(-1, length, length)
+    for k in range(flat_pred.shape[0]):
+        flat_out[k] = cdist(flat_pred[k], flat_pred[k])
     delta = np.abs(d_pred - d_true)
     score = np.zeros(d_pred.shape, dtype=np.float64)
     for c in thresholds:
@@ -219,20 +317,8 @@ def per_residue_lddt_hard(
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:
-    """Return 1-based ranks with ties averaged."""
-    ordered = np.asarray(values, dtype=np.float64)
-    n = len(ordered)
-    order = np.argsort(ordered, kind="mergesort")
-    sorted_values = ordered[order]
-    ranks = np.empty(n, dtype=np.float64)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_values[j] == sorted_values[i]:
-            j += 1
-        ranks[order[i:j]] = 0.5 * (i + 1 + j)
-        i = j
-    return ranks
+    """Return 1-based ranks with ties averaged (``scipy.stats.rankdata``)."""
+    return rankdata(np.asarray(values, dtype=np.float64), method="average")
 
 
 def auroc(scores: np.ndarray, labels: np.ndarray) -> float:
@@ -309,20 +395,58 @@ def bootstrap_auroc_ci(
 def _tie_averaged_risks(
     sorted_uncertainties: np.ndarray, sorted_risks: np.ndarray
 ) -> np.ndarray:
-    """Replace each risk by the mean risk of its exact uncertainty group."""
-    out = np.empty_like(sorted_risks, dtype=np.float64)
-    n = len(sorted_uncertainties)
-    i = 0
-    while i < n:
-        j = i + 1
-        while (
-            j < n
-            and sorted_uncertainties[j] == sorted_uncertainties[i]
-        ):
-            j += 1
-        out[i:j] = float(np.mean(sorted_risks[i:j]))
-        i = j
-    return out
+    """Replace each risk by the mean risk of its exact uncertainty group.
+
+    ``sorted_uncertainties`` must be non-decreasing (ties contiguous); the
+    vectorised group reduction matches the reference group-mean semantics
+    exactly.
+    """
+    u = np.asarray(sorted_uncertainties, dtype=np.float64)
+    r = np.asarray(sorted_risks, dtype=np.float64)
+    if u.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(u) != 0) + 1))
+    counts = np.diff(np.append(starts, u.size))
+    group_means = np.add.reduceat(r, starts) / counts
+    return np.repeat(group_means, counts)
+
+
+def _selective_risk_arrays(
+    uncertainties: Any, risks: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Selective and oracle risk prefixes over the finite items.
+
+    Ties in uncertainty share their group-mean risk so the result is
+    independent of input order.  Returns two empty arrays when no item is
+    finite.
+    """
+    u = np.asarray(uncertainties, dtype=np.float64).reshape(-1)
+    r = np.asarray(risks, dtype=np.float64).reshape(-1)
+    if u.shape != r.shape:
+        raise ValueError("uncertainties and risks must have the same size")
+    keep = np.isfinite(u) & np.isfinite(r)
+    u, r = u[keep], r[keep]
+    if u.size == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    order = np.argsort(u, kind="mergesort")
+    tie_risks = _tie_averaged_risks(u[order], r[order])
+    prefix = np.arange(1, u.size + 1, dtype=np.float64)
+    selective = np.cumsum(tie_risks) / prefix
+    oracle = np.cumsum(np.sort(r)) / prefix
+    return selective, oracle
+
+
+def e_aurc(uncertainties: Any, risks: Any) -> float:
+    """Excess AURC ``aurc - oracle_aurc`` over finite items.
+
+    Scalar convenience wrapper on the same canonical implementation used by
+    :func:`risk_coverage_curve`; returns ``nan`` when no item is finite.
+    """
+    selective, oracle = _selective_risk_arrays(uncertainties, risks)
+    if selective.size == 0:
+        return float("nan")
+    return float(selective.mean() - oracle.mean())
 
 
 def risk_coverage_curve(
@@ -359,11 +483,8 @@ def risk_coverage_curve(
             "random_aurc": float("nan"),
             "risk_at_coverage": {key: float("nan") for key in keys},
         }
-    order = np.argsort(u, kind="mergesort")
-    tie_risks = _tie_averaged_risks(u[order], r[order])
+    selective, oracle = _selective_risk_arrays(u, r)
     prefix = np.arange(1, n + 1, dtype=np.float64)
-    selective = np.cumsum(tie_risks) / prefix
-    oracle = np.cumsum(np.sort(r)) / prefix
     coverage = prefix / n
     aurc = float(np.mean(selective))
     oracle_aurc = float(np.mean(oracle))
@@ -498,6 +619,21 @@ def pairwise_distance_gaussian_nll(
     }
 
 
+def kfold_indices(n_items: int, n_folds: int, seed: int) -> list[np.ndarray]:
+    """Deterministic protein-level K-fold test index splits.
+
+    Permutes ``0..n_items-1`` with ``seed`` and splits the permutation into
+    ``min(n_folds, n_items)`` contiguous folds, omitting empty folds.
+    """
+    n = int(n_items)
+    if n <= 0:
+        return []
+    rng = np.random.default_rng(int(seed))
+    order = rng.permutation(n)
+    effective = max(1, min(int(n_folds), n))
+    return [arr for arr in np.array_split(order, effective) if len(arr) > 0]
+
+
 def _fit_scale_alpha(
     sq_err: np.ndarray,
     var: np.ndarray,
@@ -599,13 +735,8 @@ def cv_scale_calibrated_nll(
             "n_proteins": 0.0,
             "n_folds": 0.0,
         }
-    rng = np.random.default_rng(int(seed))
-    order = rng.permutation(n_proteins)
-    effective_folds = max(1, min(int(n_folds), n_proteins))
-    folds = [
-        arr for arr in np.array_split(order, effective_folds)
-        if len(arr) > 0
-    ]
+    folds = kfold_indices(n_proteins, n_folds, seed)
+    effective_folds = len(folds)
     eps = float(var_floor)
     per_protein_nll = np.full(n_proteins, np.nan, dtype=np.float64)
     per_protein_rms_z = np.full(n_proteins, np.nan, dtype=np.float64)
