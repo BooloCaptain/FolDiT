@@ -60,18 +60,35 @@ METHOD_KEYS: tuple[str, ...] = (
 _SOLVED_TM = 0.50
 
 BOOTSTRAP_METRICS: tuple[str, ...] = (
+    "tm_selected",
+    "protein_rho",
     "across_protein_rho",
-    "pooled_residue_rho",
+    "within_res_rho_all",
     "res_spearman_within_mean",
     "within_chain_median_rho",
     "within_res_rho_solved",
     "within_res_rho_unsolved",
+    "all_res_rho",
+    "pooled_residue_rho",
+    "retained_tm_at_80",
+    "failure_rate_at_80",
     "protein_e_aurc",
     "residue_e_aurc",
     "auroc_tm50",
     "auroc_res_lddt60",
     "local_nll",
 )
+
+_PLDDT_SELECTION_RULE = "Argmax mean pLDDT"
+_PLDDT_UNCERTAINTY_RULE = (
+    "1 \u2212 mean pLDDT averaged across the K draws")
+_SELECTION_LABELS: dict[str, str] = {
+    "deep_ensemble": "Ens-Medoid",
+    "single_model": "Medoid",
+    "mc_dropout": "Ens-Medoid",
+    "plddt_sf1_k1": "Argmax mean pLDDT",
+    "plddt_sf1_k25": "Argmax mean pLDDT",
+}
 @dataclass
 class MethodEval:
     key: str
@@ -378,6 +395,18 @@ def _find_plddt_npz(
     raise FileNotFoundError(f"No {filename} found under {plddt_dir}")
 
 
+def _plddt_array_mean(values: Any) -> float:
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    return float(finite.mean()) if finite.size else float("nan")
+
+
+def _plddt_array_median(values: Any) -> float:
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    return float(np.median(finite)) if finite.size else float("nan")
+
+
 def load_plddt_methods(
     plddt_dir: Path | str,
     *,
@@ -407,42 +436,90 @@ def load_plddt_methods(
             summary_doc = json.load(fh)
     out: dict[str, MethodEval] = {}
     head = "sf1"
-    plddt_m = int(summary_doc.get("M") or 0) or None
-    plddt_k = int(summary_doc.get("K") or 0) or 25
-    specs = (
-        ("k1", "plddt_sf1_k1",
-         "Frozen-Trunk pLDDT SF1 (K=1)", "pLDDT SF1 K=1", 1),
-        ("k25", "plddt_sf1_k25",
-         f"Frozen-Trunk pLDDT SF1 (K={plddt_k} mean)",
-         f"pLDDT SF1 K={plddt_k}", 25),
-    )
-    for variant, key, label, short_label, n_draws in specs:
-        plddt_prot = np.asarray(
-            arrays[f"{head}_plddt_prot_{variant}"],
-            dtype=np.float64)
-        plddt_res = np.asarray(
-            arrays[f"{head}_plddt_res_{variant}"], dtype=np.float64)
-        hard_lddt_prot = np.asarray(
-            arrays[f"hard_lddt_prot_{variant}"], dtype=np.float64)
-        hard_lddt_res = np.asarray(
-            arrays[f"hard_lddt_res_{variant}"], dtype=np.float64)
-        tm = np.asarray(arrays[f"tm_{variant}"], dtype=np.float64)
-        if variant == "k25":
-            selected_tm = np.asarray(
-                arrays[f"{head}_k25_selected_tm"], dtype=np.float64)
-        else:
-            selected_tm = tm.copy()
-        residue_unc = np.where(valid, 1.0 - plddt_res, np.nan)
-        residue_lddt = np.where(valid, hard_lddt_res, np.nan)
+    plddt_m = int(summary_doc.get("M") or 0) or 1
+    summary_k = int(summary_doc.get("K") or 0)
+    if "sf1_plddt250" in arrays:
+        total_draws = int(np.asarray(arrays["sf1_plddt250"]).shape[1])
+    elif summary_doc.get("total_draws"):
+        total_draws = int(summary_doc["total_draws"])
+    else:
+        total_draws = int(summary_k) or 25
+    plddt_k = int(summary_k) or int(total_draws)
+    valid_mask = np.asarray(valid, dtype=bool)
+
+    def _residue_variant(k_value: int) -> str:
+        for candidate in (f"k{int(k_value)}", "k25", "k1"):
+            if (
+                f"{head}_plddt_res_{candidate}" in arrays
+                and f"hard_lddt_res_{candidate}" in arrays
+            ):
+                return candidate
+        raise KeyError("pLDDT archive has no residue-level arrays")
+
+    def _build(
+        *,
+        key: str,
+        label: str,
+        short_label: str,
+        k_meta: int,
+        n_draws: int,
+        plddt_prot: np.ndarray,
+        plddt_res: np.ndarray,
+        hard_prot: np.ndarray,
+        hard_res: np.ndarray,
+        tm_mean_arr: np.ndarray,
+        tm_selected_arr: np.ndarray,
+        tm_oracle_arr: np.ndarray,
+        residue_variant: str,
+        selection_rule: str,
+        uncertainty_rule: str,
+        cal_variant: str,
+    ) -> None:
+        res_stats = _calibration_stats_block(
+            plddt_res, hard_res, valid_mask, n_bins=10)
+        prot_stats = _calibration_stats_block(
+            plddt_prot, hard_prot, None, n_bins=10)
+        cal_root = summary_doc.get("calibration")
+        cal_head = (
+            cal_root.get(head) if isinstance(cal_root, Mapping) else {})
         cal_from_summary = (
-            ((summary_doc.get("calibration") or {}).get(head) or {})
-            .get(variant))
-        calibration = (
-            dict(cal_from_summary)
-            if isinstance(cal_from_summary, Mapping) else {})
+            cal_head.get(cal_variant)
+            if isinstance(cal_head, Mapping) else {})
+        if not isinstance(cal_from_summary, Mapping):
+            cal_from_summary = {}
+        ce_arr = arrays.get(f"{head}_ce50_{cal_variant}")
+        if ce_arr is None:
+            ce_arr = arrays.get(f"{head}_ce50_k25")
+        ce_mean = (
+            _plddt_array_mean(ce_arr)
+            if ce_arr is not None else float("nan"))
+        ce_median = (
+            _plddt_array_median(ce_arr)
+            if ce_arr is not None else float("nan"))
+        if not np.isfinite(ce_mean):
+            try:
+                ce_mean = float(cal_from_summary.get("ce50_nats_mean"))
+            except (TypeError, ValueError):
+                ce_mean = float("nan")
+        if not np.isfinite(ce_median):
+            try:
+                ce_median = float(
+                    cal_from_summary.get("ce50_nats_median"))
+            except (TypeError, ValueError):
+                ce_median = float("nan")
+        calibration = {
+            "residue": res_stats,
+            "protein": prot_stats,
+            "ce50_nats_mean": ce_mean,
+            "ce50_nats_median": ce_median,
+            "residue_arrays": residue_variant,
+            "selection_rule": selection_rule,
+            "uncertainty_rule": uncertainty_rule,
+        }
         extra_arrays = {
-            "plddt_protein": plddt_prot,
-            "hard_lddt_protein": hard_lddt_prot,
+            "plddt_protein": np.asarray(plddt_prot, dtype=np.float64),
+            "hard_lddt_protein": np.asarray(hard_prot, dtype=np.float64),
+            "tm_oracle": np.asarray(tm_oracle_arr, dtype=np.float64),
         }
         out[key] = MethodEval(
             key=key,
@@ -454,20 +531,95 @@ def load_plddt_methods(
             chains=chains,
             lengths=lengths,
             valid=valid,
-            protein_unc=1.0 - plddt_prot,
-            protein_tm=tm.copy(),
-            protein_tm_selected=selected_tm,
-            protein_hard_lddt=hard_lddt_prot,
-            residue_unc=residue_unc,
-            residue_hard_lddt=residue_lddt,
+            protein_unc=1.0 - np.asarray(plddt_prot, dtype=np.float64),
+            protein_tm=np.asarray(tm_mean_arr, dtype=np.float64),
+            protein_tm_selected=np.asarray(
+                tm_selected_arr, dtype=np.float64),
+            protein_hard_lddt=np.asarray(hard_prot, dtype=np.float64),
+            residue_unc=np.where(
+                valid, 1.0 - plddt_res, np.nan),
+            residue_hard_lddt=np.where(valid, hard_res, np.nan),
             nll_summary=None,
             local_nll_protein=None,
             calibration=calibration,
-            extra={"arrays": extra_arrays},
+            extra={
+                "arrays": extra_arrays,
+                "selection_rule": selection_rule,
+                "uncertainty_rule": uncertainty_rule,
+            },
             M=plddt_m,
-            K=(1 if variant == "k1" else plddt_k),
+            K=int(k_meta),
             n_samples=int(n_draws),
         )
+
+    res_k1 = _residue_variant(1)
+    _build(
+        key="plddt_sf1_k1",
+        label="Frozen-Trunk pLDDT SF1 (K = 1)",
+        short_label="pLDDT SF1 (K = 1)",
+        k_meta=1,
+        n_draws=1,
+        plddt_prot=np.asarray(
+            arrays[f"{head}_plddt_prot_k1"], dtype=np.float64),
+        plddt_res=np.asarray(
+            arrays[f"{head}_plddt_res_{res_k1}"], dtype=np.float64),
+        hard_prot=np.asarray(
+            arrays["hard_lddt_prot_k1"], dtype=np.float64),
+        hard_res=np.asarray(
+            arrays[f"hard_lddt_res_{res_k1}"], dtype=np.float64),
+        tm_mean_arr=np.asarray(arrays["tm_k1"], dtype=np.float64),
+        tm_selected_arr=np.asarray(arrays["tm_k1"], dtype=np.float64),
+        tm_oracle_arr=np.asarray(arrays["tm_k1"], dtype=np.float64),
+        residue_variant=res_k1,
+        selection_rule="Single draw (K = 1)",
+        uncertainty_rule="1 \u2212 pLDDT of the single draw",
+        cal_variant="k1",
+    )
+    if "sf1_plddt250" in arrays:
+        prot_mean = np.nanmean(
+            np.asarray(arrays["sf1_plddt250"], dtype=np.float64),
+            axis=1)
+    else:
+        prot_mean = np.asarray(
+            arrays[f"{head}_plddt_prot_k25"], dtype=np.float64)
+    hard_prot_primary = np.asarray(
+        arrays.get("hard_lddt_mean_250",
+                   arrays.get("hard_lddt_prot_k25")),
+        dtype=np.float64)
+    tm_mean_primary = np.asarray(
+        arrays.get("tm_mean_250", arrays.get("tm_k25")),
+        dtype=np.float64)
+    tm_selected_primary = np.asarray(
+        arrays.get(
+            f"{head}_rerank_tm",
+            arrays.get(f"{head}_k25_selected_tm", tm_mean_primary)),
+        dtype=np.float64)
+    tm_oracle_primary = np.asarray(
+        arrays.get("tm_oracle_250", tm_selected_primary),
+        dtype=np.float64)
+    res_primary = _residue_variant(plddt_k)
+    plddt_res_primary = np.asarray(
+        arrays[f"{head}_plddt_res_{res_primary}"], dtype=np.float64)
+    hard_res_primary = np.asarray(
+        arrays[f"hard_lddt_res_{res_primary}"], dtype=np.float64)
+    _build(
+        key="plddt_sf1_k25",
+        label=f"Frozen-Trunk pLDDT SF1 (K = {plddt_k} mean)",
+        short_label=f"pLDDT SF1 (K = {plddt_k})",
+        k_meta=plddt_k,
+        n_draws=total_draws,
+        plddt_prot=np.asarray(prot_mean, dtype=np.float64),
+        plddt_res=plddt_res_primary,
+        hard_prot=hard_prot_primary,
+        hard_res=hard_res_primary,
+        tm_mean_arr=tm_mean_primary,
+        tm_selected_arr=tm_selected_primary,
+        tm_oracle_arr=tm_oracle_primary,
+        residue_variant=res_primary,
+        selection_rule=_PLDDT_SELECTION_RULE,
+        uncertainty_rule=_PLDDT_UNCERTAINTY_RULE,
+        cal_variant="k25",
+    )
     return out
 
 
@@ -536,6 +688,75 @@ def _within_chain_rhos(method: MethodEval) -> np.ndarray:
     return rhos
 
 
+def _calibration_stats_block(
+    pred: Any,
+    target: Any,
+    mask: Any = None,
+    *,
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """MAE, RMSE, 10-bin ECE and sign bias (matches plddt diagnostics)."""
+    p = np.asarray(pred, dtype=np.float64).ravel()
+    t = np.asarray(target, dtype=np.float64).ravel()
+    if mask is not None:
+        keep_mask = np.asarray(mask).reshape(-1) > 0
+        p = p[keep_mask]
+        t = t[keep_mask]
+    keep = np.isfinite(p) & np.isfinite(t)
+    p = np.clip(p[keep], 0.0, 1.0)
+    t = t[keep]
+    nan = float("nan")
+    if p.size == 0:
+        return {
+            "n": 0, "mae": nan, "rmse": nan, "ece": nan,
+            "signed_bias": nan, "bins": [],
+        }
+    err = p - t
+    edges = np.linspace(0.0, 1.0, int(n_bins) + 1)
+    bins: list[dict[str, Any]] = []
+    ece = 0.0
+    for b in range(int(n_bins)):
+        lo, hi = float(edges[b]), float(edges[b + 1])
+        if b == int(n_bins) - 1:
+            sel = (p >= lo) & (p <= hi)
+        else:
+            sel = (p >= lo) & (p < hi)
+        count = int(sel.sum())
+        if count == 0:
+            bins.append({
+                "bin": b + 1, "lower": lo, "upper": hi, "count": 0,
+                "mean_pred": nan, "mean_true": nan,
+            })
+            continue
+        mean_pred = float(p[sel].mean())
+        mean_true = float(t[sel].mean())
+        ece += (count / p.size) * abs(mean_pred - mean_true)
+        bins.append({
+            "bin": b + 1, "lower": lo, "upper": hi, "count": count,
+            "mean_pred": mean_pred, "mean_true": mean_true,
+        })
+    return {
+        "n": int(p.size),
+        "mae": float(np.abs(err).mean()),
+        "rmse": float(np.sqrt(np.mean(err ** 2))),
+        "ece": float(ece),
+        "signed_bias": float(p.mean() - t.mean()),
+        "bins": bins,
+    }
+
+
+def _selective_risk_at(
+    uncertainties: Any, risks: Any, coverage: float = 0.8
+) -> float:
+    curve = risk_coverage_curve(
+        np.asarray(uncertainties, dtype=np.float64),
+        np.asarray(risks, dtype=np.float64),
+        coverages=(float(coverage),),
+    )
+    key = f"{int(round(float(coverage) * 100))}%"
+    return float(curve["risk_at_coverage"].get(key, float("nan")))
+
+
 def _mean_finite(values: np.ndarray) -> float:
     finite = np.asarray(values, dtype=np.float64)
     finite = finite[np.isfinite(finite)]
@@ -573,9 +794,14 @@ def summarize_method(
     keep = np.isfinite(unc_flat) & np.isfinite(lddt_flat)
     unc_flat_f = unc_flat[keep]
     risk_flat = 1.0 - lddt_flat[keep]
-    protein_risk = 1.0 - np.asarray(method.protein_tm, dtype=np.float64)
-    prot_curve = risk_coverage_curve(
-        np.asarray(method.protein_unc, dtype=np.float64), protein_risk)
+    protein_tm = np.asarray(method.protein_tm, dtype=np.float64)
+    protein_risk = 1.0 - protein_tm
+    protein_unc = np.asarray(method.protein_unc, dtype=np.float64)
+    prot_curve = risk_coverage_curve(protein_unc, protein_risk)
+    failure = np.where(
+        np.isfinite(protein_tm), (protein_tm < _SOLVED_TM).astype(float),
+        np.nan)
+    fail_curve = risk_coverage_curve(protein_unc, failure)
     res_curve = risk_coverage_curve(unc_flat_f, risk_flat)
     rhos = _within_chain_rhos(method)
     finite_rhos = rhos[np.isfinite(rhos)]
@@ -621,6 +847,10 @@ def summarize_method(
             else float("nan")),
         "retained_tm_80": float(
             1.0 - prot_curve["risk_at_coverage"].get("80%", np.nan)),
+        "retained_tm_at_80": float(
+            1.0 - prot_curve["risk_at_coverage"].get("80%", np.nan)),
+        "failure_rate_at_80": float(
+            fail_curve["risk_at_coverage"].get("80%", np.nan)),
         "protein_aurc": float(prot_curve["aurc"]),
         "protein_oracle_aurc": float(prot_curve["oracle_aurc"]),
         "protein_e_aurc": float(prot_curve["e_aurc"]),
@@ -638,6 +868,9 @@ def summarize_method(
             (np.asarray(method.protein_tm) < 0.50).sum()),
         "n_res_lddt60_pos": int((lddt_flat[keep] < 0.60).sum()),
     }
+    summary["protein_rho"] = summary["across_protein_rho"]
+    summary["within_res_rho_all"] = summary["res_spearman_within_mean"]
+    summary["all_res_rho"] = summary["pooled_residue_rho"]
     arrays = (method.extra or {}).get("arrays") or {}
     oracle_arr = arrays.get("tm_oracle")
     if isinstance(oracle_arr, np.ndarray):
@@ -667,6 +900,7 @@ def summarize_method(
             "plddt_residue_mae": res_cal.get("mae"),
             "plddt_residue_rmse": res_cal.get("rmse"),
             "plddt_residue_ece": res_cal.get("ece"),
+            "plddt_residue_signed_bias": res_cal.get("signed_bias"),
             "plddt_protein_mae": prot_cal.get("mae"),
             "plddt_protein_rmse": prot_cal.get("rmse"),
             "plddt_protein_ece": prot_cal.get("ece"),
@@ -686,6 +920,19 @@ def summarize_method(
                 prot_curve["coverage"], prot_curve["selective_risk"]),
             "residue": _compact_curve(
                 res_curve["coverage"], res_curve["selective_risk"]),
+            "retained_tm_curve": {
+                "coverage": [
+                    float(v) for v in prot_curve["coverage"]],
+                "retained_tm": [
+                    float(v)
+                    for v in (1.0 - prot_curve["selective_risk"])],
+            },
+            "failure_rate_curve": {
+                "coverage": [
+                    float(v) for v in fail_curve["coverage"]],
+                "failure_rate": [
+                    float(v) for v in fail_curve["selective_risk"]],
+            },
         },
         "roc": {"tm50": roc_prot, "res_lddt60": roc_res},
         "nll": method.nll_summary,
@@ -697,10 +944,16 @@ def _random_oracle_curves(
     deep: MethodEval, *, seed: int
 ) -> dict[str, Any]:
     rng = np.random.default_rng(int(seed))
-    protein_risk = 1.0 - np.asarray(deep.protein_tm, dtype=np.float64)
+    protein_tm = np.asarray(deep.protein_tm, dtype=np.float64)
+    protein_risk = 1.0 - protein_tm
+    failure = np.where(
+        np.isfinite(protein_tm), (protein_tm < _SOLVED_TM).astype(float),
+        np.nan)
     rand_prot = rng.random(len(deep.ids))
     prot_random = risk_coverage_curve(rand_prot, protein_risk)
+    fail_random = risk_coverage_curve(rand_prot, failure)
     prot_oracle = risk_coverage_curve(protein_risk, protein_risk)
+    fail_oracle = risk_coverage_curve(protein_risk, failure)
     lddt_flat = np.asarray(
         deep.residue_hard_lddt[deep.valid], dtype=np.float64)
     finite = np.isfinite(lddt_flat)
@@ -708,12 +961,36 @@ def _random_oracle_curves(
     rand_res = rng.random(risk_res.size)
     res_random = risk_coverage_curve(rand_res, risk_res)
     res_oracle = risk_coverage_curve(risk_res, risk_res)
+
+    def _protein_kind(
+        retained: Mapping[str, Any],
+        failed: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "curve": _compact_curve(
+                retained["coverage"], retained["selective_risk"]),
+            "retained_tm_curve": {
+                "coverage": [float(v) for v in retained["coverage"]],
+                "retained_tm": [
+                    float(v)
+                    for v in (1.0 - retained["selective_risk"])],
+            },
+            "failure_rate_curve": {
+                "coverage": [float(v) for v in failed["coverage"]],
+                "failure_rate": [
+                    float(v) for v in failed["selective_risk"]],
+            },
+            "failure_rate_at_80": float(
+                failed["risk_at_coverage"].get("80%", np.nan)),
+            "aurc": float(retained["aurc"]),
+        }
+
+    random_block = _protein_kind(prot_random, fail_random)
+    oracle_block = _protein_kind(prot_oracle, fail_oracle)
     return {
         "protein": {
-            "random": _compact_curve(
-                prot_random["coverage"], prot_random["selective_risk"]),
-            "oracle": _compact_curve(
-                prot_oracle["coverage"], prot_oracle["selective_risk"]),
+            "random": random_block,
+            "oracle": oracle_block,
             "random_aurc": float(prot_random["aurc"]),
             "oracle_aurc": float(prot_oracle["aurc"]),
         },
@@ -738,14 +1015,20 @@ def _prepare_bootstrap_cache(
 ) -> dict[str, dict[str, Any]]:
     cache: dict[str, dict[str, Any]] = {}
     for key, method in methods.items():
+        protein_tm = np.asarray(method.protein_tm, dtype=np.float64)
         cache[key] = {
             "protein_unc": np.asarray(method.protein_unc, dtype=np.float64),
-            "protein_tm": np.asarray(method.protein_tm, dtype=np.float64),
+            "protein_tm": protein_tm,
+            "protein_tm_selected": np.asarray(
+                method.protein_tm_selected, dtype=np.float64),
             "residue_unc": np.asarray(method.residue_unc, dtype=np.float64),
             "residue_lddt": np.asarray(
                 method.residue_hard_lddt, dtype=np.float64),
             "valid": np.asarray(method.valid, dtype=bool),
             "within_rhos": _within_chain_rhos(method),
+            "failure": np.where(
+                np.isfinite(protein_tm),
+                (protein_tm < _SOLVED_TM).astype(float), np.nan),
             "local_nll": (
                 None if method.local_nll_protein is None
                 else np.asarray(method.local_nll_protein, dtype=np.float64)),
@@ -794,16 +1077,24 @@ def paired_bootstrap(
             pu = item["protein_unc"][idx]
             pt = item["protein_tm"][idx]
             risk = 1.0 - pt
-            boot_vals[key]["across_protein_rho"][b] = spearman(pu, risk)
+            pt_sel = item["protein_tm_selected"][idx]
+            finite_sel = pt_sel[np.isfinite(pt_sel)]
+            boot_vals[key]["tm_selected"][b] = (
+                float(finite_sel.mean()) if finite_sel.size else np.nan)
+            rho_val = spearman(pu, risk)
+            boot_vals[key]["across_protein_rho"][b] = rho_val
+            boot_vals[key]["protein_rho"][b] = rho_val
             all_rhos = item["within_rhos"]
             rhos = all_rhos[idx]
             finite_rhos = rhos[np.isfinite(rhos)]
             boot_vals[key]["within_chain_median_rho"][b] = (
                 float(np.median(finite_rhos)) if finite_rhos.size
                 else np.nan)
-            boot_vals[key]["res_spearman_within_mean"][b] = (
+            within_mean = (
                 float(finite_rhos.mean()) if finite_rhos.size
                 else np.nan)
+            boot_vals[key]["res_spearman_within_mean"][b] = within_mean
+            boot_vals[key]["within_res_rho_all"][b] = within_mean
             if solved_idx.size:
                 s_rhos = all_rhos[solved_sample]
                 s_finite = s_rhos[np.isfinite(s_rhos)]
@@ -817,6 +1108,10 @@ def paired_bootstrap(
             boot_vals[key]["protein_e_aurc"][b] = e_aurc(pu, risk)
             boot_vals[key]["auroc_tm50"][b] = auroc(
                 pu, pt < 0.50)
+            boot_vals[key]["retained_tm_at_80"][b] = float(
+                1.0 - _selective_risk_at(pu, risk, 0.8))
+            boot_vals[key]["failure_rate_at_80"][b] = (
+                _selective_risk_at(pu, item["failure"][idx], 0.8))
             if item["local_nll"] is not None:
                 nll = item["local_nll"][idx]
                 finite_nll = nll[np.isfinite(nll)]
@@ -829,25 +1124,13 @@ def paired_bootstrap(
             if int(keep.sum()) >= 3:
                 ru = ru[keep]
                 rl = rl[keep]
-                boot_vals[key]["pooled_residue_rho"][b] = spearman(
-                    ru, 1.0 - rl)
+                pooled_val = spearman(ru, 1.0 - rl)
+                boot_vals[key]["pooled_residue_rho"][b] = pooled_val
+                boot_vals[key]["all_res_rho"][b] = pooled_val
                 boot_vals[key]["residue_e_aurc"][b] = e_aurc(
                     ru, 1.0 - rl)
                 boot_vals[key]["auroc_res_lddt60"][b] = auroc(
                     ru, rl < 0.60)
-    higher_better = {
-        "across_protein_rho": True,
-        "pooled_residue_rho": True,
-        "res_spearman_within_mean": True,
-        "within_chain_median_rho": True,
-        "within_res_rho_solved": True,
-        "within_res_rho_unsolved": True,
-        "protein_e_aurc": False,
-        "residue_e_aurc": False,
-        "auroc_tm50": True,
-        "auroc_res_lddt60": True,
-        "local_nll": False,
-    }
     out: dict[str, Any] = {}
     for name, ref_key, other_key in comparisons:
         if ref_key not in boot_vals or other_key not in boot_vals:
@@ -862,16 +1145,14 @@ def paired_bootstrap(
                 cache[ref_key]["local_nll"] is None
                 or cache[other_key]["local_nll"] is None
             ):
+                block["metrics"][metric] = None
                 continue
             a = boot_vals[ref_key][metric]
             b = boot_vals[other_key][metric]
             keep = np.isfinite(a) & np.isfinite(b)
             va = float(summaries[ref_key].get(metric, np.nan))
             vb = float(summaries[other_key].get(metric, np.nan))
-            if higher_better[metric]:
-                point = va - vb
-            else:
-                point = vb - va
+            point = va - vb
             if int(keep.sum()) < 10:
                 entry = {
                     "delta": point,
@@ -882,9 +1163,7 @@ def paired_bootstrap(
                     "other_value": vb,
                 }
             else:
-                deltas = (
-                    a[keep] - b[keep]
-                    if higher_better[metric] else b[keep] - a[keep])
+                deltas = a[keep] - b[keep]
                 entry = {
                     "delta": point,
                     "ci": [
@@ -951,9 +1230,12 @@ def write_single_model_standardized(
             "local_aleatoric"),
         "rmsf_mean_angstrom": _mean_arr("rmsf"),
         "across_protein_rho": summary.get("across_protein_rho"),
+        "protein_rho": summary.get("across_protein_rho"),
         "pooled_residue_rho": summary.get("pooled_residue_rho"),
+        "all_res_rho": summary.get("pooled_residue_rho"),
         "res_spearman_within_mean": summary.get(
             "res_spearman_within_mean"),
+        "within_res_rho_all": summary.get("res_spearman_within_mean"),
         "within_chain_median_rho": summary.get(
             "within_chain_median_rho"),
         "within_res_rho_solved": summary.get("within_res_rho_solved"),
@@ -970,6 +1252,8 @@ def write_single_model_standardized(
         "residue_aurc": summary.get("residue_aurc"),
         "residue_e_aurc": summary.get("residue_e_aurc"),
         "retained_tm_80": summary.get("retained_tm_80"),
+        "retained_tm_at_80": summary.get("retained_tm_80"),
+        "failure_rate_at_80": summary.get("failure_rate_at_80"),
         "auroc_tm50": summary.get("auroc_tm50"),
         "auroc_res_lddt60": summary.get("auroc_res_lddt60"),
         "nll": single.nll_summary,
@@ -997,17 +1281,20 @@ def _write_comparison_csv(
     fieldnames = [
         "method", "label", "family", "n_draws", "tm_mean",
         "tm_selected", "hard_lddt_mean", "across_protein_rho",
-        "pooled_residue_rho", "res_spearman_within_mean",
+        "protein_rho", "pooled_residue_rho", "all_res_rho",
+        "res_spearman_within_mean", "within_res_rho_all",
         "within_chain_median_rho", "within_res_rho_solved",
         "within_res_rho_unsolved", "pooled_res_rho_solved",
         "pooled_res_rho_unsolved", "n_solved", "n_unsolved",
-        "retained_tm_80", "protein_aurc", "protein_e_aurc",
+        "retained_tm_80", "retained_tm_at_80",
+        "failure_rate_at_80", "protein_aurc", "protein_e_aurc",
         "residue_aurc",
         "residue_e_aurc", "auroc_tm50", "auroc_res_lddt60",
         "local_nll", "local_nll_pi95", "local_nll_cal",
         "local_nll_alpha", "global_nll", "global_nll_cal",
         "plddt_residue_mae", "plddt_residue_rmse",
-        "plddt_residue_ece", "plddt_protein_mae",
+        "plddt_residue_ece", "plddt_residue_signed_bias",
+        "plddt_protein_mae",
         "plddt_protein_rmse", "plddt_protein_ece",
         "plddt_ce50_nats_mean", "delta_vs_deep",
     ]
@@ -1031,10 +1318,15 @@ def _write_comparison_csv(
         deltas = []
         for comp_name, comp in paired.items():
             if comp.get("other") == key:
-                for metric, item in (comp.get("metrics") or {}).items():
+                for metric, item in (
+                    comp.get("metrics") or {}
+                ).items():
+                    if not isinstance(item, Mapping):
+                        continue
                     ci = item.get("ci") or [float("nan"), float("nan")]
                     deltas.append(
-                        f"{metric}={item.get('delta', float('nan')):+.3f}"
+                        f"{metric}="
+                        f"{item.get('delta', float('nan')):+.3f}"
                         f"[{ci[0]:+.3f},{ci[1]:+.3f}]")
         row["delta_vs_deep"] = "; ".join(deltas)
         rows.append(row)
@@ -1150,8 +1442,14 @@ def compare_methods(
             "M": method.M,
             "K": method.K,
             "n_samples": method.n_samples,
+            "selection": _SELECTION_LABELS.get(key),
             "source_dir": source_dirs.get(key),
         })
+        extra_meta = method.extra or {}
+        if extra_meta.get("selection_rule"):
+            entry["selection_rule"] = extra_meta["selection_rule"]
+        if extra_meta.get("uncertainty_rule"):
+            entry["uncertainty_rule"] = extra_meta["uncertainty_rule"]
         if summary.get("tm_oracle") is not None:
             entry["tm_oracle"] = summary.get("tm_oracle")
         method_entries[key] = entry
@@ -1179,6 +1477,15 @@ def compare_methods(
             "reranking": plddt_summary.get("reranking"),
             "calibration": plddt_summary.get("calibration"),
             "heads": plddt_summary.get("heads"),
+            "selection_rule": _PLDDT_SELECTION_RULE,
+            "uncertainty_rule": _PLDDT_UNCERTAINTY_RULE,
+            "K": methods["plddt_sf1_k25"].K,
+            "M": methods["plddt_sf1_k25"].M,
+            "n_samples": methods["plddt_sf1_k25"].n_samples,
+            "residue_arrays": (
+                (methods["plddt_sf1_k25"].calibration or {}).get(
+                    "residue_arrays")
+            ),
         },
         "single_model_standardized": single_std,
     }

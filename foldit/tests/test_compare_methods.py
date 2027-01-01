@@ -98,7 +98,12 @@ def _make_single_archive(root: Path, seed: int = 3) -> Path:
 
 
 def _make_plddt_dir(
-    root: Path, ref_archive_dir: Path
+    root: Path,
+    ref_archive_dir: Path,
+    *,
+    m: int = 2,
+    k: int = 3,
+    total_draws: int = 250,
 ) -> Path:
     with np.load(
         next(iter(sorted(ref_archive_dir.glob("model_*/samples.npz"))))
@@ -154,7 +159,7 @@ def _make_plddt_dir(
         arrays[f"{head}_rank_rho_lddt"] = np.full(
             n, 0.35, dtype=np.float32)
         arrays[f"{head}_plddt250"] = rng.uniform(
-            0.3, 0.9, size=(n, 250)).astype(np.float32)
+            0.3, 0.9, size=(n, total_draws)).astype(np.float32)
     out_dir = root / "plddt_head"
     eval_dir = out_dir / "eval_valid"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +177,8 @@ def _make_plddt_dir(
 
     summary = {
         "format": "foldit-plddt-eval-v3",
-        "N": n, "M": 2, "K": 3,
+        "N": n, "M": int(m), "K": int(k),
+        "total_draws": int(total_draws),
         "shared": {
             "tm_mean_250": 0.62, "tm_ens_medoid": 0.68,
             "tm_oracle_250": 0.80,
@@ -251,7 +257,14 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     assert mc_entry["source_dir"] == str(mc)
     plddt_entry = summary["methods"]["plddt_sf1_k25"]
     assert plddt_entry["K"] == 3
-    assert "K=3" in plddt_entry["label"]
+    assert "K = 3" in plddt_entry["label"]
+    assert plddt_entry["selection"] == "Argmax mean pLDDT"
+    assert plddt_entry["selection_rule"] == "Argmax mean pLDDT"
+    assert "mean pLDDT" in plddt_entry["uncertainty_rule"]
+    assert summary["plddt"]["selection_rule"] == "Argmax mean pLDDT"
+    assert "mean pLDDT" in summary["plddt"]["uncertainty_rule"]
+    assert summary["plddt"]["K"] == 3
+    assert summary["plddt"]["n_samples"] == 250
     # Paired bootstrap comparisons vs deep are present.
     for comp in (
         "deep_vs_single_model", "deep_vs_mc_dropout",
@@ -259,26 +272,38 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     ):
         assert comp in summary["paired_bootstrap"]
     pair = summary["paired_bootstrap"]["deep_vs_single_model"]["metrics"]
-    assert "across_protein_rho" in pair
-    assert "local_nll" in pair
+    for key in (
+        "tm_selected", "protein_rho", "across_protein_rho",
+        "within_res_rho_all", "res_spearman_within_mean",
+        "within_res_rho_solved", "all_res_rho",
+        "pooled_residue_rho", "retained_tm_at_80",
+        "failure_rate_at_80", "auroc_tm50", "local_nll",
+    ):
+        assert key in pair
     assert len(pair["across_protein_rho"]["ci"]) == 2
-    assert "res_spearman_within_mean" in pair
-    assert "within_res_rho_solved" in pair
     assert len(pair["res_spearman_within_mean"]["ci"]) == 2
+    assert len(pair["retained_tm_at_80"]["ci"]) == 2
+    assert len(pair["failure_rate_at_80"]["ci"]) == 2
+    assert len(pair["tm_selected"]["ci"]) == 2
     deep_s = summary["methods"]["deep_ensemble"]["summary"]
     single_s = summary["methods"]["single_model"]["summary"]
     for key in (
-        "res_spearman_within_mean", "within_res_rho_solved",
-        "within_res_rho_unsolved", "pooled_res_rho_solved",
-        "pooled_res_rho_unsolved", "n_solved", "n_unsolved",
+        "res_spearman_within_mean", "within_res_rho_all",
+        "within_res_rho_solved", "within_res_rho_unsolved",
+        "pooled_res_rho_solved", "pooled_res_rho_unsolved",
+        "pooled_residue_rho", "all_res_rho", "protein_rho",
+        "retained_tm_at_80", "failure_rate_at_80",
+        "n_solved", "n_unsolved",
     ):
         assert key in deep_s
     assert deep_s["n_solved"] + deep_s["n_unsolved"] == len(IDS)
     assert deep_s["n_solved"] == single_s["n_solved"]
     assert deep_s["n_unsolved"] == single_s["n_unsolved"]
-    # pLDDT comparisons have no distance NLL.
-    assert "local_nll" not in summary["paired_bootstrap"][
+    # pLDDT comparisons have null distance NLL.
+    plddt_vs_deep = summary["paired_bootstrap"][
         "deep_vs_plddt_sf1_k25"]["metrics"]
+    assert "local_nll" in plddt_vs_deep
+    assert plddt_vs_deep["local_nll"] is None
     # Single-model standardized metrics persisted in both locations.
     assert (out / "comparison_summary.json").is_file()
     assert (out / "comparison_summary.csv").is_file()
@@ -326,15 +351,25 @@ def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
     item = block["protein_e_aurc"]
     assert np.isclose(
         item["delta"],
-        single_s["protein_e_aurc"] - deep_s["protein_e_aurc"],
+        deep_s["protein_e_aurc"] - single_s["protein_e_aurc"],
         atol=1e-9)
+    for key in (
+        "tm_selected", "protein_rho", "within_res_rho_all",
+        "within_res_rho_solved", "all_res_rho",
+        "retained_tm_at_80", "failure_rate_at_80", "auroc_tm50",
+        "local_nll",
+    ):
+        expected = deep_s[key] - single_s[key]
+        if not np.isfinite(expected):
+            continue
+        assert np.isclose(block[key]["delta"], expected, atol=1e-9)
     plddt_vs_deep = summary["paired_bootstrap"][
         "deep_vs_plddt_sf1_k25"]["metrics"]["protein_e_aurc"]
     sf1 = summary["methods"]["plddt_sf1_k25"]["summary"]
     deep = summary["methods"]["deep_ensemble"]["summary"]
     assert np.isclose(
         plddt_vs_deep["delta"],
-        sf1["protein_e_aurc"] - deep["protein_e_aurc"], atol=1e-9)
+        deep["protein_e_aurc"] - sf1["protein_e_aurc"], atol=1e-9)
 
 
 def test_load_distance_method_computes_nll_and_unbiased_fields(
@@ -384,3 +419,81 @@ def test_local_nll_parity_with_calibration(tmp_path: Path) -> None:
         assert np.isclose(
             cmp_block["n_pairs_mean"], cal_block["n_pairs_mean"],
             atol=1e-9)
+
+
+def test_retained_and_failure_curves_invariants(tmp_path: Path) -> None:
+    deep, single, mc, plddt = _write_all(tmp_path)
+    out = tmp_path / "out"
+    summary = compare_methods(
+        deep, single, mc, plddt, out, n_boot=20, seed=42)
+    for key in METHOD_KEYS:
+        entry = summary["methods"][key]
+        curves = entry["curves"]
+        retained = curves["retained_tm_curve"]
+        fail = curves["failure_rate_curve"]
+        assert len(retained["coverage"]) == len(retained["retained_tm"]) > 0
+        assert len(fail["coverage"]) == len(fail["failure_rate"]) > 0
+        assert retained["coverage"][0] > 0.0
+        assert retained["coverage"][-1] <= 1.0 + 1e-9
+        assert fail["coverage"][0] > 0.0
+        assert fail["coverage"][-1] <= 1.0 + 1e-9
+        for value in retained["retained_tm"]:
+            assert -1e-9 <= value <= 1.0 + 1e-9
+        for value in fail["failure_rate"]:
+            assert -1e-9 <= value <= 1.0 + 1e-9
+        s = entry["summary"]
+        assert np.isclose(
+            s["retained_tm_at_80"], s["retained_tm_80"], atol=1e-12)
+        assert 0.0 <= s["failure_rate_at_80"] <= 1.0
+        assert np.isclose(
+            s["protein_rho"], s["across_protein_rho"], atol=1e-12)
+        assert np.isclose(
+            s["within_res_rho_all"], s["res_spearman_within_mean"],
+            atol=1e-12)
+        assert np.isclose(
+            s["all_res_rho"], s["pooled_residue_rho"], atol=1e-12)
+    random_oracle = summary["random_oracle_curves"]["protein"]
+    for kind in ("random", "oracle"):
+        block = random_oracle[kind]
+        assert "retained_tm_curve" in block
+        assert "failure_rate_curve" in block
+        assert np.isfinite(block["failure_rate_at_80"])
+        assert 0.0 <= block["failure_rate_at_80"] <= 1.0
+
+
+def test_plddt_k250_compute_matched_loading(tmp_path: Path) -> None:
+    deep = _make_archive_set(tmp_path, "deep", m=3, k=3, seed=1)
+    mc = _make_archive_set(tmp_path, "mc", m=3, k=3, seed=2)
+    single = _make_single_archive(tmp_path)
+    plddt = _make_plddt_dir(
+        tmp_path, deep, m=1, k=250, total_draws=250)
+    out = tmp_path / "out"
+    summary = compare_methods(
+        deep, single, mc, plddt, out, n_boot=20, seed=42)
+    entry = summary["methods"]["plddt_sf1_k25"]
+    assert (entry["M"], entry["K"], entry["n_samples"]) == (
+        1, 250, 250)
+    assert "K = 250" in entry["label"]
+    assert entry["selection"] == "Argmax mean pLDDT"
+    assert entry["selection_rule"] == "Argmax mean pLDDT"
+    assert entry["uncertainty_rule"] == (
+        "1 \u2212 mean pLDDT averaged across the K draws")
+    assert summary["plddt"]["selection_rule"] == "Argmax mean pLDDT"
+    assert summary["plddt"]["uncertainty_rule"] == (
+        "1 \u2212 mean pLDDT averaged across the K draws")
+    assert summary["plddt"]["K"] == 250
+    assert summary["plddt"]["n_samples"] == 250
+    s = entry["summary"]
+    assert np.isfinite(s["plddt_residue_signed_bias"])
+    assert np.isfinite(s["tm_selected"])
+    assert 0.0 <= s["failure_rate_at_80"] <= 1.0
+    metrics = summary["paired_bootstrap"][
+        "deep_vs_plddt_sf1_k25"]["metrics"]
+    assert metrics["local_nll"] is None
+    for key in (
+        "tm_selected", "protein_rho", "within_res_rho_all",
+        "within_res_rho_solved", "all_res_rho",
+        "retained_tm_at_80", "failure_rate_at_80", "auroc_tm50",
+    ):
+        assert key in metrics
+        assert len(metrics[key]["ci"]) == 2

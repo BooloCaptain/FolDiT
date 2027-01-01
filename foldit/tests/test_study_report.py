@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import json
 import re
 from pathlib import Path
@@ -525,8 +526,11 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "tm_selected": 0.70 + 0.002 * idx,
             "hard_lddt_mean": 0.74,
             "across_protein_rho": 0.60 - 0.03 * idx,
+            "protein_rho": 0.60 - 0.03 * idx,
             "pooled_residue_rho": 0.75 - 0.02 * idx,
+            "all_res_rho": 0.75 - 0.02 * idx,
             "res_spearman_within_mean": 0.64 - 0.02 * idx,
+            "within_res_rho_all": 0.64 - 0.02 * idx,
             "within_chain_median_rho": 0.65 - 0.02 * idx,
             "within_res_rho_solved": 0.58 - 0.01 * idx,
             "within_res_rho_unsolved": 0.22 + 0.01 * idx,
@@ -535,6 +539,8 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "n_solved": 3,
             "n_unsolved": 1,
             "retained_tm_80": 0.77,
+            "retained_tm_at_80": 0.77,
+            "failure_rate_at_80": 0.20 + 0.02 * idx,
             "protein_e_aurc": 0.05 + 0.01 * idx,
             "residue_e_aurc": 0.02 + 0.005 * idx,
             "auroc_tm50": 0.90 - 0.02 * idx,
@@ -544,6 +550,7 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "local_nll_cal": 1.0 + 0.05 * idx,
             "plddt_residue_mae": 0.12,
             "plddt_residue_ece": 0.11,
+            "plddt_residue_signed_bias": 0.02,
         }
         meta: dict[str, object] = {}
         if key == "deep_ensemble":
@@ -557,18 +564,27 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                 "source_dir": str(baselines_dir / "mc_dropout_m10_k25"),
             }
         elif key == "plddt_sf1_k25":
-            meta = {"M": 10, "K": 25, "n_samples": 25}
+            meta = {"M": 1, "K": 250, "n_samples": 250,
+                    "selection": "Argmax pLDDT"}
         methods[key] = {
             "key": key,
             "label": key,
             "short_label": key,
             "family": family,
-            "n_draws": 25,
+            "n_draws": 250,
             **meta,
             "summary": summary,
             "curves": {
                 "protein": _curve(0.25 + 0.02 * idx),
                 "residue": _curve(0.20),
+                "retained_tm_curve": {
+                    "coverage": [0.2, 0.5, 0.8, 1.0],
+                    "retained_tm": [0.79, 0.77, 0.75, 0.70],
+                },
+                "failure_rate_curve": {
+                    "coverage": [0.2, 0.5, 0.8, 1.0],
+                    "failure_rate": [0.10, 0.15, 0.20, 0.28],
+                },
             },
             "roc": {
                 "tm50": {"fpr": [0.0, 1.0], "tpr": [0.0, 1.0],
@@ -587,14 +603,30 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "reference": "deep_ensemble",
             "other": other,
             "metrics": {
+                "tm_selected": {"delta": 0.01, "ci": [0.0, 0.02]},
+                "protein_rho": {
+                    "delta": 0.10, "ci": [0.03, 0.17]},
                 "across_protein_rho": {
                     "delta": 0.10, "ci": [0.03, 0.17]},
+                "within_res_rho_all": {
+                    "delta": 0.05, "ci": [0.01, 0.09]},
                 "pooled_residue_rho": {
+                    "delta": 0.07, "ci": [0.03, 0.11]},
+                "all_res_rho": {
                     "delta": 0.07, "ci": [0.03, 0.11]},
                 "res_spearman_within_mean": {
                     "delta": 0.05, "ci": [0.01, 0.09]},
                 "within_res_rho_solved": {
                     "delta": 0.04, "ci": [0.01, 0.08]},
+                "retained_tm_at_80": {
+                    "delta": 0.02, "ci": [0.0, 0.04]},
+                "failure_rate_at_80": {
+                    "delta": -0.03, "ci": [-0.05, -0.01]},
+                "auroc_tm50": {
+                    "delta": 0.03, "ci": [0.01, 0.05]},
+                "local_nll": (
+                    None if comp == "deep_vs_plddt_sf1_k25"
+                    else {"delta": 0.12, "ci": [0.05, 0.19]}),
             },
         }
     comparison = {
@@ -602,8 +634,30 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
         "methods": methods,
         "random_oracle_curves": {
             "protein": {
-                "random": _curve(0.30),
-                "oracle": _curve(0.05),
+                "random": {
+                    **_curve(0.30),
+                    "retained_tm_curve": {
+                        "coverage": [0.2, 0.5, 0.8, 1.0],
+                        "retained_tm": [0.74, 0.72, 0.70, 0.69],
+                    },
+                    "failure_rate_curve": {
+                        "coverage": [0.2, 0.5, 0.8, 1.0],
+                        "failure_rate": [0.18, 0.22, 0.25, 0.30],
+                    },
+                    "failure_rate_at_80": 0.25,
+                },
+                "oracle": {
+                    **_curve(0.05),
+                    "retained_tm_curve": {
+                        "coverage": [0.2, 0.5, 0.8, 1.0],
+                        "retained_tm": [0.90, 0.88, 0.85, 0.70],
+                    },
+                    "failure_rate_curve": {
+                        "coverage": [0.2, 0.5, 0.8, 1.0],
+                        "failure_rate": [0.0, 0.0, 0.02, 0.25],
+                    },
+                    "failure_rate_at_80": 0.02,
+                },
             },
             "residue": {
                 "random": _curve(0.25),
@@ -643,14 +697,53 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                     "sf1": {
                         "mean_plddt_protein":
                             0.88 if key == "id" else 0.86,
+                        "mean_plddt_residue":
+                            0.88 if key == "id" else 0.86,
+                        "mean_plddt_res":
+                            0.88 if key == "id" else 0.86,
                         "mean_true_lddt_protein": 0.87,
-                        "signed_bias_residue": 0.01,
+                        "mean_true_lddt_res": (
+                            0.87 if key != "shuffled" else None),
+                        "signed_bias_residue": 0.009,
+                        "signed_bias_res": (
+                            0.009 if key != "shuffled" else None),
                         "ece10_residue": 0.009,
+                        "ece_10bin_res": (
+                            0.009 if key != "shuffled" else None),
                         "mae_residue": 0.04,
+                        "protein_error_rho": (
+                            0.40 if key != "shuffled" else None),
                         "pooled_residue_rho_vs_1mLDdt": 0.80,
+                        "all_residue_error_rho": (
+                            0.80 if key != "shuffled" else None),
                     },
                 }
                 for key in ("id", "near_ood", "denovo", "shuffled")
+            },
+            "reliability_residue_10bin": {
+                rung_key: {
+                    "label": label,
+                    "n_residues": 10,
+                    "signed_bias_res": 0.009,
+                    "ece_10bin_res": 0.009,
+                    "bins": [
+                        {
+                            "bin": b + 1,
+                            "lower": 0.1 * b,
+                            "upper": 0.1 * (b + 1),
+                            "bin_count": 1,
+                            "bin_frac": 0.1,
+                            "mean_pred_plddt": 0.05 + 0.1 * b,
+                            "mean_obs_lddt": 0.041 + 0.1 * b,
+                        }
+                        for b in range(10)
+                    ],
+                }
+                for rung_key, label in (
+                    ("id", "ID Train"),
+                    ("near_ood", "ID Valid"),
+                    ("denovo", "OOD De Novo"),
+                )
             },
             "id_overlap_with_train_split": {
                 "n_total": 174,
@@ -784,7 +877,7 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
         cases_dir=cases_dir,
     )
     text = outputs["report"].read_text(encoding="utf-8")
-    plain = re.sub(r"<[^>]+>", " ", text)
+    plain = html.unescape(re.sub(r"<[^>]+>", " ", text))
     assert "max-width: 1240px" in text
     assert text.count("Plotly.newPlot") == 4
     assert _section_ids(text) == [
@@ -802,10 +895,10 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert 'id="fig-mechanistic"' in text
     assert "Table 1" in plain and "Table 2" in plain
     assert "Table 3" in plain and "Table 4" in plain
+    assert "Table 4b" in plain and "Table 4c" in plain
     assert "Table 5" in plain
     assert "Table 5a" not in plain and "Table 5b" not in plain
-    assert "9-Row SDE" in plain and "★" in plain
-    assert "pLDDT-reranked" in plain
+    assert "★" in plain
     assert "3g2b-1" not in plain and "7vz2-1" not in plain
     assert "1A5R" in plain
     assert "cases/1a5r.html" in text
@@ -814,69 +907,126 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Figure 4" in plain
     assert "SUMO-1 (1A5R) 1D Flexibility Profile" in plain
     assert "Panel 4a" not in plain
-    assert "Hard lDDT &gt; 0.85" in plain
-    assert "TM &lt; 0.21" in plain
     assert "plotly.min.js" in text
-    # Table 1 is model_00-only and drops Cold SDE / SF2 rows.
-    assert "ID Training (model_00, τ = 1.0)" in plain
-    assert "ID Validation (model_00, τ = 1.0)" in plain
-    assert "model_00 is a typical backbone" in plain
-    assert "ranks 1/2" in plain
+    # Table 1: split residue-level pLDDT rows and model/draw headers.
+    assert "Table 1 — Single-Model Backbone & pLDDT Summary" in plain
+    assert "ID Training (model_00, K = 25)" in plain
+    assert "ID Validation (model_00, K = 250)" in plain
+    assert "TM (Mean / Medoid)" in plain
+    assert "Hard lDDT-Cα (res)" in plain
+    assert "Cα Bond-Length Error (Å)" in plain
+    assert "pLDDT SF1 Mean (res)" in plain
+    assert "pLDDT SF1 Signed Bias / 10-bin ECE (res)" in plain
+    assert "pLDDT SF1 All-Res ρ" in plain
+    assert "Model & Scope Context" in plain
+    assert "51M DiT encoder–decoder trunk over frozen ESM-C 600M" in plain
+    assert "No pair track" in plain
+    assert "Langevin SDE sampler" in plain
+    assert "model_00 rank 1/2 by TM Medoid" in plain
     assert "exact-sequence medoid deduplication" in plain
-    assert "Cold SDE valid" not in plain
-    assert "Clash Excess (Å/res)" not in plain
+    assert "id_diag: 2/174 ID chains disjoint from pLDDT-train" in plain
+    assert "0 of 174 ID proteins in pLDDT-train" in plain
     assert "0.883 / 0.900" in plain
-    assert "pLDDT SF2 — Mean" not in plain
-    assert "sf2" not in plain.lower()
     assert "Clash excess (" in plain
     assert "0.003 Å/res across both splits)" in plain
-    assert "pLDDT reranking on valid" in plain
+    assert "Post-hoc pLDDT reranking on valid" in plain
     assert "ID held-out pLDDT SF1 calibration" in plain
-    assert "0 of 174 ID proteins in pLDDT-train" in plain
     assert "SF1 0.691 vs. Medoid 0.702 vs. Oracle-250 0.763" in plain
-    # Slimmed Tables 2-4 schemas and captions.
-    assert "Collinearity ρ (pooled res)" in plain
-    assert "Residue ρ / Protein ρ / AUROC" not in plain
+    assert "pLDDT SF2 — Mean" not in plain
+    assert "sf2" not in plain.lower()
+    assert "typical backbone" not in plain
+    assert "bottleneck" not in plain
+    assert "Cold SDE valid" not in plain
+    assert "Clash Excess (Å/res)" not in plain
+    # Table 2 schema and descriptive caption.
+    assert "Table 2 — Deep Ensemble SDE τ-Sweep" in plain
+    assert "TM (Mean / Ens-Medoid)" in plain
+    assert "Collinearity ρ (All-Res)" in plain
+    assert "All-Res ρ" in plain
+    assert "Local NLL [PI95]" in plain
+    # Table 3 symmetric error-rho and residue-level pLDDT schema.
+    assert "Table 3 — 4-Rung Distribution-Shift Summary" in plain
     assert "Rung (N)" in plain
+    assert "Deep TM (Ens-Medoid)" in plain
+    assert "Deep Hard lDDT-Cα" in plain
     assert "Global Epi / Ale (Å²)" in plain
     assert "Epi Share (%)" in plain
-    assert "pLDDT SF1 (Bias)" in plain
+    assert "Deep Error ρ (Prot / All-Res)" in plain
+    assert "pLDDT Error ρ (Prot / All-Res)" in plain
+    assert "pLDDT / True lDDT (res)" in plain
+    assert "pLDDT Bias / ECE (res)" in plain
     assert "AUROC (TM<0.5)" not in plain
-    assert "TM Selected (Oracle-250)" in plain
-    assert "Retained TM @ 80%" in plain
-    assert "TM Selected is the ensemble/medoid or pLDDT-selected draw" in plain
-    assert "pLDDT SF1 (K=1) single-shot" in plain
-    assert "Res ρ (Within / Pooled)" in plain
-    assert "Res ρ (Within / Pooled) is mean per-protein residue" in plain
-    assert "Within-Chain ρ tracks Pooled Res ρ identically" not in plain
-    assert "Table 4b — Residue-ρ Stratification" in plain
-    assert "Solved Within / Pooled Res ρ (n=3)" in plain
-    assert "Unsolved Within / Pooled Res ρ (n=1)" in plain
-    assert "rules out Simpson" in plain
-    assert "E-AURC (Prot / Res)" not in plain
-    # Consistent rung naming and unseen-vs-OOD caption/note content.
+    assert "pLDDT SF1 (Bias)" not in plain
     assert "ID Training (4)" in plain
     assert "ID Validation (4)" in plain
     assert "OOD De Novo (4)" in plain
     assert "OOD Shuffled (4)" in plain
-    assert "Train vs. Valid (All) pLDDT" in plain
-    assert "pLDDT inverts below 0.50" in plain
+    assert "pLDDT inverts below 0.50" not in plain
+    assert "step-change" not in plain
+    assert "warranted because" not in plain
+    assert "decisive shift pairs" not in plain
+    assert "valid_vs_denovo" in plain
     assert "#008080" in text
-    # Grouped legends in Figures 1 and 3.
+    # Table 4 compute-matched benchmark schema + Table 4b/4c.
+    assert "Table 4 — Master UQ Benchmark — Compute-Matched 250 Draws" in plain
+    assert "Deep Ensemble (M = 10 × K = 25)" in plain
+    assert "Single-Model Spread (K = 250)" in plain
+    assert "Locked-Mask MC Dropout (M = 10 × K = 25)" in plain
+    assert "pLDDT SF1 (K = 250)" in plain
+    assert "Selection" in plain
+    assert "TM Selected (Oracle-250)" in plain
+    assert "Protein ρ" in plain
+    assert "Res ρ (Per-Prot / All-Res)" in plain
+    assert "Retained TM @ 80%" in plain
+    assert "Fail Rate @ 80%" in plain
+    assert "AUROC (TM < 0.5)" in plain
+    assert "pLDDT SF1 (K = 25)" not in plain
+    assert "pLDDT SF1 (K = 1)" not in plain
+    assert "Within-Prot" not in plain and "Within-Chain" not in plain
+    assert "Within / Pooled" not in plain
+    assert "Res ρ (Within / Pooled)" not in plain
+    assert "Table 4b — Residue-ρ Stratification — Solved TM ≥ 0.5 vs. " in plain
+    assert "Solved Per-Prot / All-Res ρ (n=3)" in plain
+    assert "Unsolved Per-Prot / All-Res ρ (n=1)" in plain
+    assert "rules out Simpson" not in plain
+    assert "simpson" not in plain.lower()
+    assert "Table 4c — Paired-Bootstrap Deltas vs. Deep Ensemble" in plain
+    assert "Δ TM Selected" in plain
+    assert "Δ Per-Prot Res ρ (All)" in plain
+    assert "Δ Per-Prot Res ρ (Solved)" in plain
+    assert "Δ Retained TM @ 80%" in plain
+    assert "Δ Local NLL" in plain
+    assert "vs. Single-Model K = 250" in plain
+    assert "vs. MC Dropout M = 10 × K = 25" in plain
+    assert "vs. pLDDT SF1 K = 250" in plain
+    assert "Baselines — key statistical checks" not in plain
+    # Figure 3 2x2 titles and grouped legend.
+    assert "3a · Mean Retained TM-score vs. coverage" in plain
+    assert "3b · Fold-failure rate" in plain
+    assert "3c · Residue-level pLDDT SF1 reliability" in plain
+    assert "3a–3b · Selective prediction" in plain
+    assert "3c · Shift regime" in plain
+    assert "leaflet" not in text.lower()
     assert "legendgroup" in text
     assert "legendgrouptitle" in text
     assert "tracegroupgap" in text
-    for group_id in ("grp1a", "grp1b", "grp1c", "grp3a", "grp3b"):
+    for group_id in ("grp1a", "grp1b", "grp1c", "grp3ab", "grp3c"):
         assert group_id in text
-    # Table 5 SUMO-1 flexibility columns + caption.
+    # Table 5 SUMO-1 factual framing and methodological context.
     assert "Flexible Tails Ale / Epi" in plain
     assert "Rigid Core Ale / Epi" in plain
     assert "Tail Epi Share" in plain
     assert "1tgz-B" in plain
-    assert "unfreezes cold static tail modes" in plain
-    assert "illustrative N = 1" in plain
-    assert "Frozen PLM pretraining overlap" in plain
-    assert "Composite local NLL and exact-sequence deduplication" in plain
+    assert "N = 1 case study" in plain
+    assert "unfreezes cold static tail modes" not in plain
+    assert "physical aleatoric motion" not in plain
+    assert "corroborating" not in plain
+    assert "Methodological Context" in plain
+    assert "Distance-UQ locality" in plain
+    assert "Frozen ESM-C 600M sequence encodings" in plain
+    assert "Exact-sequence medoid deduplication" in plain
+    assert "Frozen PLM pretraining overlap" not in plain
+    assert "Composite local NLL and exact-sequence deduplication" not in plain
     assert "TM Mean / Medoid / Hard lDDT-Cα" not in plain
     summary = json.loads(outputs["summary_json"].read_text())
     assert summary["format"] == "foldit-study-report-v1"
@@ -891,10 +1041,11 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "failures" not in summary["baselines"]
     rel = {item["label"]: item for item in summary["reliability"]}
     assert set(rel) == {"ID Train", "ID Valid", "OOD De Novo"}
-    assert rel["ID Train"]["n"] == 2
-    assert rel["ID Valid"]["n"] == 2
-    assert rel["OOD De Novo"]["n"] == 2
-    assert abs(rel["ID Train"]["ece"] - 0.0086) < 1e-9
+    assert rel["ID Train"]["n"] == 4
+    assert rel["ID Valid"]["n"] == 4
+    assert rel["OOD De Novo"]["n"] == 4
+    assert rel["ID Train"]["n_residues"] == 10
+    assert abs(rel["ID Train"]["ece"] - 0.009) < 1e-9
     with open(outputs["summary_csv"], newline="") as fh:
         rows = list(csv.DictReader(fh))
     assert len(rows) == 9
@@ -985,7 +1136,7 @@ def test_study_report_renders_four_tau_mini_grid(tmp_path: Path) -> None:
         "backbone-transfer", "sde-dynamics", "shift-disentanglement",
         "uq-baselines", "physical-locality",
     ]
-    assert "4-Row SDE" in plain
+    assert "Table 2 — Deep Ensemble SDE τ-Sweep" in plain
     assert "4 SDE temperatures" in plain
     assert "4 SDE τ" in plain
     assert "9-Row SDE" not in plain
@@ -1050,12 +1201,12 @@ def test_study_report_auto_discovers_four_taus_and_dynamic_labels(
     )
     text = outputs["report"].read_text(encoding="utf-8")
     plain = re.sub(r"<[^>]+>", " ", text)
-    assert "M=3×K=15" in plain
-    assert "Single-Model Spread (K=45)" in plain
-    assert "Locked-Mask MC Dropout (M=3×K=15)" in plain
-    assert "pLDDT SF1 (K=15 mean)" in plain
-    assert "M=10×K=25" not in plain
-    assert "K=250" not in plain
+    assert "M = 3 × K = 15" in plain
+    assert "Single-Model Spread (K = 45)" in plain
+    assert "Locked-Mask MC Dropout (M = 3 × K = 15)" in plain
+    assert "pLDDT SF1 (K = 15)" in plain
+    assert "M = 10 × K = 25" not in plain
+    assert "K = 250" not in plain
     assert "Oracle-45" in plain
     assert "0.704 (0.747)" in plain
     summary = json.loads(outputs["summary_json"].read_text())
@@ -1169,14 +1320,22 @@ def test_section_one_renders_length_extrapolation_when_present(
     )
     text = outputs["report"].read_text(encoding="utf-8")
     plain = re.sub(r"<[^>]+>", " ", text)
-    assert "Table 1b — Length-Extrapolation Scope Check" in plain
-    assert "Length-extrapolation scope boundary" in plain
+    assert "Table 1b — Length-Extrapolation Scope — model_00" in plain
+    assert "K = 5, τ = 1.0, valid monomers" in plain
+    assert "Length-extrapolation scope boundary" not in plain
     assert "N_uniq (N_all)" in plain
     assert "134 (174)" in plain
     assert "517 (1589)" in plain
+    assert "Median L" in plain
+    assert "Solved (TM ≥ 0.5)" in plain
+    assert "Mean / Median TM" in plain
+    assert "Mean / Median Hard lDDT-Cα" in plain
+    assert "Median RMSD (Å)" in plain
     assert "Oracle-5 TM" in plain
-    assert "store_max_len cap of 512" in plain
-    assert text.index("Length-Extrapolation Scope Check") < text.index(
+    assert "store_max_len = 512" in plain
+    assert "TM Medoid (Mean / Med)" not in plain
+    assert "Med L" not in plain
+    assert text.index("Length-Extrapolation Scope") < text.index(
         'id="sde-dynamics"')
     summary = json.loads(outputs["summary_json"].read_text())
     assert "length_extrapolation" in summary
@@ -1276,3 +1435,66 @@ def test_valid_homology_cluster_span_counts_clusters(
         {"valid_homology_clusters": span}, 3)
     assert any("2 homology clusters" in note for note in notes)
     assert any("max 2 sequences/cluster" in note for note in notes)
+
+
+def test_numeric_cell_detection_and_right_alignment_css() -> None:
+    from foldit.presentation import is_numeric_cell, render_summary_table
+
+    assert is_numeric_cell("0.863")
+    assert is_numeric_cell("0.863 / 0.873 · 0.004")
+    assert is_numeric_cell("+0.061 [0.034, 0.092]")
+    assert is_numeric_cell("0.700 (0.763)")
+    assert is_numeric_cell("—")
+    assert not is_numeric_cell("Ens-Medoid")
+    html = render_summary_table(
+        "T",
+        ["Metric", "A", "B"],
+        [[
+            "pLDDT SF1 Mean (res)",
+            "0.863",
+            "0.88 / 0.87 · 0.009",
+        ]],
+    )
+    assert "<td>pLDDT SF1 Mean (res)</td>" in html
+    assert '<td class="num">0.863</td>' in html
+    assert '<td class="num">0.88 / 0.87 · 0.009</td>' in html
+    compact = render_summary_table(
+        "T", ["Method", "Selection"], [["M", "Ens-Medoid"]],
+        compact=True,
+    )
+    assert "card compact" in compact
+    assert 'class="num"' not in compact
+
+
+def test_old_diagnostics_summary_falls_back_cleanly(
+    tmp_path: Path,
+) -> None:
+    study_root, shift_dir, baselines_dir, plddt_dir = (
+        _build_fixture_tree(tmp_path))
+    diag_path = baselines_dir / "plddt_diagnostics" / "summary.json"
+    diag = json.loads(diag_path.read_text())
+    shift = diag["shift_ladder"]
+    shift.pop("reliability_residue_10bin", None)
+    for rung in shift["rungs"].values():
+        sf1 = rung["sf1"]
+        for key in (
+            "mean_plddt_res", "mean_true_lddt_res", "signed_bias_res",
+            "ece_10bin_res", "protein_error_rho",
+            "all_residue_error_rho",
+        ):
+            sf1.pop(key, None)
+    diag_path.write_text(json.dumps(diag))
+    out = tmp_path / "old_report"
+    outputs = build_study_report(
+        study_root=study_root,
+        out_dir=out,
+        shift_dir=shift_dir,
+        baselines_dir=baselines_dir,
+        plddt_dir=plddt_dir,
+        cases_dir=tmp_path / "missing_cases",
+    )
+    text = outputs["report"].read_text(encoding="utf-8")
+    plain = re.sub(r"<[^>]+>", " ", text)
+    assert "NaN" not in plain
+    assert "Table 3 — 4-Rung Distribution-Shift Summary" in plain
+    assert "3c · Residue-level pLDDT SF1 reliability" in plain

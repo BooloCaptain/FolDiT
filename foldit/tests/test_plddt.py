@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from foldit.cache import (
@@ -543,3 +544,84 @@ def test_resolve_plddt_archive_paths_supports_single_and_direct(
     direct.write_bytes(b"c")
     assert _resolve_plddt_archive_paths(single) == [direct]
     assert _resolve_plddt_archive_paths(direct) == [direct]
+
+
+def test_plddt_diagnostics_residue_reliability_identity(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(3)
+    n, length = 4, 6
+    rungs: dict[str, dict] = {}
+    for name, has_truth in (
+        ("id", True), ("near_ood", True), ("denovo", True),
+        ("shuffled", False),
+    ):
+        valid = np.ones((n, length), dtype=np.float32)
+        plddt_res = np.clip(
+            rng.uniform(0.15, 0.95, size=(n, length)), 0.0, 1.0,
+        ).astype(np.float32)
+        true_res = np.clip(
+            plddt_res + rng.normal(scale=0.09, size=(n, length)),
+            0.0, 1.0,
+        ).astype(np.float32)
+        plddt_prot = plddt_res.mean(axis=1).astype(np.float32)
+        true_prot = true_res.mean(axis=1).astype(np.float32)
+        tm = np.array([0.82, 0.74, 0.61, 0.38], dtype=np.float32)
+        rungs[name] = {
+            "ids": [f"{name}{i}" for i in range(n)],
+            "chains": ["A"] * n,
+            "valid": valid,
+            "plddt_res": plddt_res,
+            "plddt_prot": plddt_prot,
+            "has_truth": has_truth,
+            "true_res": true_res,
+            "true_prot": true_prot,
+            "tm_mean": tm,
+        }
+    summary = build_plddt_diagnostics(
+        rungs,
+        id_train_mask=np.zeros(n, dtype=bool),
+        id_internal_val_mask=np.ones(n, dtype=bool),
+        reranking={
+            "within_protein_rank_correlations": {"sf1": {}},
+            "single_model_reranking": {"sf1": {}},
+        },
+        out_dir=tmp_path / "diagnostics",
+    )
+    shift = summary["shift_ladder"]
+    for name in ("id", "near_ood", "denovo"):
+        sf1 = shift["rungs"][name]["sf1"]
+        mask = rungs[name]["valid"] > 0
+        assert sf1["mean_plddt_res"] == pytest.approx(
+            sf1["mean_plddt_residue"], abs=1e-12)
+        assert sf1["mean_true_lddt_res"] == pytest.approx(
+            float(np.mean(rungs[name]["true_res"][mask])), abs=1e-6)
+        assert sf1["signed_bias_res"] == pytest.approx(
+            sf1["mean_plddt_res"] - sf1["mean_true_lddt_res"],
+            abs=1e-12)
+        assert sf1["ece_10bin_res"] == pytest.approx(
+            sf1["ece10_residue"], abs=1e-12)
+        assert np.isfinite(sf1["protein_error_rho"])
+        assert np.isfinite(sf1["all_residue_error_rho"])
+        rel = shift["reliability_residue_10bin"][name]
+        bins = rel["bins"]
+        assert len(bins) == 10
+        ece_from_bins = sum(
+            float(b["bin_frac"]) * abs(
+                float(b["mean_pred_plddt"]) - float(b["mean_obs_lddt"]))
+            for b in bins
+            if int(b["bin_count"]) > 0
+        )
+        assert abs(ece_from_bins - float(sf1["ece_10bin_res"])) <= 1e-9
+        assert abs(
+            sum(float(b["bin_frac"]) for b in bins) - 1.0) <= 1e-9
+        assert rel["signed_bias_res"] == pytest.approx(
+            sf1["signed_bias_res"], abs=1e-12)
+        assert rel["ece_10bin_res"] == pytest.approx(
+            sf1["ece_10bin_res"], abs=1e-12)
+    shuf = shift["rungs"]["shuffled"]["sf1"]
+    assert shuf["mean_plddt_res"] == pytest.approx(
+        shuf["mean_plddt_residue"], abs=1e-12)
+    assert shuf["mean_true_lddt_res"] is None
+    assert shuf["signed_bias_res"] is None
+    assert shuf["ece_10bin_res"] is None

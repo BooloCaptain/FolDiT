@@ -59,7 +59,11 @@ def _rung_metrics(
     t_res = np.asarray(true_res, dtype=np.float64)[mask]
     finite = np.isfinite(p_res) & np.isfinite(t_res)
     p_res, t_res = p_res[finite], t_res[finite]
-    diff = p_res - t_res
+    mean_plddt_res = (
+        float(p_res.mean()) if p_res.size else float("nan"))
+    mean_true_res = (
+        float(t_res.mean()) if t_res.size else float("nan"))
+    signed_bias_res = float(mean_plddt_res - mean_true_res)
     cal_res = calibration_stats(plddt_res, true_res, mask, n_bins=10)
     ece_res = cal_res["ece"]
     ece_prot = calibration_stats(
@@ -82,17 +86,21 @@ def _rung_metrics(
     return {
         "n_proteins": int(len(plddt_prot)),
         "mean_plddt_protein": float(np.nanmean(plddt_prot)),
-        "mean_plddt_residue": (
-            float(np.nanmean(p_res)) if p_res.size else float("nan")),
+        "mean_plddt_residue": mean_plddt_res,
+        "mean_plddt_res": mean_plddt_res,
         "mean_true_lddt_protein": float(np.nanmean(true_prot)),
-        "signed_bias_residue": (
-            float(np.nanmean(diff)) if diff.size else float("nan")),
+        "mean_true_lddt_res": mean_true_res,
+        "signed_bias_residue": signed_bias_res,
+        "signed_bias_res": signed_bias_res,
         "mae_residue": float(cal_res["mae"]),
         "rmse_residue": float(cal_res["rmse"]),
         "ece10_residue": float(ece_res),
+        "ece_10bin_res": float(ece_res),
         "ece10_protein": float(ece_prot),
         "protein_rho_vs_1mTM": float(prot_rho),
+        "protein_error_rho": float(prot_rho),
         "pooled_residue_rho_vs_1mLDdt": float(pooled_rho),
+        "all_residue_error_rho": float(pooled_rho),
         "within_chain_median_rho": (
             float(np.median(finite_widths))
             if finite_widths else float("nan")),
@@ -105,12 +113,69 @@ def _truthless_rung_metrics(
 ) -> dict[str, Any]:
     mask = np.asarray(valid, dtype=bool)
     vals = np.asarray(plddt_res, dtype=np.float64)[mask]
+    mean_res = float(vals.mean()) if vals.size else float("nan")
     return {
         "n_proteins": int(len(plddt_prot)),
         "mean_plddt_protein": float(np.nanmean(plddt_prot)),
-        "mean_plddt_residue": (
-            float(np.nanmean(vals)) if vals.size else float("nan")),
+        "mean_plddt_residue": mean_res,
+        "mean_plddt_res": mean_res,
+        "mean_true_lddt_res": None,
+        "signed_bias_res": None,
+        "ece_10bin_res": None,
+        "protein_error_rho": None,
+        "all_residue_error_rho": None,
     }
+
+def _reliability_residue_bins(
+    plddt_res: np.ndarray,
+    true_res: np.ndarray,
+    valid: np.ndarray,
+    *,
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """Equal-width residue reliability bins matching ``calibration_stats``."""
+    mask = np.asarray(valid, dtype=bool)
+    cal = calibration_stats(plddt_res, true_res, mask, n_bins=n_bins)
+    total = int(cal["n"])
+    bins: list[dict[str, Any]] = []
+    for item in cal["bins"]:
+        count = int(item["count"])
+        if count > 0 and total > 0:
+            bins.append({
+                "bin": int(item["bin"]),
+                "lower": float(item["lower"]),
+                "upper": float(item["upper"]),
+                "bin_count": count,
+                "bin_frac": float(count / total),
+                "mean_pred_plddt": float(item["mean_pred"]),
+                "mean_obs_lddt": float(item["mean_true"]),
+            })
+        else:
+            bins.append({
+                "bin": int(item["bin"]),
+                "lower": float(item["lower"]),
+                "upper": float(item["upper"]),
+                "bin_count": 0,
+                "bin_frac": 0.0,
+                "mean_pred_plddt": None,
+                "mean_obs_lddt": None,
+            })
+    return {"n_residues": total, "bins": bins}
+
+def _ece_from_bins(block: Mapping[str, Any]) -> float:
+    total = 0.0
+    for item in block.get("bins") or []:
+        if not isinstance(item, Mapping):
+            continue
+        count = int(item.get("bin_count") or 0)
+        if count <= 0:
+            continue
+        pred = item.get("mean_pred_plddt")
+        obs = item.get("mean_obs_lddt")
+        if pred is None or obs is None:
+            continue
+        total += float(item["bin_frac"]) * abs(float(pred) - float(obs))
+    return float(total)
 
 def _subset_rung_metrics(
     rung: Mapping[str, Any], index: np.ndarray
@@ -369,6 +434,25 @@ def build_plddt_diagnostics(
             valid_all_block[signal] = valid_values
             id_all_ci[signal] = id_ci
             valid_all_ci[signal] = valid_ci
+    reliability_residue: dict[str, Any] = {}
+    for name, label in (
+        ("id", "ID Train"),
+        ("near_ood", "ID Valid"),
+        ("denovo", "OOD De Novo"),
+    ):
+        rung = rungs[name]
+        if not bool(rung.get("has_truth", True)):
+            continue
+        block = _reliability_residue_bins(
+            np.asarray(rung["plddt_res"]),
+            np.asarray(rung["true_res"]),
+            np.asarray(rung["valid"]),
+            n_bins=10,
+        )
+        block["label"] = label
+        block["signed_bias_res"] = metrics[name].get("signed_bias_res")
+        block["ece_10bin_res"] = metrics[name].get("ece_10bin_res")
+        reliability_residue[name] = block
     summary: dict[str, Any] = {
         "format": "foldit-plddt-diagnostics-summary-v3",
         "created_at": _utcnow(),
@@ -381,6 +465,7 @@ def build_plddt_diagnostics(
                 }
                 for name in rung_names
             },
+            "reliability_residue_10bin": reliability_residue,
             "id_overlap_with_train_split": {
                 "n_total": int(len(keys["id"])),
                 "n_internal_val": int(val_mask.sum()),

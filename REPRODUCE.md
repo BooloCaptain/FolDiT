@@ -240,31 +240,24 @@ python -m foldit.compare_methods \
   --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
   --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
   --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
-  --plddt "$PLDDT/eval_last" \
+  --plddt "$PLDDT/eval_single_model_k250" \
   --out-dir "$BASE/baselines_valid_k25_tau1.0" \
-  --n-boot 1000 \
-  --split valid \
-  --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
-  --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
-  --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
-  --plddt "$PLDDT/eval_valid" \
-  --out-dir "$BASE/baselines_valid_k25_tau1.0" \
-  --n-boot 1000 \
-  --seed 42 \
-  --tau 1.0t.study_report report \
+  --n-boot 1000 --seed 42 --tau 1.0 --split valid
+
+python -m foldit.study_report report \
   --study-root "$BASE/tau_sweep_valid_k25" \
   --out-dir "$BASE/study_report_valid" \
   --shift-dir "$BASE/shift_ladder_k25_tau1.0" \
   --baselines-dir "$BASE/baselines_valid_k25_tau1.0" \
-  --plddt-dir "$PLDDT/eval_valid" \
+  --plddt-dir "$PLDDT/eval_single_model_k250" \
   --length-extrap-dir "$BASE/length_extrapolation_valid" \
   --cases-dir "$BASE/study_report_valid/cases" \
   --plotly-js directory
 ```
 
 With `--plddt-dir` omitted, auto-discovery prefers
-`<study-root parent>/plddt_sf1_replay_m00_tau1.0/eval_valid` and falls back to
-`eval_last` only when `eval_valid` is absent.
+`<study-root parent>/plddt_sf1_replay_m00_tau1.0/eval_single_model_k250`, then
+`eval_valid`, then `eval_last`.
 
 Omit `--conditions` to auto-discover every completed `sde_tau*` condition under
 `--study-root`. Optional sibling `shift_ladder_*_tau1.0` /
@@ -291,7 +284,7 @@ python -m foldit.protein_viewer \
   --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
   --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
   --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
-  --plddt "$PLDDT/eval_valid" \
+  --plddt "$PLDDT/eval_single_model_k250" \
   --out "$BASE/study_report_valid/cases/3i35-1.html" \
   --manifest "$BASE/study_report_valid/cases/manifest.json" \
   --title "3i35-1 high-confidence monomer" \
@@ -302,7 +295,7 @@ python -m foldit.protein_viewer \
   --deep-ensemble "$BASE/tau_sweep_valid_k25/sde_tau1.0" \
   --single-model "$BASE/baselines_valid_k25_tau1.0/single_model_k250" \
   --mc-dropout "$BASE/baselines_valid_k25_tau1.0/mc_dropout_m10_k25" \
-  --plddt "$PLDDT/eval_valid" \
+  --plddt "$PLDDT/eval_single_model_k250" \
   --out "$BASE/study_report_valid/cases/4x8w-3.html" \
   --manifest "$BASE/study_report_valid/cases/manifest.json" \
   --title "4x8w-3 high-uncertainty held-out failure" \
@@ -439,7 +432,7 @@ python -m foldit.compare_methods \
   --deep-ensemble "$MINI/tau_sweep_valid_k15/sde_tau1.0" \
   --single-model "$MINI/baselines_valid_k15_tau1.0/single_model_k45" \
   --mc-dropout "$MINI/baselines_valid_k15_tau1.0/mc_dropout_m3_k15" \
-  --plddt "$MINI_PLDDT/eval_valid" \
+  --plddt "$MINI_PLDDT/eval_single_model_k45" \
   --out-dir "$MINI/baselines_valid_k15_tau1.0" \
   --n-boot 1000 --seed 142 --tau 1.0 --split valid
 
@@ -447,6 +440,7 @@ python -m foldit.compare_methods \
 python -m foldit.study_report report \
   --study-root "$MINI/tau_sweep_valid_k15" \
   --out-dir "$MINI/study_report_valid" \
+  --plddt-dir "$MINI_PLDDT/eval_single_model_k45" \
   --plotly-js directory
 ```
 
@@ -458,18 +452,17 @@ write canonical `sde_tau1.0`.
 
 ## Locked Step 4 Held-Out `test` Protocol (`N = 344`, τ* = 1.0)
 
-Run only after the valid study and report are frozen. Expected wall time is
+Run only after the valid study and report are frozen. The `test` split is
+exact-sequence medoid deduplicated automatically by default (same helper as
+`valid`); never inspect or parse it before this stage. The legacy
+`--max-proteins 344` value below is an upper cap — the evaluated cohort is
+whatever unique sequences remain after deduplication. Expected wall time is
 ~4.5 h on an AMD Radeon RX 9070 XT.
 
 ```bash
-TEST_ROOT=/mnt/d/foldit_data/runs/sf2_mini_τ* = 1.0)
+TEST_ROOT=/mnt/d/foldit_data/runs/sf2_mini_ens10/test_eval_tau1.0
 
-Run only after the valid study and report are frozen. The `test` split is
-also exact-sequence medoid deduplicated automatically by default (same helper
-as `valid`); never inspect or parse it before this stage. The legacy
-`--max-proteins 344` value below is retained only as an upper cap — the
-evaluated cohort is whatever unique sequences remain after deduplication.
-Expected wall time is python -m foldit.prepare_data \
+python -m foldit.prepare_data \
   --config "$CFG" \
   --dataset-dir /mnt/d/proteinflow_data/proteinflow_20230102_stable \
   --splits test \
@@ -502,17 +495,25 @@ python -m foldit.evaluate \
 python -m foldit.mc_dropout \
   --config "$CFG" --checkpoint "$BASE/member_00_seed42/best.pt" \
   --out-dir "$TEST_ROOT/mc_dropout_m10_k25_test" \
-  --num-members 10 --num-samples 25 --split test \best.pt default)
+  --num-members 10 --num-samples 25 --split test \
+  --sampler sde --tau 1.0 --eta 0.05 --steps 200 \
+  --seed 42 --base-mask-seed 42 --max-proteins 344
+
+# Stage 6.4 — Frozen-trunk pLDDT SF1 eval (deep test + single-model K=250)
 python -m foldit.plddt eval \
   --config "$CFG" \
   --head-dir "$BASE/plddt_sf1_replay_m00_tau1.0" \
-  --archives-dir "$TEST_ROOT/deep_test" \
-  --out-dir "$BASE/plddt_sf1_replay_m00_tau1.0/eval_test" \
-  --checkpoint "$BASE/member_00_seed42/be
-  --archives-dir "$TEST_ROOT/deep_test" \
-  --out-dir "$BASE/plddt_sf1_replay_m00_tau1.0/eval_test" \
   --checkpoint "$BASE/member_00_seed42/best.pt" \
-  --head-checkpoint "$BASE/plddt_sf1_replay_m00_tau1.0/last.pt" \
+  --archives-dir "$TEST_ROOT/deep_test" \
+  --out-dir "$TEST_ROOT/plddt_eval_test" \
+  --split test --max-proteins 344
+
+python -m foldit.plddt eval \
+  --config "$CFG" \
+  --head-dir "$BASE/plddt_sf1_replay_m00_tau1.0" \
+  --checkpoint "$BASE/member_00_seed42/best.pt" \
+  --archives-dir "$TEST_ROOT/single_model_k250_test/samples.npz" \
+  --out-dir "$TEST_ROOT/plddt_eval_single_k250" \
   --split test --max-proteins 344
 
 # Stage 6.5 — 4-way comparison (comparison summary records split=test)
@@ -520,7 +521,7 @@ python -m foldit.compare_methods \
   --deep-ensemble "$TEST_ROOT/deep_test" \
   --single-model "$TEST_ROOT/single_model_k250_test" \
   --mc-dropout "$TEST_ROOT/mc_dropout_m10_k25_test" \
-  --plddt "$BASE/plddt_sf1_replay_m00_tau1.0/eval_test" \
+  --plddt "$TEST_ROOT/plddt_eval_single_k250" \
   --out-dir "$TEST_ROOT/comparison_test" \
   --split test --tau 1.0 --n-boot 1000 --seed 42
 
@@ -533,11 +534,12 @@ python -m foldit.shift_ladder run \
   --parsed-dir "$DATA/parsed" --esm-cache-dir "$DATA/esm_cache" \
   --stages id denovo shuffled sumo \
   --num-samples 25 --steps 200 --tau 1.0 --eta 0.05 --seed 42 \
-  --id-size 174 --denovo-n 50 --shuffled-n 50 \
+  --id-size 134 --denovo-n 50 --shuffled-n 50 \
   --sumo-taus 0.01 1.0 1.5 --n-boot 500
 ```
 
-`compare_methods` writes dynamic labels and the MC Dropout oracle/source
-metadata into `comparison_summary.json`; `study_report report` reads those
-fields and auto-discovers the completed conditions instead of relying on
-hardcoded `M=10×K=25`, `K=250`, or `K=25` text.
+`compare_methods` writes dynamic labels, pLDDT selection/uncertainty rules,
+and the MC Dropout oracle/source metadata into `comparison_summary.json`;
+`study_report report` reads those fields and auto-discovers the completed
+conditions instead of relying on hardcoded `M=10×K=25`, `K=250`, or `K=25`
+text.

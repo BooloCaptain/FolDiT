@@ -42,6 +42,9 @@ th, td { padding: 5px 9px; border-bottom: 1px solid #eceff3; }
 th { text-align: left; background: #f2f4f7; font-weight: 600;
   white-space: nowrap; position: sticky; top: 0; z-index: 1; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.card.compact table { font-size: 11.4px; }
+.card.compact th, .card.compact td { padding: 4px 6px; }
+.card.compact th { white-space: normal; }
 tr:nth-child(even) td { background: #fafbfc; }
 tr.highlight td { background: #fff7e6; font-weight: 600; }
 .note { color: #6b7684; font-size: 12px; margin-top: 8px; }
@@ -175,21 +178,22 @@ def signed(value: Any, digits: int = 3) -> str:
 
 def is_numeric_cell(value: str) -> bool:
     """True when every whitespace-separated token in a cell is numeric."""
-    text = (
-        value.strip()
-        .replace(",", "")
-        .replace("±", "")
-        .replace("%", "")
-        .replace("/", " ")
-        .replace("[", " ")
-        .replace("]", " ")
-    )
-    parts = text.split()
+    text = value.strip()
+    if not text:
+        return False
+    if text in {"—", "-", "–"}:
+        return True
+    cleaned = text
+    for token in (",", "±", "%", "/", "[", "]", "(", ")", "·", "★"):
+        cleaned = cleaned.replace(token, " ")
+    parts = cleaned.split()
     if not parts:
         return False
     for part in parts:
+        if part in {"—", "-", "–"}:
+            continue
         try:
-            float(part)
+            float(part.replace("−", "-"))
         except ValueError:
             return False
     return True
@@ -203,6 +207,7 @@ def render_summary_table(
     note: str = "",
     raw_html: bool = False,
     highlight_rows: Sequence[int] = (),
+    compact: bool = False,
 ) -> str:
     """Render a titled card with a scrollable, sticky-header table."""
     head = "".join(f"<th>{html.escape(str(item))}</th>" for item in headers)
@@ -210,10 +215,11 @@ def render_summary_table(
     body: list[str] = []
     for row_index, row in enumerate(rows):
         cells = []
-        for cell in row:
+        for col_index, cell in enumerate(row):
             text = str(cell)
             escaped = text if raw_html else html.escape(text)
-            css = ' class="num"' if is_numeric_cell(text) else ""
+            is_num = col_index > 0 and is_numeric_cell(text)
+            css = ' class="num"' if is_num else ""
             cells.append(f"<td{css}>{escaped}</td>")
         row_css = ' class="highlight"' if row_index in highlight else ""
         body.append(f"<tr{row_css}>" + "".join(cells) + "</tr>")
@@ -224,8 +230,10 @@ def render_summary_table(
         if note else ""
     )
     title_html = f"<h3>{html.escape(title)}</h3>" if title else ""
+    card_class = "card compact" if compact else "card"
     return (
-        f'<div class="card">{title_html}<div class="table-wrap">'
+        f'<div class="{card_class}">{title_html}'
+        f'<div class="table-wrap">'
         f"<table><thead><tr>{head}</tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table></div>"
         f"{note_html}</div>"
