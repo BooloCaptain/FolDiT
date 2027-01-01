@@ -597,7 +597,7 @@ def run_plddt_diagnostics(
     rungs["id"] = _evaluate_plddt_rung(
         cfg, model_00, head, name="id",
         archive_path=id_archive_path,
-        cache_dir=Path(cfg.cache_dir), pool=cache_pool_name(cfg, "train"),
+        cache_dir=Path(cfg.cache.dir), pool=cache_pool_name(cfg, "train"),
         seq_by_key=id_seq, has_truth=True, device=device)
     den_records = _read_json(shift / "denovo_manifest.json")["records"]
     den_seq = {
