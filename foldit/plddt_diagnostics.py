@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .metrics import auroc, bootstrap_auroc_ci, spearman
+from .metrics import bootstrap_auroc_ci, spearman
 from .plddt import (
     N_PLDDT_BINS,
     calibration_stats,
@@ -37,6 +37,14 @@ DIAG_RELIABILITY_ARRAYS: tuple[str, ...] = (
 _DIAG_SOLVED_TM = 0.70
 
 _DIAG_FAILED_TM = 0.50
+
+_UNSEEN_SOLVED_TM = 0.50
+
+_DEEP_SIGNAL_KEYS: tuple[str, ...] = (
+    "epistemic_share",
+    "global_epistemic",
+    "global_aleatoric",
+)
 
 def _rung_metrics(
     plddt_res: np.ndarray,
@@ -117,16 +125,63 @@ def _subset_rung_metrics(
         np.asarray(rung["tm_mean"])[idx],
     )
 
-def _auroc_pair(
+def _finite_or_nan(value: Any) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return parsed if math.isfinite(parsed) else float("nan")
+
+
+def _auroc_with_ci(
     ref_map: Mapping[tuple[str, str], float],
     ref_keys: Sequence[tuple[str, str]],
     other_map: Mapping[tuple[str, str], float],
     other_keys: Sequence[tuple[str, str]],
-) -> float:
-    sa = np.array([ref_map[k] for k in ref_keys], dtype=np.float64)
-    sb = np.array([other_map[k] for k in other_keys], dtype=np.float64)
-    labels = np.r_[np.zeros(len(sa)), np.ones(len(sb))]
-    return float(auroc(np.r_[sa, sb], labels))
+) -> tuple[float, dict[str, Any]]:
+    ref_scores = [
+        _finite_or_nan(ref_map.get(key)) for key in ref_keys]
+    other_scores = [
+        _finite_or_nan(other_map.get(key)) for key in other_keys]
+    block = bootstrap_auroc_ci(
+        ref_scores, other_scores, n_boot=500, seed=42)
+    return float(block["auroc"]), block
+
+
+def _load_shift_deep_signals(
+    shift_dir: Path,
+) -> dict[str, dict[str, dict[tuple[str, str], float]]] | None:
+    """Load per-protein deep-uncertainty signals from shift summary."""
+    path = Path(shift_dir) / "shift_ladder_summary.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = _read_json(path)
+    except (OSError, ValueError):
+        return None
+    rungs = payload.get("rungs")
+    if not isinstance(rungs, Mapping):
+        return None
+    out: dict[str, dict[str, dict[tuple[str, str], float]]] = {}
+    for signal in _DEEP_SIGNAL_KEYS:
+        signal_map: dict[str, dict[tuple[str, str], float]] = {}
+        for rung_name, profile in rungs.items():
+            if not isinstance(profile, Mapping):
+                continue
+            key_map: dict[tuple[str, str], float] = {}
+            for row in profile.get("per_protein") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                pid = str(row.get("id") or "")
+                chain = str(row.get("chain") or "")
+                if not pid:
+                    continue
+                value = _finite_or_nan(row.get(signal))
+                if math.isfinite(value):
+                    key_map[(pid, chain)] = value
+            signal_map[str(rung_name)] = key_map
+        out[signal] = signal_map
+    return out
 
 def _mean_std(values: np.ndarray) -> dict[str, Any]:
     """Summary block under the shared ``foldit.utils`` finite contract."""
@@ -162,10 +217,12 @@ def build_plddt_diagnostics(
     id_internal_val_mask: np.ndarray,
     reranking: Mapping[str, Any],
     out_dir: Path | str,
+    deep_signals: (
+        Mapping[str, Mapping[str, Mapping[tuple[str, str], float]]]
+        | None
+    ) = None,
 ) -> dict[str, Any]:
     """Assemble canonical pLDDT diagnostics JSON + slim reliability arrays."""
-    from .metrics import bootstrap_auroc_ci
-
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rung_names = ("id", "near_ood", "denovo", "shuffled")
@@ -226,7 +283,18 @@ def build_plddt_diagnostics(
     failed_keys = [
         key for key, tm in zip(near_keys, near_tm, strict=True)
         if np.isfinite(tm) and float(tm) < _DIAG_FAILED_TM]
-    pair_specs = (
+    valid_solved_keys = [
+        key for key, tm in zip(near_keys, near_tm, strict=True)
+        if np.isfinite(tm) and float(tm) >= _UNSEEN_SOLVED_TM]
+    den_tm_raw = rungs["denovo"].get("tm_mean")
+    if den_tm_raw is None:
+        den_tm = np.full(len(keys["denovo"]), np.nan, dtype=np.float64)
+    else:
+        den_tm = np.asarray(den_tm_raw, dtype=np.float64)
+    denovo_solved_keys = [
+        key for key, tm in zip(keys["denovo"], den_tm, strict=True)
+        if np.isfinite(tm) and float(tm) >= _UNSEEN_SOLVED_TM]
+    id_pair_specs = (
         ("ID_vs_NearOOD", "id", keys["id"], "near_ood", keys["near_ood"]),
         ("ID_vs_NearOOD_Solved", "id", keys["id"], "near_ood",
          solved_keys),
@@ -242,15 +310,65 @@ def build_plddt_diagnostics(
         ("DeNovo_vs_Shuffled", "denovo", keys["denovo"], "shuffled",
          keys["shuffled"]),
     )
-    pairs: dict[str, float] = {}
-    ci_blocks: dict[str, dict[str, Any]] = {}
-    for name, ref_name, ref_keys, other_name, other_keys in pair_specs:
-        ref_scores = [plddt_map[ref_name][key] for key in ref_keys]
-        other_scores = [plddt_map[other_name][key] for key in other_keys]
-        pairs[name] = _auroc_pair(
+    valid_pair_specs = (
+        ("valid_vs_denovo", "near_ood", keys["near_ood"], "denovo",
+         keys["denovo"]),
+        ("valid_solved_vs_denovo_solved", "near_ood", valid_solved_keys,
+         "denovo", denovo_solved_keys),
+        ("valid_vs_shuffled", "near_ood", keys["near_ood"], "shuffled",
+         keys["shuffled"]),
+    )
+    plddt_id_pairs: dict[str, float] = {}
+    plddt_id_ci: dict[str, dict[str, Any]] = {}
+    for name, ref_name, ref_keys, other_name, other_keys in id_pair_specs:
+        value, block = _auroc_with_ci(
             plddt_map[ref_name], ref_keys,
             plddt_map[other_name], other_keys)
-        ci_blocks[name] = bootstrap_auroc_ci(ref_scores, other_scores)
+        plddt_id_pairs[name] = value
+        plddt_id_ci[name] = block
+    plddt_valid_pairs: dict[str, float] = {}
+    plddt_valid_ci: dict[str, dict[str, Any]] = {}
+    for name, ref_name, ref_keys, other_name, other_keys in (
+        valid_pair_specs
+    ):
+        value, block = _auroc_with_ci(
+            plddt_map[ref_name], ref_keys,
+            plddt_map[other_name], other_keys)
+        plddt_valid_pairs[name] = value
+        plddt_valid_ci[name] = block
+    id_all_block: dict[str, Any] = {"plddt_sf1": plddt_id_pairs}
+    valid_all_block: dict[str, Any] = {"plddt_sf1": plddt_valid_pairs}
+    id_all_ci: dict[str, Any] = {"plddt_sf1": plddt_id_ci}
+    valid_all_ci: dict[str, Any] = {"plddt_sf1": plddt_valid_ci}
+    if deep_signals is not None:
+        for signal in _DEEP_SIGNAL_KEYS:
+            signal_block = deep_signals.get(signal) or {}
+            id_values: dict[str, float] = {}
+            id_ci: dict[str, dict[str, Any]] = {}
+            for name, ref_name, ref_keys, other_name, other_keys in (
+                id_pair_specs
+            ):
+                ref_map = signal_block.get(ref_name) or {}
+                other_map = signal_block.get(other_name) or {}
+                value, block = _auroc_with_ci(
+                    ref_map, ref_keys, other_map, other_keys)
+                id_values[name] = value
+                id_ci[name] = block
+            valid_values: dict[str, float] = {}
+            valid_ci: dict[str, dict[str, Any]] = {}
+            for name, ref_name, ref_keys, other_name, other_keys in (
+                valid_pair_specs
+            ):
+                ref_map = signal_block.get(ref_name) or {}
+                other_map = signal_block.get(other_name) or {}
+                value, block = _auroc_with_ci(
+                    ref_map, ref_keys, other_map, other_keys)
+                valid_values[name] = value
+                valid_ci[name] = block
+            id_all_block[signal] = id_values
+            valid_all_block[signal] = valid_values
+            id_all_ci[signal] = id_ci
+            valid_all_ci[signal] = valid_ci
     summary: dict[str, Any] = {
         "format": "foldit-plddt-diagnostics-summary-v3",
         "created_at": _utcnow(),
@@ -270,8 +388,14 @@ def build_plddt_diagnostics(
                 "n_disjoint": int(disjoint_mask.sum()),
                 "sf1": split_metrics,
             },
-            "ood_auroc": {"id_all": {"plddt_sf1": pairs}},
-            "ood_auroc_ci": {"id_all": {"plddt_sf1": ci_blocks}},
+            "ood_auroc": {
+                "id_all": id_all_block,
+                "valid_all": valid_all_block,
+            },
+            "ood_auroc_ci": {
+                "id_all": id_all_ci,
+                "valid_all": valid_all_ci,
+            },
         },
         "reranking": {
             "within_protein_rank_correlations": dict(
@@ -669,4 +793,5 @@ def run_plddt_diagnostics(
         id_internal_val_mask=id_internal_val_mask,
         reranking=reranking,
         out_dir=out_dir,
+        deep_signals=_load_shift_deep_signals(shift),
     )

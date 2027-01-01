@@ -262,6 +262,20 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     assert "across_protein_rho" in pair
     assert "local_nll" in pair
     assert len(pair["across_protein_rho"]["ci"]) == 2
+    assert "res_spearman_within_mean" in pair
+    assert "within_res_rho_solved" in pair
+    assert len(pair["res_spearman_within_mean"]["ci"]) == 2
+    deep_s = summary["methods"]["deep_ensemble"]["summary"]
+    single_s = summary["methods"]["single_model"]["summary"]
+    for key in (
+        "res_spearman_within_mean", "within_res_rho_solved",
+        "within_res_rho_unsolved", "pooled_res_rho_solved",
+        "pooled_res_rho_unsolved", "n_solved", "n_unsolved",
+    ):
+        assert key in deep_s
+    assert deep_s["n_solved"] + deep_s["n_unsolved"] == len(IDS)
+    assert deep_s["n_solved"] == single_s["n_solved"]
+    assert deep_s["n_unsolved"] == single_s["n_unsolved"]
     # pLDDT comparisons have no distance NLL.
     assert "local_nll" not in summary["paired_bootstrap"][
         "deep_vs_plddt_sf1_k25"]["metrics"]
@@ -283,6 +297,8 @@ def test_compare_methods_end_to_end_and_outputs(tmp_path: Path) -> None:
     assert len(csv_rows) == len(METHOD_KEYS)
     methods = {r["method"] for r in csv_rows}
     assert "plddt_sf1_k25" in methods
+    assert "res_spearman_within_mean" in csv_rows[0]
+    assert "within_res_rho_solved" in csv_rows[0]
     assert "delta_sf2_vs_sf1" not in csv_rows[0]
     assert any(r["delta_vs_deep"] for r in csv_rows)
 
@@ -300,6 +316,13 @@ def test_paired_bootstrap_delta_direction(tmp_path: Path) -> None:
         item["delta"],
         deep_s["across_protein_rho"] - single_s["across_protein_rho"],
         atol=1e-9)
+    item = block["res_spearman_within_mean"]
+    if np.isfinite(deep_s["res_spearman_within_mean"]):
+        assert np.isclose(
+            item["delta"],
+            deep_s["res_spearman_within_mean"]
+            - single_s["res_spearman_within_mean"],
+            atol=1e-9)
     item = block["protein_e_aurc"]
     assert np.isclose(
         item["delta"],

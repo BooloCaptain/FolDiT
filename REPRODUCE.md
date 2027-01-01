@@ -305,8 +305,8 @@ python -m foldit.protein_viewer \
   --plddt "$PLDDT/eval_valid" \
   --out "$BASE/study_report_valid/cases/4x8w-3.html" \
   --manifest "$BASE/study_report_valid/cases/manifest.json" \
-  --title "4x8w-3 high-uncertainty OOD failure" \
-  --description "High-uncertainty OOD failure correctly flagged — all 4 UQ methods at τ = 1.0"
+  --title "4x8w-3 high-uncertainty held-out failure" \
+  --description "High-uncertainty held-out (ID Validation) failure correctly flagged — all 4 UQ methods at τ = 1.0"
 ```
 
 ### Length-extrapolation scope check (`valid`, single backbone)

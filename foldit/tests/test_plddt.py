@@ -460,6 +460,18 @@ def test_build_plddt_diagnostics_writes_canonical_summary(
             "true_prot": plddt_prot.astype(np.float32),
             "tm_mean": tm,
         }
+    deep_signals: dict[str, dict[str, dict[tuple[str, str], float]]] = {}
+    for signal in (
+        "epistemic_share", "global_epistemic", "global_aleatoric"
+    ):
+        per_rung: dict[str, dict[tuple[str, str], float]] = {}
+        for name in ("id", "near_ood", "denovo", "shuffled"):
+            offset = 1.0 if name in ("denovo", "shuffled") else 0.0
+            per_rung[name] = {
+                (f"{name}{i}", "A"): float(i) + offset
+                for i in range(n)
+            }
+        deep_signals[signal] = per_rung
     out = tmp_path / "diagnostics"
     summary = build_plddt_diagnostics(
         rungs,
@@ -470,11 +482,36 @@ def test_build_plddt_diagnostics_writes_canonical_summary(
             "single_model_reranking": {"sf1": {}},
         },
         out_dir=out,
+        deep_signals=deep_signals,
     )
     assert summary["format"] == "foldit-plddt-diagnostics-summary-v3"
     shift = summary["shift_ladder"]
-    assert set(shift["ood_auroc"]) == {"id_all"}
-    assert set(shift["ood_auroc_ci"]) == {"id_all"}
+    assert set(shift["ood_auroc"]) == {"id_all", "valid_all"}
+    assert set(shift["ood_auroc_ci"]) == {"id_all", "valid_all"}
+    id_pairs = shift["ood_auroc"]["id_all"]["plddt_sf1"]
+    valid_pairs = shift["ood_auroc"]["valid_all"]["plddt_sf1"]
+    for key in (
+        "ID_vs_NearOOD", "ID_vs_NearOOD_Solved",
+        "ID_vs_NearOOD_Failed", "ID_vs_DeNovo", "ID_vs_Shuffled",
+    ):
+        assert key in id_pairs
+    for key in (
+        "valid_vs_denovo", "valid_solved_vs_denovo_solved",
+        "valid_vs_shuffled",
+    ):
+        assert key in valid_pairs
+        assert key in shift["ood_auroc_ci"]["valid_all"]["plddt_sf1"]
+    solved_ci = shift["ood_auroc_ci"]["valid_all"]["plddt_sf1"][
+        "valid_solved_vs_denovo_solved"]
+    assert solved_ci["n_reference"] == 3
+    assert solved_ci["n_other"] == 4
+    for signal in (
+        "epistemic_share", "global_epistemic", "global_aleatoric"
+    ):
+        assert "valid_vs_denovo" in (
+            shift["ood_auroc"]["valid_all"][signal])
+        assert "ID_vs_DeNovo" in (
+            shift["ood_auroc"]["id_all"][signal])
     assert "ood_auroc_full" not in shift
     assert "near_ood_solved_n" not in shift
     assert "deep_breakdown_model00_vs_others" not in summary["reranking"]

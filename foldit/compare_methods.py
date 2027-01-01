@@ -57,10 +57,15 @@ METHOD_KEYS: tuple[str, ...] = (
     "plddt_sf1_k25",
 )
 
+_SOLVED_TM = 0.50
+
 BOOTSTRAP_METRICS: tuple[str, ...] = (
     "across_protein_rho",
     "pooled_residue_rho",
+    "res_spearman_within_mean",
     "within_chain_median_rho",
+    "within_res_rho_solved",
+    "within_res_rho_unsolved",
     "protein_e_aurc",
     "residue_e_aurc",
     "auroc_tm50",
@@ -531,7 +536,35 @@ def _within_chain_rhos(method: MethodEval) -> np.ndarray:
     return rhos
 
 
-def summarize_method(method: MethodEval, *, seed: int = 42) -> dict[str, Any]:
+def _mean_finite(values: np.ndarray) -> float:
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    return float(finite.mean()) if finite.size else float("nan")
+
+
+def _pooled_residue_rho(
+    method: MethodEval, rows: np.ndarray
+) -> float:
+    keep_rows = np.asarray(rows, dtype=bool)
+    if not keep_rows.any():
+        return float("nan")
+    valid = np.asarray(method.valid[keep_rows], dtype=bool)
+    unc = np.asarray(
+        method.residue_unc[keep_rows], dtype=np.float64)[valid]
+    lddt = np.asarray(
+        method.residue_hard_lddt[keep_rows], dtype=np.float64)[valid]
+    keep = np.isfinite(unc) & np.isfinite(lddt)
+    if int(keep.sum()) < 3:
+        return float("nan")
+    return float(spearman(unc[keep], 1.0 - lddt[keep]))
+
+
+def summarize_method(
+    method: MethodEval,
+    *,
+    seed: int = 42,
+    solved_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
     valid = method.valid
     N = len(method.ids)
     unc_flat = np.asarray(method.residue_unc[valid], dtype=np.float64)
@@ -546,8 +579,29 @@ def summarize_method(method: MethodEval, *, seed: int = 42) -> dict[str, Any]:
     res_curve = risk_coverage_curve(unc_flat_f, risk_flat)
     rhos = _within_chain_rhos(method)
     finite_rhos = rhos[np.isfinite(rhos)]
+    if solved_mask is None:
+        tm_ref = np.asarray(method.protein_tm_selected, dtype=np.float64)
+        solved = np.isfinite(tm_ref) & (tm_ref >= _SOLVED_TM)
+    else:
+        solved = np.asarray(solved_mask, dtype=bool)
+        if solved.shape != (N,):
+            raise ValueError("solved_mask must match protein count")
+    unsolved = ~solved
     summary: dict[str, Any] = {
         "n_proteins": int(N),
+        "n_solved": int(solved.sum()),
+        "n_unsolved": int(unsolved.sum()),
+        "res_spearman_within_mean": (
+            float(finite_rhos.mean()) if finite_rhos.size
+            else float("nan")),
+        "within_res_rho_solved": (
+            _mean_finite(rhos[solved]) if solved.any()
+            else float("nan")),
+        "within_res_rho_unsolved": (
+            _mean_finite(rhos[unsolved]) if unsolved.any()
+            else float("nan")),
+        "pooled_res_rho_solved": _pooled_residue_rho(method, solved),
+        "pooled_res_rho_unsolved": _pooled_residue_rho(method, unsolved),
         "n_residues": int(keep.sum()),
         "tm_mean": float(np.nanmean(method.protein_tm)),
         "tm_selected": float(np.nanmean(method.protein_tm_selected)),
@@ -710,6 +764,12 @@ def paired_bootstrap(
     cache = _prepare_bootstrap_cache(methods)
     first = next(iter(methods.values()))
     N = len(first.ids)
+    partition = methods.get("deep_ensemble", first)
+    partition_tm = np.asarray(
+        partition.protein_tm_selected, dtype=np.float64)
+    solved_mask = np.isfinite(partition_tm) & (partition_tm >= _SOLVED_TM)
+    solved_idx = np.flatnonzero(solved_mask)
+    unsolved_idx = np.flatnonzero(~solved_mask)
     boot_vals: dict[str, dict[str, np.ndarray]] = {
         key: {
             metric: np.full(n_boot, np.nan, dtype=np.float64)
@@ -720,16 +780,40 @@ def paired_bootstrap(
     rng = np.random.default_rng(int(seed))
     for b in range(int(n_boot)):
         idx = rng.integers(0, N, N)
+        if solved_idx.size:
+            solved_sample = solved_idx[rng.integers(
+                0, solved_idx.size, solved_idx.size)]
+        else:
+            solved_sample = solved_idx
+        if unsolved_idx.size:
+            unsolved_sample = unsolved_idx[rng.integers(
+                0, unsolved_idx.size, unsolved_idx.size)]
+        else:
+            unsolved_sample = unsolved_idx
         for key, item in cache.items():
             pu = item["protein_unc"][idx]
             pt = item["protein_tm"][idx]
             risk = 1.0 - pt
             boot_vals[key]["across_protein_rho"][b] = spearman(pu, risk)
-            rhos = item["within_rhos"][idx]
+            all_rhos = item["within_rhos"]
+            rhos = all_rhos[idx]
             finite_rhos = rhos[np.isfinite(rhos)]
             boot_vals[key]["within_chain_median_rho"][b] = (
                 float(np.median(finite_rhos)) if finite_rhos.size
                 else np.nan)
+            boot_vals[key]["res_spearman_within_mean"][b] = (
+                float(finite_rhos.mean()) if finite_rhos.size
+                else np.nan)
+            if solved_idx.size:
+                s_rhos = all_rhos[solved_sample]
+                s_finite = s_rhos[np.isfinite(s_rhos)]
+                boot_vals[key]["within_res_rho_solved"][b] = (
+                    float(s_finite.mean()) if s_finite.size else np.nan)
+            if unsolved_idx.size:
+                u_rhos = all_rhos[unsolved_sample]
+                u_finite = u_rhos[np.isfinite(u_rhos)]
+                boot_vals[key]["within_res_rho_unsolved"][b] = (
+                    float(u_finite.mean()) if u_finite.size else np.nan)
             boot_vals[key]["protein_e_aurc"][b] = e_aurc(pu, risk)
             boot_vals[key]["auroc_tm50"][b] = auroc(
                 pu, pt < 0.50)
@@ -754,7 +838,10 @@ def paired_bootstrap(
     higher_better = {
         "across_protein_rho": True,
         "pooled_residue_rho": True,
+        "res_spearman_within_mean": True,
         "within_chain_median_rho": True,
+        "within_res_rho_solved": True,
+        "within_res_rho_unsolved": True,
         "protein_e_aurc": False,
         "residue_e_aurc": False,
         "auroc_tm50": True,
@@ -865,8 +952,19 @@ def write_single_model_standardized(
         "rmsf_mean_angstrom": _mean_arr("rmsf"),
         "across_protein_rho": summary.get("across_protein_rho"),
         "pooled_residue_rho": summary.get("pooled_residue_rho"),
+        "res_spearman_within_mean": summary.get(
+            "res_spearman_within_mean"),
         "within_chain_median_rho": summary.get(
             "within_chain_median_rho"),
+        "within_res_rho_solved": summary.get("within_res_rho_solved"),
+        "within_res_rho_unsolved": summary.get(
+            "within_res_rho_unsolved"),
+        "pooled_res_rho_solved": summary.get(
+            "pooled_res_rho_solved"),
+        "pooled_res_rho_unsolved": summary.get(
+            "pooled_res_rho_unsolved"),
+        "n_solved": summary.get("n_solved"),
+        "n_unsolved": summary.get("n_unsolved"),
         "protein_aurc": summary.get("protein_aurc"),
         "protein_e_aurc": summary.get("protein_e_aurc"),
         "residue_aurc": summary.get("residue_aurc"),
@@ -899,8 +997,12 @@ def _write_comparison_csv(
     fieldnames = [
         "method", "label", "family", "n_draws", "tm_mean",
         "tm_selected", "hard_lddt_mean", "across_protein_rho",
-        "pooled_residue_rho", "within_chain_median_rho", "retained_tm_80",
-        "protein_aurc", "protein_e_aurc", "residue_aurc",
+        "pooled_residue_rho", "res_spearman_within_mean",
+        "within_chain_median_rho", "within_res_rho_solved",
+        "within_res_rho_unsolved", "pooled_res_rho_solved",
+        "pooled_res_rho_unsolved", "n_solved", "n_unsolved",
+        "retained_tm_80", "protein_aurc", "protein_e_aurc",
+        "residue_aurc",
         "residue_e_aurc", "auroc_tm50", "auroc_res_lddt60",
         "local_nll", "local_nll_pi95", "local_nll_cal",
         "local_nll_alpha", "global_nll", "global_nll_cal",
@@ -994,10 +1096,13 @@ def compare_methods(
     methods.update(load_plddt_methods(
         plddt_dir, ref_ids=ref.ids, ref_chains=ref.chains,
         ref_lengths=ref.lengths, ref_valid=ref.valid, split=split))
+    ref_tm = np.asarray(ref.protein_tm_selected, dtype=np.float64)
+    solved_mask = np.isfinite(ref_tm) & (ref_tm >= _SOLVED_TM)
     entries: dict[str, Any] = {}
     for key in METHOD_KEYS:
         if key in methods:
-            entries[key] = summarize_method(methods[key], seed=seed)
+            entries[key] = summarize_method(
+                methods[key], seed=seed, solved_mask=solved_mask)
     paired = paired_bootstrap(
         methods,
         {key: entries[key]["summary"] for key in entries},

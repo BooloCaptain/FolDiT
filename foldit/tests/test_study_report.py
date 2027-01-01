@@ -318,6 +318,10 @@ def _make_study_condition(
             for i in range(n)
         ]
         (mdir / "per_protein.json").write_text(json.dumps(per_protein))
+        (mdir / "summary.json").write_text(json.dumps({
+            "tm_mean": 0.70 - 0.01 * mm,
+            "tm_medoid": 0.71 - 0.01 * mm,
+        }))
     ens_summary = {
         "M": m,
         "K": k,
@@ -522,7 +526,14 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "hard_lddt_mean": 0.74,
             "across_protein_rho": 0.60 - 0.03 * idx,
             "pooled_residue_rho": 0.75 - 0.02 * idx,
+            "res_spearman_within_mean": 0.64 - 0.02 * idx,
             "within_chain_median_rho": 0.65 - 0.02 * idx,
+            "within_res_rho_solved": 0.58 - 0.01 * idx,
+            "within_res_rho_unsolved": 0.22 + 0.01 * idx,
+            "pooled_res_rho_solved": 0.72 - 0.01 * idx,
+            "pooled_res_rho_unsolved": 0.50 + 0.01 * idx,
+            "n_solved": 3,
+            "n_unsolved": 1,
             "retained_tm_80": 0.77,
             "protein_e_aurc": 0.05 + 0.01 * idx,
             "residue_e_aurc": 0.02 + 0.005 * idx,
@@ -580,6 +591,10 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                     "delta": 0.10, "ci": [0.03, 0.17]},
                 "pooled_residue_rho": {
                     "delta": 0.07, "ci": [0.03, 0.11]},
+                "res_spearman_within_mean": {
+                    "delta": 0.05, "ci": [0.01, 0.09]},
+                "within_res_rho_solved": {
+                    "delta": 0.04, "ci": [0.01, 0.08]},
             },
         }
     comparison = {
@@ -652,10 +667,28 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
             "ood_auroc": {
                 "id_all": {
                     "plddt_sf1": {
-                        "ID_vs_NearOOD_Solved": 0.55,
                         "ID_vs_NearOOD": 0.62,
+                        "ID_vs_NearOOD_Solved": 0.55,
+                        "ID_vs_NearOOD_Failed": 0.79,
                         "ID_vs_DeNovo": 0.50,
                         "ID_vs_Shuffled": 0.998,
+                    },
+                },
+                "valid_all": {
+                    "plddt_sf1": {
+                        "valid_vs_denovo": 0.47,
+                        "valid_solved_vs_denovo_solved": 0.49,
+                        "valid_vs_shuffled": 0.90,
+                    },
+                    "epistemic_share": {
+                        "valid_vs_denovo": 0.51,
+                        "valid_solved_vs_denovo_solved": 0.50,
+                        "valid_vs_shuffled": 0.88,
+                    },
+                    "global_epistemic": {
+                        "valid_vs_denovo": 0.55,
+                        "valid_solved_vs_denovo_solved": 0.52,
+                        "valid_vs_shuffled": 0.95,
                     },
                 },
             },
@@ -670,6 +703,16 @@ def _make_baselines_fixture(baselines_dir: Path) -> None:
                             "auroc": 0.50, "ci": [0.42, 0.58]},
                         "ID_vs_Shuffled": {
                             "auroc": 0.998, "ci": [0.995, 1.0]},
+                    },
+                },
+                "valid_all": {
+                    "plddt_sf1": {
+                        "valid_vs_denovo": {
+                            "auroc": 0.47, "ci": [0.40, 0.54]},
+                        "valid_solved_vs_denovo_solved": {
+                            "auroc": 0.49, "ci": [0.41, 0.57]},
+                        "valid_vs_shuffled": {
+                            "auroc": 0.90, "ci": [0.85, 0.95]},
                     },
                 },
             },
@@ -775,8 +818,11 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "TM &lt; 0.21" in plain
     assert "plotly.min.js" in text
     # Table 1 is model_00-only and drops Cold SDE / SF2 rows.
-    assert "ID train (model_00, τ = 1.0)" in plain
-    assert "Near-OOD valid (model_00, τ = 1.0)" in plain
+    assert "ID Training (model_00, τ = 1.0)" in plain
+    assert "ID Validation (model_00, τ = 1.0)" in plain
+    assert "model_00 is a typical backbone" in plain
+    assert "ranks 1/2" in plain
+    assert "exact-sequence medoid deduplication" in plain
     assert "Cold SDE valid" not in plain
     assert "Clash Excess (Å/res)" not in plain
     assert "0.883 / 0.900" in plain
@@ -800,14 +846,37 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Retained TM @ 80%" in plain
     assert "TM Selected is the ensemble/medoid or pLDDT-selected draw" in plain
     assert "pLDDT SF1 (K=1) single-shot" in plain
-    assert "Within-Chain ρ tracks Pooled Res ρ identically" in plain
+    assert "Res ρ (Within / Pooled)" in plain
+    assert "Res ρ (Within / Pooled) is mean per-protein residue" in plain
+    assert "Within-Chain ρ tracks Pooled Res ρ identically" not in plain
+    assert "Table 4b — Residue-ρ Stratification" in plain
+    assert "Solved Within / Pooled Res ρ (n=3)" in plain
+    assert "Unsolved Within / Pooled Res ρ (n=1)" in plain
+    assert "rules out Simpson" in plain
     assert "E-AURC (Prot / Res)" not in plain
+    # Consistent rung naming and unseen-vs-OOD caption/note content.
+    assert "ID Training (4)" in plain
+    assert "ID Validation (4)" in plain
+    assert "OOD De Novo (4)" in plain
+    assert "OOD Shuffled (4)" in plain
+    assert "Train vs. Valid (All) pLDDT" in plain
+    assert "pLDDT inverts below 0.50" in plain
+    assert "#008080" in text
+    # Grouped legends in Figures 1 and 3.
+    assert "legendgroup" in text
+    assert "legendgrouptitle" in text
+    assert "tracegroupgap" in text
+    for group_id in ("grp1a", "grp1b", "grp1c", "grp3a", "grp3b"):
+        assert group_id in text
     # Table 5 SUMO-1 flexibility columns + caption.
     assert "Flexible Tails Ale / Epi" in plain
     assert "Rigid Core Ale / Epi" in plain
     assert "Tail Epi Share" in plain
     assert "1tgz-B" in plain
     assert "unfreezes cold static tail modes" in plain
+    assert "illustrative N = 1" in plain
+    assert "Frozen PLM pretraining overlap" in plain
+    assert "Composite local NLL and exact-sequence deduplication" in plain
     assert "TM Mean / Medoid / Hard lDDT-Cα" not in plain
     summary = json.loads(outputs["summary_json"].read_text())
     assert summary["format"] == "foldit-study-report-v1"
@@ -821,11 +890,11 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "failure_autopsy" not in summary
     assert "failures" not in summary["baselines"]
     rel = {item["label"]: item for item in summary["reliability"]}
-    assert set(rel) == {"ID", "Near-OOD", "De Novo"}
-    assert rel["ID"]["n"] == 2
-    assert rel["Near-OOD"]["n"] == 2
-    assert rel["De Novo"]["n"] == 2
-    assert abs(rel["ID"]["ece"] - 0.0086) < 1e-9
+    assert set(rel) == {"ID Train", "ID Valid", "OOD De Novo"}
+    assert rel["ID Train"]["n"] == 2
+    assert rel["ID Valid"]["n"] == 2
+    assert rel["OOD De Novo"]["n"] == 2
+    assert abs(rel["ID Train"]["ece"] - 0.0086) < 1e-9
     with open(outputs["summary_csv"], newline="") as fh:
         rows = list(csv.DictReader(fh))
     assert len(rows) == 9
@@ -850,6 +919,12 @@ def test_shift_contrast_plddt_bars_have_error_ci(
     assert plddt_trace.error_y is not None
     assert plddt_trace.error_y.array is not None
     assert any(float(v) > 0.0 for v in plddt_trace.error_y.array)
+    assert list(plddt_trace.x) == [
+        "Train vs.<br>Solved Valid",
+        "Train vs.<br>De Novo",
+        "Valid vs.<br>De Novo",
+        "Valid vs.<br>Shuffled",
+    ]
 
 
 def test_study_report_is_reproducible(tmp_path: Path) -> None:
@@ -1151,3 +1226,53 @@ def test_section_one_omits_length_extrapolation_without_summary(
             cases_dir=tmp_path / "missing_cases",
             length_extrap_dir=tmp_path / "missing_len_extrap",
         )
+
+
+def test_valid_homology_cluster_span_counts_clusters(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    import foldit.config as config_mod
+    from foldit.study_report import _provenance_notes
+    from foldit.study_report import _valid_homology_cluster_span
+
+    run_root = tmp_path / "run"
+    study_root = run_root / "tau_sweep"
+    study_root.mkdir(parents=True)
+    (run_root / "config.yaml").write_text("data: {}\n")
+    parsed = tmp_path / "parsed"
+    parsed.mkdir()
+    (parsed / "valid_meta.json").write_text(json.dumps({
+        "records": [
+            {"file": "a.pickle", "chain": "A", "cluster": "c1"},
+            {"file": "b.pickle", "chain": "A", "cluster": "c1"},
+            {"file": "c.pickle", "chain": "A", "cluster": "c2"},
+        ],
+    }))
+    fake_cfg = SimpleNamespace(
+        data=SimpleNamespace(parsed_dir=str(parsed)))
+    monkeypatch.setattr(
+        config_mod, "load_config", lambda _path: fake_cfg)
+    shift_summary = {
+        "rungs": {
+            "near_ood": {
+                "per_protein": [
+                    {"id": "a.pickle", "chain": "A"},
+                    {"id": "b.pickle", "chain": "A"},
+                    {"id": "c.pickle", "chain": "A"},
+                ],
+            },
+        },
+    }
+    span = _valid_homology_cluster_span(
+        study_root, "valid", shift_summary)
+    assert span == {
+        "n_sequences": 3,
+        "n_clusters": 2,
+        "max_cluster_size": 2,
+    }
+    notes = _provenance_notes(
+        {"valid_homology_clusters": span}, 3)
+    assert any("2 homology clusters" in note for note in notes)
+    assert any("max 2 sequences/cluster" in note for note in notes)
