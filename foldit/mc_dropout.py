@@ -256,13 +256,18 @@ def run_mc_dropout_eval(
     max_proteins: int | None = None,
     batch_size: int = 8,
     device: torch.device | None = None,
+    max_batch_sequences: int = 500,
 ) -> list[Path]:
     """Evaluate ``M`` locked-mask virtual members x ``K`` draws on ``split``."""
     from .cache import cache_pool_name, open_cache_reader
     from .config import resolve_split_filters
     from .data import ProteinFlowMonomerDataset, collate_fn
     from .evaluate import _protein_metrics, load_model_from_checkpoint
-    from .flow import sample
+    from .flow import (
+        make_protein_generators,
+        resolve_sampling_batch,
+        sample,
+    )
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +284,13 @@ def run_mc_dropout_eval(
     if max_proteins is not None:
         ds.records = ds.records[:int(max_proteins)]
     n_proteins = len(ds)
+    effective_batch_size = resolve_sampling_batch(
+        n_proteins, K, batch_size=batch_size,
+        max_batch_sequences=max_batch_sequences)
+    if effective_batch_size != batch_size:
+        print(f"[MC-DROP] sampling batch cap: batch_size {batch_size} -> "
+              f"{effective_batch_size} proteins "
+              f"(B={effective_batch_size * K} <= {max_batch_sequences})")
     filters = resolve_split_filters(cfg, split)
     fixed_len = filters.get("max_len")
     if fixed_len is None or int(fixed_len) <= 0:
@@ -289,8 +301,9 @@ def run_mc_dropout_eval(
     audit = None
     for member in range(int(M)):
         mask_seed = int(base_mask_seed) + int(member)
-        np.random.seed(int(seed) + int(member))
-        torch.manual_seed(int(seed) + int(member))
+        member_seed = int(seed) + int(member)
+        np.random.seed(member_seed)
+        torch.manual_seed(member_seed)
         model = load_model_from_checkpoint(
             cfg, str(checkpoint_path), device)
         if audit is None:
@@ -306,9 +319,10 @@ def run_mc_dropout_eval(
         tm_list: list[np.ndarray] = []
         medoid_list: list[int] = []
         with LockedMCDropoutContext(model, mask_seed):
-            for start in range(0, n_proteins, int(batch_size)):
+            for start in range(0, n_proteins, int(effective_batch_size)):
                 idxs = list(range(
-                    start, min(start + int(batch_size), n_proteins)))
+                    start, min(start + int(effective_batch_size),
+                               n_proteins)))
                 batch = collate_fn(
                     [ds[i] for i in idxs], cfg.data.pad_multiple,
                     fixed_len)
@@ -323,10 +337,14 @@ def run_mc_dropout_eval(
                     enabled=use_amp,
                 ):
                     tokens = model.encode_sequence(esm_emb, valid)
+                protein_gens = make_protein_generators(
+                    member_seed, idxs, device)
                 pred = sample(
                     model, tokens, valid, cfg,
                     num_samples=int(K), sampler=sampler,
-                    tau=float(tau), eta=float(eta), steps=int(steps))
+                    tau=float(tau), eta=float(eta), steps=int(steps),
+                    protein_generators=protein_gens,
+                    noise_length=fixed_len)
                 pred_np = pred.float().cpu().numpy()
                 for b, idx in enumerate(idxs):
                     length = int(batch["lengths"][b])
@@ -357,7 +375,7 @@ def run_mc_dropout_eval(
                         extras["tms"], dtype=np.float32))
                     medoid_list.append(int(extras["medoid"]))
                 print(f"[MC-DROP] member {member + 1}/{M} "
-                      f"{min(start + int(batch_size), n_proteins)}"
+                      f"{min(start + int(effective_batch_size), n_proteins)}"
                       f"/{n_proteins}")
         archive = _save_member_archive(
             model_dir, pred_list=pred_list, valid_list=valid_list,
@@ -413,6 +431,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="protein cap (default: 134 on valid, all others on other splits)")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument(
+        "--max-batch-sequences", type=int, default=500,
+        help="cap on proteins_per_batch * num_samples (0 disables)")
+    parser.add_argument(
         "--skip-analysis", action="store_true",
         help="skip ensemble --report-only and calibration post-processing")
     return parser
@@ -430,7 +451,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         split=args.split, sampler=args.sampler, tau=args.tau, eta=args.eta,
         steps=args.steps, seed=args.seed,
         base_mask_seed=args.base_mask_seed, max_proteins=args.max_proteins,
-        batch_size=args.batch_size)
+        batch_size=args.batch_size,
+        max_batch_sequences=args.max_batch_sequences)
     if args.skip_analysis:
         return
     repo_root = Path(__file__).resolve().parent.parent

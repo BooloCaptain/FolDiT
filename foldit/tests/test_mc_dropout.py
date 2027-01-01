@@ -137,6 +137,8 @@ def test_mc_dropout_parser_uses_normalized_flags() -> None:
     assert args.num_members == 3
     assert args.num_samples == 15
     assert args.skip_analysis is True
+    assert args.batch_size == 8
+    assert args.max_batch_sequences == 500
 
 
 def test_mc_dropout_cli_runs_analysis_unless_skipped(

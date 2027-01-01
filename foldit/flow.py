@@ -3,11 +3,61 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Dict, Optional, Tuple
 
 import torch
 
 from .model import MiniSimpleFoldDiT
+
+DEFAULT_MAX_SAMPLING_SEQUENCES = 500
+
+
+def protein_generator_seed(base_seed: int, index: int) -> int:
+    """Deterministic 63-bit seed for one dataset-indexed protein stream."""
+    x = ((int(base_seed) & 0xFFFFFFFF) << 32) ^ (int(index) & 0xFFFFFFFF)
+    x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    x = x ^ (x >> 31)
+    return int(x & 0x7FFFFFFFFFFFFFFF)
+
+
+def make_protein_generators(
+    base_seed: int,
+    indices: Sequence[int],
+    device,
+) -> list[torch.Generator]:
+    """One independent deterministic generator per protein index."""
+    gen_device = (
+        "cuda" if torch.device(device).type == "cuda" else "cpu")
+    generators: list[torch.Generator] = []
+    for index in indices:
+        gen = torch.Generator(device=gen_device)
+        gen.manual_seed(protein_generator_seed(int(base_seed), int(index)))
+        generators.append(gen)
+    return generators
+
+
+def resolve_sampling_batch(
+    num_proteins: int,
+    num_samples: int,
+    *,
+    batch_size: int = 8,
+    max_batch_sequences: int = DEFAULT_MAX_SAMPLING_SEQUENCES,
+) -> int:
+    """Protein batch size respecting the ``proteins * K`` sequence cap."""
+    proteins = max(int(num_proteins), 0)
+    if proteins == 0:
+        return 0
+    k = max(int(num_samples), 1)
+    requested = max(int(batch_size), 1)
+    cap = int(max_batch_sequences)
+    if cap > 0:
+        per_batch = max(1, min(requested, cap // k))
+    else:
+        per_batch = requested
+    return min(per_batch, proteins)
 
 
 def random_proper_rotation(B: int, device, dtype: torch.dtype = torch.float32,
@@ -231,7 +281,10 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
            valid: torch.Tensor, cfg, num_samples: int = 1,
            sampler: Optional[str] = None, tau: Optional[float] = None,
            steps: Optional[int] = None, eta: Optional[float] = None,
-           generator: Optional[torch.Generator] = None) -> torch.Tensor:
+           generator: Optional[torch.Generator] = None,
+           protein_generators: Optional[Sequence[torch.Generator]] = None,
+           noise_length: Optional[int] = None
+           ) -> torch.Tensor:
     """Batched K-sample generation -> [B, K, L, 3] Angstrom coordinates."""
     fl = cfg.flow
     device = esm_tokens.device
@@ -242,12 +295,33 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
     B_p, L, _ = esm_tokens.shape
     K = int(num_samples)
     B = B_p * K
+    if protein_generators is not None:
+        if generator is not None:
+            raise ValueError(
+                "specify only one of generator / protein_generators")
+        if len(protein_generators) != B_p:
+            raise ValueError(
+                f"protein_generators has {len(protein_generators)} entries; "
+                f"expected {B_p}")
     tokens = esm_tokens.repeat_interleave(K, dim=0)
     valid_exp = valid.float().repeat_interleave(K, dim=0)
     use_amp = device.type == "cuda" and cfg.training.amp
+
+    def _draw_noise() -> torch.Tensor:
+        if protein_generators is None:
+            return torch.randn(
+                B, L, 3, device=device, generator=generator)
+        width = L
+        if noise_length is not None:
+            width = max(int(noise_length), L)
+        noise = torch.cat([
+            torch.randn(K, width, 3, device=device, generator=gen)
+            for gen in protein_generators
+        ], dim=0)
+        return noise if width == L else noise[:, :L, :]
+
     with torch.autocast(device_type=device.type, enabled=False):
-        x = zero_com(torch.randn(B, L, 3, device=device,
-                                 generator=generator), valid_exp)
+        x = zero_com(_draw_noise(), valid_exp)
         grid = sampler_grid(K_steps, fl.t_eps, device=device)
         for k in range(K_steps):
             t_val = float(grid[k])
@@ -262,8 +336,7 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
             else:
                 c_eff, w_eff = stable_sde_coeffs(t_val, dt, eta,
                                                  fl.sde_w_scale)
-                xi = zero_com(torch.randn(B, L, 3, device=device,
-                                          generator=generator), valid_exp)
+                xi = zero_com(_draw_noise(), valid_exp)
                 x = x + dt * sde_drift(x, v, t, c_eff) \
                     + math.sqrt(tau * w_eff * dt) * xi
             x = zero_com(x, valid_exp)

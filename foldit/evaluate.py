@@ -19,7 +19,13 @@ import torch
 from .cache import attach_cache
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .data import ProteinFlowMonomerDataset, collate_fn
-from .flow import per_residue_smooth_lddt, sample
+from .flow import (
+    DEFAULT_MAX_SAMPLING_SEQUENCES,
+    make_protein_generators,
+    per_residue_smooth_lddt,
+    resolve_sampling_batch,
+    sample,
+)
 from .metrics import (
     bond_len_err,
     calculate_gdt_ts,
@@ -187,7 +193,9 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
              split: Optional[str] = None,
              batch_size: int = 8,
              seed: Optional[int] = None,
-             deduplicate: Optional[bool] = None) -> Dict:
+             deduplicate: Optional[bool] = None,
+             max_batch_sequences: int = DEFAULT_MAX_SAMPLING_SEQUENCES
+             ) -> Dict:
     device = device or torch.device(
         cfg.device if torch.cuda.is_available() or cfg.device == "cpu"
         else "cpu")
@@ -202,6 +210,7 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
                 else cfg.flow.eval_sample_steps)
     eta_value = float(cfg.flow.sde_eta if eta is None else eta)
     split = split or cfg.evaluation.split or cfg.data.val_split
+    base_seed = int(seed) if seed is not None else 0
     if seed is not None:
         _seed_everything(int(seed))
     ckpt_path = checkpoint_path or cfg.evaluation.checkpoint_path or str(
@@ -215,6 +224,21 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
         max_proteins = cfg.evaluation.max_proteins
     if max_proteins is not None:
         ds.records = ds.records[:int(max_proteins)]
+    effective_batch_size = resolve_sampling_batch(
+        len(ds), K, batch_size=batch_size,
+        max_batch_sequences=max_batch_sequences)
+    if effective_batch_size != batch_size:
+        print(f"[EVAL] sampling batch cap: batch_size {batch_size} -> "
+              f"{effective_batch_size} proteins "
+              f"(B={effective_batch_size * K} <= {max_batch_sequences})")
+    max_pad_len = max(
+        (int(r.get("length", 0)) for r in ds.records), default=0)
+    noise_length = None
+    if max_pad_len > 0:
+        pad_multiple = max(int(cfg.data.pad_multiple), 1)
+        noise_length = (
+            (max_pad_len + pad_multiple - 1) // pad_multiple
+        ) * pad_multiple
     tag = f"{sampler}_tau{tau:g}" if sampler == "sde" else sampler
     out_dir = Path(output_dir or cfg.evaluation.output_dir or
                    str(Path(cfg.training.output_dir) /
@@ -228,8 +252,9 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
     saved_lddt_smooth, saved_lddt_hard = [], []
     saved_rmsf, saved_medoid, saved_tm = [], [], []
     t_all = time.time()
-    for start in range(0, len(ds), batch_size):
-        idxs = list(range(start, min(start + batch_size, len(ds))))
+    for start in range(0, len(ds), effective_batch_size):
+        idxs = list(range(
+            start, min(start + effective_batch_size, len(ds))))
         batch = collate_fn([ds[i] for i in idxs], cfg.data.pad_multiple)
         esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
         valid = batch["mask_1d"].to(device)
@@ -237,8 +262,11 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
                 device_type=device.type, dtype=torch.bfloat16,
                 enabled=device.type == "cuda" and cfg.training.amp):
             tokens = model.encode_sequence(esm_emb, valid)
+        protein_gens = make_protein_generators(base_seed, idxs, device)
         pred = sample(model, tokens, valid, cfg, num_samples=K,
-                      sampler=sampler, tau=tau, eta=eta, steps=steps)
+                      sampler=sampler, tau=tau, eta=eta, steps=steps,
+                      protein_generators=protein_gens,
+                      noise_length=noise_length)
         pred = pred.float().cpu().numpy()
         for b in range(pred.shape[0]):
             idx = start + b
@@ -263,8 +291,9 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
                 saved_rmsf.append(extras["rmsf"])
                 saved_medoid.append(extras["medoid"])
                 saved_tm.append(extras["tms"])
-        print(f"[EVAL] {min(start + batch_size, len(ds))}/{len(ds)} "
-              f"({time.time() - t_all:.0f}s)")
+        print(
+            f"[EVAL] {min(start + effective_batch_size, len(ds))}/{len(ds)} "
+            f"({time.time() - t_all:.0f}s)")
 
     if not all_metrics:
         raise RuntimeError("No proteins were evaluated.")
@@ -275,6 +304,8 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
     summary.update({"n_proteins": len(all_metrics),
                     "sampler": sampler, "tau": tau, "eta": eta_value,
                     "K": K, "steps": steps,
+                    "batch_size": int(effective_batch_size),
+                    "max_batch_sequences": int(max_batch_sequences),
                     "split": split, "checkpoint": str(ckpt_path),
                     "seconds_per_protein": (time.time() - t_all)
                     / max(len(all_metrics), 1)})
@@ -340,6 +371,11 @@ def main() -> None:
                         action=argparse.BooleanOptionalAction, default=None,
                         help="save samples.npz (default: evaluation.save_samples)")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument(
+        "--max-batch-sequences", type=int,
+        default=DEFAULT_MAX_SAMPLING_SEQUENCES,
+        help="cap on proteins_per_batch * num_samples (0 disables)")
     parser.add_argument(
         "--deduplicate", action=argparse.BooleanOptionalAction,
         default=None,
@@ -351,7 +387,9 @@ def main() -> None:
              tau=args.tau, sample_steps=args.steps, eta=args.eta,
              max_proteins=args.max_proteins, output_dir=args.out_dir,
              save_samples=args.save_samples, split=args.split,
-             seed=args.seed, deduplicate=args.deduplicate)
+             batch_size=args.batch_size, seed=args.seed,
+             deduplicate=args.deduplicate,
+             max_batch_sequences=args.max_batch_sequences)
 
 
 if __name__ == "__main__":

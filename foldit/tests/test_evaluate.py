@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from foldit.cache import (
@@ -15,7 +16,14 @@ from foldit.cache import (
     sequence_checksum,
 )
 from foldit.evaluate import _aleatoric_spread, _protein_metrics, evaluate
-from foldit.flow import sample
+from foldit.flow import (
+    DEFAULT_MAX_SAMPLING_SEQUENCES,
+    make_protein_generators,
+    protein_generator_seed,
+    resolve_sampling_batch,
+    sample,
+)
+import foldit.evaluate as evaluate_module
 from foldit.model import MiniSimpleFoldDiT
 
 from conftest import esm_dim_for, make_cfg, make_protein, write_sidecar
@@ -81,10 +89,11 @@ def test_protein_metrics_finite():
 
 
 
-def _eval_fixture(tmp_path: Path):
+def _eval_fixture(tmp_path: Path, lengths: tuple[int, ...] = (32, 36)):
     cfg = make_cfg()
     cfg.device = "cpu"
-    cfg.data.parsed_dir = str(write_sidecar(tmp_path, "valid", [32, 36]))
+    cfg.data.parsed_dir = str(
+        write_sidecar(tmp_path, "valid", list(lengths)))
     cfg.data.min_len = 10
     cfg.data.max_len = 48
     cfg.data.val_max_len = 48
@@ -92,7 +101,7 @@ def _eval_fixture(tmp_path: Path):
     cfg.cache.embedder = "esmc_300m"
     cfg.cache.dir = str(tmp_path / "cache")
     cfg.cache.drop_pages = False
-    cfg.evaluation.max_proteins = 2
+    cfg.evaluation.max_proteins = len(lengths)
     cfg.evaluation.save_samples = True
     cfg.training.output_dir = str(tmp_path / "runs")
     parsed = Path(cfg.data.parsed_dir)
@@ -140,3 +149,128 @@ def test_evaluate_seed_is_bit_identical_and_default_dir_has_split(
     with np.load(out_a / "samples.npz", allow_pickle=False) as a:
         with np.load(default_out / "samples.npz", allow_pickle=False) as b:
             assert np.array_equal(a["coords"], b["coords"])
+
+
+def test_sampling_batch_cap_defaults() -> None:
+    assert DEFAULT_MAX_SAMPLING_SEQUENCES == 500
+    assert resolve_sampling_batch(134, 250, batch_size=8) == 2
+    assert resolve_sampling_batch(134, 25, batch_size=8) == 8
+    assert resolve_sampling_batch(134, 125, batch_size=8) == 4
+    assert resolve_sampling_batch(134, 500, batch_size=8) == 1
+    assert resolve_sampling_batch(134, 1000, batch_size=8) == 1
+    assert resolve_sampling_batch(1, 250, batch_size=8) == 1
+    assert resolve_sampling_batch(134, 250, batch_size=2) == 2
+    assert resolve_sampling_batch(134, 250, batch_size=1) == 1
+    assert resolve_sampling_batch(
+        134, 250, batch_size=8, max_batch_sequences=0) == 8
+
+
+def test_protein_generators_seeded_and_batch_invariant() -> None:
+    device = torch.device("cpu")
+    cfg = make_cfg()
+    cfg.device = "cpu"
+    torch.manual_seed(0)
+    model = MiniSimpleFoldDiT(cfg).eval()
+
+    assert protein_generator_seed(123, 7) == protein_generator_seed(123, 7)
+    assert protein_generator_seed(123, 7) != protein_generator_seed(123, 8)
+    assert protein_generator_seed(123, 7) != protein_generator_seed(124, 7)
+    gens_a = make_protein_generators(123, [5, 9], device)
+    gens_b = make_protein_generators(123, [5, 9], device)
+    assert torch.equal(gens_a[0].get_state(), gens_b[0].get_state())
+    assert not torch.equal(gens_a[0].get_state(), gens_a[1].get_state())
+
+    class _ZeroVelocity(torch.nn.Module):
+        def forward(self, tokens, x, t, valid):
+            return {"velocity": torch.zeros_like(x)}
+
+    B, L, K = 4, 12, 2
+    tokens = torch.zeros(B, L, cfg.model.d_model)
+    valid = torch.ones(B, L)
+    zero_model = _ZeroVelocity()
+    indices = [11, 12, 13, 14]
+
+    def _run(idxs, sl) -> torch.Tensor:
+        gens = make_protein_generators(123, idxs, device)
+        return sample(
+            zero_model, tokens[sl], valid[sl], cfg, num_samples=K,
+            sampler="sde", tau=1.0, eta=0.05, steps=4,
+            protein_generators=gens)
+
+    full = _run(indices, slice(0, B))
+    repeated = _run(indices, slice(0, B))
+    assert torch.equal(full, repeated)
+    parts = torch.cat([
+        _run(indices[:2], slice(0, 2)),
+        _run(indices[2:], slice(2, 4)),
+    ], dim=0)
+    assert torch.equal(full, parts)
+    assert not torch.equal(full[0], full[1])
+    with pytest.raises(ValueError):
+        sample(
+            zero_model, tokens, valid, cfg, num_samples=K, steps=2,
+            protein_generators=make_protein_generators(123, [0], device))
+
+    # Fixed noise width keeps per-protein draws invariant to padded length.
+    short_tok = torch.zeros(1, 8, cfg.model.d_model)
+    short_valid = torch.ones(1, 8)
+    long_tok = torch.zeros(1, 12, cfg.model.d_model)
+    long_valid = torch.zeros(1, 12)
+    long_valid[0, :8] = 1
+
+    def _one(tokens_t, valid_t) -> torch.Tensor:
+        gens = make_protein_generators(123, [11], device)
+        return sample(
+            zero_model, tokens_t, valid_t, cfg, num_samples=K,
+            sampler="sde", tau=1.0, eta=0.05, steps=4,
+            protein_generators=gens, noise_length=16)
+
+    out_short = _one(short_tok, short_valid)
+    out_long = _one(long_tok, long_valid)
+    assert torch.equal(out_short[:, :, :8], out_long[:, :, :8])
+
+
+def test_evaluate_caps_sampling_batch_by_sequences(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg, checkpoint = _eval_fixture(
+        tmp_path, lengths=(32, 34, 36, 38))
+    calls: list[tuple[int, int, int]] = []
+    first_states = []
+
+    def fake_sample(model, tokens, valid, cfg_arg, *, num_samples, sampler,
+                    tau, eta, steps, protein_generators=None, **kwargs):
+        calls.append((
+            int(tokens.shape[0]), int(num_samples),
+            len(protein_generators or [])))
+        if protein_generators:
+            first_states.append(protein_generators[0].get_state())
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        return torch.randn(
+            int(tokens.shape[0]), int(num_samples), int(tokens.shape[1]),
+            3, generator=gen)
+
+    monkeypatch.setattr(evaluate_module, "sample", fake_sample)
+    summary = evaluate(
+        cfg,
+        checkpoint_path=str(checkpoint),
+        num_samples=2,
+        sampler="sde",
+        tau=1.0,
+        sample_steps=2,
+        eta=0.05,
+        device=torch.device("cpu"),
+        max_proteins=4,
+        save_samples=False,
+        split="valid",
+        batch_size=8,
+        max_batch_sequences=4,
+        seed=123,
+        output_dir=str(tmp_path / "out_cap"),
+    )
+    assert summary["batch_size"] == 2
+    assert summary["max_batch_sequences"] == 4
+    assert calls == [(2, 2, 2), (2, 2, 2)]
+    expected = make_protein_generators(
+        123, [0, 1], torch.device("cpu"))
+    assert torch.equal(first_states[0], expected[0].get_state())

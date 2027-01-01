@@ -42,6 +42,10 @@ deduplicated** by default, while `train` stays un-deduplicated. The canonical
 `valid` monomer cohort (30 ≤ L ≤ 128) therefore resolves to `N = 134` unique
 sequences and the matched ID shift rung uses `--id-size 134`. Prior `N = 174`
 artifacts are preserved read-only under `$BASE/_archive_n174_pre_dedup/`.
+`evaluate`/`mc_dropout` additionally cap `proteins_per_batch × num_samples` at
+500 (`--max-batch-sequences`), so Single-Model `K=250` runs at 2 proteins per
+batch (`B=500`) with deterministic per-protein generators; `K<=25` keeps 8
+proteins per batch.
 
 ### Stage 0 — Parse sidecars and build ESM-C 600M caches
 

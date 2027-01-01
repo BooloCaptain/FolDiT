@@ -67,6 +67,13 @@ Kabsch Cα RMSD on the shared finite mask (ties within `1e-9` break by
 matched `ID` shift rung is also `id_size = 134`). Diagnostic callers that need
 every chain pass `deduplicate=False` (e.g. `evaluate --no-deduplicate`).
 
+**Sampling batch cap and deterministic per-protein RNG.** `evaluate` and
+`mc_dropout` cap the effective protein batch so `proteins_per_batch * K <=
+500` by default (`--max-batch-sequences`, 0 disables); `K=250` therefore runs
+at 2 proteins/batch (`B=500`) while `K<=25` keeps 8 proteins/batch. Each
+protein uses an independent generator seeded from `(seed, dataset_index)` so
+sampling-noise draws depend only on the protein, not on batch grouping.
+
 ## Data provenance
 
 - The repository consumes an **external** ProteinFlow dataset
