@@ -362,27 +362,28 @@ def _evaluate_plddt_rung(
             device)[None]
         valid_1 = torch.from_numpy(
             v_pad.astype(np.float32))[None].to(device)
-        with torch.autocast(
-            device_type=device.type, dtype=torch.bfloat16,
-            enabled=use_amp,
-        ):
-            tokens_1 = model_00.encode_sequence(esm_t, valid_1)
-        coords_b = torch.from_numpy(
-            coords[i, :, :length, :].astype(np.float32)).to(
-            device).float()
-        valid_b = valid_1.expand(k, length)
-        tokens_b = tokens_1.expand(k, length, tokens_1.shape[-1])
-        x1 = zero_com(coords_b, valid_b) / scale
-        t_ones = torch.ones(k, device=device)
-        with torch.autocast(
-            device_type=device.type, dtype=torch.bfloat16,
-            enabled=use_amp,
-        ):
-            _out, lat = model_00(
-                tokens_b, x1, t_ones, valid_b, return_latents=True)
-        logits = head(lat["flow"].float(), valid_b)
-        p_draw = expected_plddt(logits, centers)
-        p_mean = p_draw.mean(dim=0).cpu().numpy()
+        with torch.no_grad():
+            with torch.autocast(
+                device_type=device.type, dtype=torch.bfloat16,
+                enabled=use_amp,
+            ):
+                tokens_1 = model_00.encode_sequence(esm_t, valid_1)
+            coords_b = torch.from_numpy(
+                coords[i, :, :length, :].astype(np.float32)).to(
+                device).float()
+            valid_b = valid_1.expand(k, length)
+            tokens_b = tokens_1.expand(k, length, tokens_1.shape[-1])
+            x1 = zero_com(coords_b, valid_b) / scale
+            t_ones = torch.ones(k, device=device)
+            with torch.autocast(
+                device_type=device.type, dtype=torch.bfloat16,
+                enabled=use_amp,
+            ):
+                _out, lat = model_00(
+                    tokens_b, x1, t_ones, valid_b, return_latents=True)
+            logits = head(lat["flow"].float(), valid_b)
+            p_draw = expected_plddt(logits, centers)
+            p_mean = p_draw.mean(dim=0).cpu().numpy()
         plddt_res[i, :length] = p_mean
         plddt_prot[i] = (
             float(p_mean[v_eff].mean()) if v_eff.any() else float("nan"))
