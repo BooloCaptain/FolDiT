@@ -845,6 +845,24 @@ def _section_ids(html_text: str) -> list[str]:
     return re.findall(r'<section id="([^"]+)">', html_text)
 
 
+def _table_schema(
+    html_text: str,
+) -> dict[str, tuple[list[str], int]]:
+    schema: dict[str, tuple[list[str], int]] = {}
+    pattern = re.compile(
+        r"<h3>([^<]*)</h3><div class=\"table-wrap\">"
+        r"<table><thead><tr>(.*?)</tr></thead>"
+        r"<tbody>(.*?)</tbody></table>", re.S)
+    for title, head, body in pattern.findall(html_text):
+        headers = [
+            html.unescape(re.sub(r"<[^>]+>", "", cell))
+            for cell in re.findall(r"<th>(.*?)</th>", head, re.S)
+        ]
+        rows = re.findall(r"<tr[^>]*>", body)
+        schema[html.unescape(title)] = (headers, len(rows))
+    return schema
+
+
 def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     study_root, shift_dir, baselines_dir, plddt_dir = (
         _build_fixture_tree(tmp_path))
@@ -908,16 +926,16 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "SUMO-1 (1A5R) 1D Flexibility Profile" in plain
     assert "Panel 4a" not in plain
     assert "plotly.min.js" in text
-    # Table 1: split residue-level pLDDT rows and model/draw headers.
+    # Table 1: four-row backbone/pLDDT summary + geometry bullet.
     assert "Table 1 — Single-Model Backbone & pLDDT Summary" in plain
     assert "ID Training (model_00, K = 25)" in plain
     assert "ID Validation (model_00, K = 250)" in plain
     assert "TM (Mean / Medoid)" in plain
     assert "Hard lDDT-Cα (res)" in plain
-    assert "Cα Bond-Length Error (Å)" in plain
     assert "pLDDT SF1 Mean (res)" in plain
     assert "pLDDT SF1 Signed Bias / 10-bin ECE (res)" in plain
-    assert "pLDDT SF1 All-Res ρ" in plain
+    assert "Cα Bond-Length Error (Å)" not in plain
+    assert "pLDDT SF1 All-Res ρ" not in plain
     assert "Model & Scope Context" in plain
     assert "51M DiT encoder–decoder trunk over frozen ESM-C 600M" in plain
     assert "No pair track" in plain
@@ -927,8 +945,11 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "id_diag: 2/174 ID chains disjoint from pLDDT-train" in plain
     assert "0 of 174 ID proteins in pLDDT-train" in plain
     assert "0.883 / 0.900" in plain
-    assert "Clash excess (" in plain
-    assert "0.003 Å/res across both splits)" in plain
+    assert (
+        "Flat geometry check: Cα bond-length error 0.054 Å"
+        in plain)
+    assert "clash excess < 0.003 Å/res across both splits." in plain
+    assert "Clash excess (" not in plain
     assert "Post-hoc pLDDT reranking on valid" in plain
     assert "ID held-out pLDDT SF1 calibration" in plain
     assert "SF1 0.691 vs. Medoid 0.702 vs. Oracle-250 0.763" in plain
@@ -940,21 +961,27 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Clash Excess (Å/res)" not in plain
     # Table 2 schema and descriptive caption.
     assert "Table 2 — Deep Ensemble SDE τ-Sweep" in plain
-    assert "TM (Mean / Ens-Medoid)" in plain
+    assert "TM (Ens-Medoid)" in plain
+    assert "TM (Mean / Ens-Medoid)" not in plain
     assert "Collinearity ρ (All-Res)" in plain
     assert "All-Res ρ" in plain
     assert "Local NLL [PI95]" in plain
-    # Table 3 symmetric error-rho and residue-level pLDDT schema.
+    # Table 3 lean error-rho and bias schema.
     assert "Table 3 — 4-Rung Distribution-Shift Summary" in plain
     assert "Rung (N)" in plain
     assert "Deep TM (Ens-Medoid)" in plain
     assert "Deep Hard lDDT-Cα" in plain
     assert "Global Epi / Ale (Å²)" in plain
     assert "Epi Share (%)" in plain
-    assert "Deep Error ρ (Prot / All-Res)" in plain
-    assert "pLDDT Error ρ (Prot / All-Res)" in plain
-    assert "pLDDT / True lDDT (res)" in plain
-    assert "pLDDT Bias / ECE (res)" in plain
+    assert "Protein Error ρ (Deep / pLDDT)" in plain
+    assert "pLDDT Bias (res)" in plain
+    assert "Deep Error ρ (Prot / All-Res)" not in plain
+    assert "pLDDT Error ρ (Prot / All-Res)" not in plain
+    assert "pLDDT / True lDDT (res)" not in plain
+    assert "pLDDT Bias / ECE (res)" not in plain
+    assert "Residue-level 10-bin ECE" in plain
+    assert "shift_ladder_summary.json" in plain
+    assert "plddt_diagnostics/summary.json" in plain
     assert "AUROC (TM<0.5)" not in plain
     assert "pLDDT SF1 (Bias)" not in plain
     assert "ID Training (4)" in plain
@@ -969,11 +996,13 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "#008080" in text
     # Table 4 compute-matched benchmark schema + Table 4b/4c.
     assert "Table 4 — Master UQ Benchmark — Compute-Matched 250 Draws" in plain
-    assert "Deep Ensemble (M = 10 × K = 25)" in plain
-    assert "Single-Model Spread (K = 250)" in plain
-    assert "Locked-Mask MC Dropout (M = 10 × K = 25)" in plain
-    assert "pLDDT SF1 (K = 250)" in plain
-    assert "Selection" in plain
+    assert "Method (Selection)" in plain
+    assert "Deep Ensemble (M = 10 × K = 25 · Ens-Medoid)" in plain
+    assert "Single-Model Spread (K = 250 · Medoid)" in plain
+    assert (
+        "Locked-Mask MC Dropout (M = 10 × K = 25 · Ens-Medoid)"
+        in plain)
+    assert "pLDDT SF1 (K = 250 · Argmax pLDDT)" in plain
     assert "TM Selected (Oracle-250)" in plain
     assert "Protein ρ" in plain
     assert "Res ρ (Per-Prot / All-Res)" in plain
@@ -986,20 +1015,54 @@ def test_study_report_five_sections_and_eight_sde(tmp_path: Path) -> None:
     assert "Within / Pooled" not in plain
     assert "Res ρ (Within / Pooled)" not in plain
     assert "Table 4b — Residue-ρ Stratification — Solved TM ≥ 0.5 vs. " in plain
-    assert "Solved Per-Prot / All-Res ρ (n=3)" in plain
-    assert "Unsolved Per-Prot / All-Res ρ (n=1)" in plain
+    assert "Solved Per-Prot Res ρ (n=3)" in plain
+    assert "Unsolved Per-Prot Res ρ (n=1)" in plain
+    assert "Solved Per-Prot / All-Res ρ" not in plain
     assert "rules out Simpson" not in plain
     assert "simpson" not in plain.lower()
     assert "Table 4c — Paired-Bootstrap Deltas vs. Deep Ensemble" in plain
     assert "Δ TM Selected" in plain
-    assert "Δ Per-Prot Res ρ (All)" in plain
     assert "Δ Per-Prot Res ρ (Solved)" in plain
-    assert "Δ Retained TM @ 80%" in plain
     assert "Δ Local NLL" in plain
+    assert "Δ Per-Prot Res ρ (All)" in plain
+    assert "comparison_summary.json" in plain
     assert "vs. Single-Model K = 250" in plain
     assert "vs. MC Dropout M = 10 × K = 25" in plain
     assert "vs. pLDDT SF1 K = 250" in plain
     assert "Baselines — key statistical checks" not in plain
+    tables = _table_schema(text)
+    expected_tables = {
+        "Table 1 — ": (
+            ["Metric", "ID Training (model_00, K = 25)",
+             "ID Validation (model_00, K = 250)"], 4),
+        "Table 2 — ": (
+            ["τ", "TM (Ens-Medoid)", "Hard lDDT-Cα",
+             "Global Ale (Å²)", "Global Epi (Å²)",
+             "Collinearity ρ (All-Res)", "All-Res ρ",
+             "Local NLL [PI95]"], 9),
+        "Table 3 — ": (
+            ["Rung (N)", "Deep TM (Ens-Medoid)",
+             "Deep Hard lDDT-Cα", "Global Epi / Ale (Å²)",
+             "Epi Share (%)", "Protein Error ρ (Deep / pLDDT)",
+             "pLDDT Bias (res)"], 4),
+        "Table 4 — ": (
+            ["Method (Selection)", "TM Selected (Oracle-250)",
+             "Protein ρ", "AUROC (TM < 0.5)",
+             "Retained TM @ 80%", "Fail Rate @ 80%",
+             "Res ρ (Per-Prot / All-Res)", "Calibration"], 4),
+        "Table 4b — ": (
+            ["Method", "Solved Per-Prot Res ρ (n=3)",
+             "Unsolved Per-Prot Res ρ (n=1)"], 4),
+        "Table 4c — ": (
+            ["Baseline", "Δ TM Selected", "Δ Protein ρ",
+             "Δ AUROC (TM < 0.5)", "Δ Per-Prot Res ρ (Solved)",
+             "Δ Local NLL"], 3),
+    }
+    for prefix, expected in expected_tables.items():
+        match = next(
+            value for key, value in tables.items()
+            if key.startswith(prefix))
+        assert match == expected, prefix
     # Figure 3 2x2 titles and grouped legend.
     assert "3a · Mean Retained TM-score vs. coverage" in plain
     assert "3b · Fold-failure rate" in plain
@@ -1326,12 +1389,24 @@ def test_section_one_renders_length_extrapolation_when_present(
     assert "N_uniq (N_all)" in plain
     assert "134 (174)" in plain
     assert "517 (1589)" in plain
-    assert "Median L" in plain
     assert "Solved (TM ≥ 0.5)" in plain
-    assert "Mean / Median TM" in plain
-    assert "Mean / Median Hard lDDT-Cα" in plain
+    assert "Mean TM (Oracle-5)" in plain
+    assert "0.674 (0.696)" in plain
+    assert "Mean Hard lDDT-Cα" in plain
     assert "Median RMSD (Å)" in plain
-    assert "Oracle-5 TM" in plain
+    assert "Median L" not in plain
+    assert "Length Bin" not in plain
+    assert "Mean / Median TM" not in plain
+    assert "Mean / Median Hard lDDT-Cα" not in plain
+    assert "Oracle-5 TM" not in plain
+    tables = _table_schema(text)
+    match = next(
+        value for key, value in tables.items()
+        if key.startswith("Table 1b — "))
+    assert match == (
+        ["Bin", "N_uniq (N_all)", "Solved (TM ≥ 0.5)",
+         "Mean TM (Oracle-5)", "Mean Hard lDDT-Cα",
+         "Median RMSD (Å)"], 5)
     assert "store_max_len = 512" in plain
     assert "TM Medoid (Mean / Med)" not in plain
     assert "Med L" not in plain

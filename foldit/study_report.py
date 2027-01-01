@@ -556,16 +556,11 @@ def _length_extrap_bin_rows(
         rows.append([
             label.replace("-", "–"),
             f"{fmt(u.get('n'), 0)} ({fmt(a.get('n'), 0)})",
-            fmt(u.get("median_len"), 0),
             fmt(u.get("solved_rate"), 3),
-            _cell_pair(
-                u.get("tm_medoid_mean"),
-                u.get("tm_medoid_median"), 3),
-            _cell_pair(
-                u.get("hard_lddt_mean"),
-                u.get("hard_lddt_median"), 3),
+            f"{fmt(u.get('tm_medoid_mean'), 3)} "
+            f"({fmt(u.get('tm_oracle_mean'), 3)})",
+            fmt(u.get("hard_lddt_mean"), 3),
             fmt(u.get("rmsd_median"), 2),
-            fmt(u.get("tm_oracle_mean"), 3),
         ])
     return rows
 
@@ -576,7 +571,9 @@ def _length_extrap_block(summary: Mapping[str, Any]) -> str:
     cap = number(summary.get("store_max_len_cap"), float("nan"))
     cap_text = str(int(cap)) if np.isfinite(cap) else "—"
     split = str(summary.get("split") or "valid")
-    k_label = f"Oracle-{k_value} TM" if k_value else "Oracle TM"
+    tm_label = (
+        f"Mean TM (Oracle-{k_value})" if k_value
+        else "Mean TM (Oracle)")
     highlight = [
         idx for idx, row in enumerate(rows) if row and row[0] == "30–128"
     ]
@@ -585,10 +582,8 @@ def _length_extrap_block(summary: Mapping[str, Any]) -> str:
         f"K = {k_value}, τ = {_tau_text(summary.get('tau'))}, "
         f"{split} monomers",
         [
-            "Length Bin", "N_uniq (N_all)", "Median L",
-            "Solved (TM ≥ 0.5)", "Mean / Median TM",
-            "Mean / Median Hard lDDT-Cα", "Median RMSD (Å)",
-            k_label,
+            "Bin", "N_uniq (N_all)", "Solved (TM ≥ 0.5)",
+            tm_label, "Mean Hard lDDT-Cα", "Median RMSD (Å)",
         ],
         rows,
         note=(
@@ -614,6 +609,8 @@ def _scope_context_bullets(
     provenance: Mapping[str, Any] | None,
     n_proteins: int | None,
     diag: Mapping[str, Any] | None,
+    id_model: Mapping[str, Any] | None = None,
+    sm_std: Mapping[str, Any] | None = None,
 ) -> list[str]:
     info = provenance or {}
     bullets = [
@@ -658,6 +655,16 @@ def _scope_context_bullets(
             "disjoint from pLDDT-train "
             f"({int(n_train)} of {int(n_total)} ID proteins in "
             "pLDDT-train).")
+    bond_values = [
+        number((id_model or {}).get("bond_len_err_angstrom")),
+        number((sm_std or {}).get("bond_len_err_angstrom")),
+    ]
+    finite_bonds = [value for value in bond_values if np.isfinite(value)]
+    if finite_bonds:
+        bullets.append(
+            "Flat geometry check: Cα bond-length error "
+            f"{fmt(max(finite_bonds), 3)} Å and clash excess "
+            "< 0.003 Å/res across both splits.")
     return bullets
 
 
@@ -717,26 +724,18 @@ def _build_section_one(
         ["Hard lDDT-Cα (res)",
          fmt(_sf1_mean_true_res(id_sf1), 4),
          fmt(_sf1_mean_true_res(near_sf1), 4)],
-        ["Cα Bond-Length Error (Å)",
-         fmt(id_model.get("bond_len_err_angstrom"), 3),
-         fmt(sm_std.get("bond_len_err_angstrom"), 3)],
         ["pLDDT SF1 Mean (res)",
          fmt(_sf1_mean_plddt_res(id_sf1), 4),
          fmt(_sf1_mean_plddt_res(near_sf1), 4)],
         ["pLDDT SF1 Signed Bias / 10-bin ECE (res)",
          _bias_ece_cell(id_sf1), _bias_ece_cell(near_sf1)],
-        ["pLDDT SF1 All-Res ρ",
-         fmt(_sf1_all_err_rho(id_sf1), 3),
-         fmt(_sf1_all_err_rho(near_sf1), 3)],
     ]
     prov_notes = _provenance_notes(provenance, n_proteins)
     note_parts = [
         "Rows: TM Mean / Medoid over draws; Hard lDDT-Cα and pLDDT SF1 "
         "Mean are residue-level pooled means on matched model_00 draws; "
-        "Cα Bond-Length Error in Å; Signed Bias = pLDDT Mean − "
-        "Hard lDDT-Cα; 10-bin ECE over equal-width [b/10, (b+1)/10) "
-        "residue bins; All-Res ρ = Spearman(1 − pLDDT, 1 − Hard lDDT) "
-        "over pooled residues.",
+        "Signed Bias = pLDDT Mean − Hard lDDT-Cα; 10-bin ECE over "
+        "equal-width [b/10, (b+1)/10) residue bins.",
         "ID Training fidelity is read from "
         f"{id_train_dir.name}/model_00 (K = {deep_k}); ID Validation "
         f"fidelity and reranking use the matched single-model "
@@ -744,8 +743,7 @@ def _build_section_one(
     ]
     note_parts.extend(prov_notes)
     note_parts.append(
-        "Clash excess (< 0.003 Å/res across both splits) is omitted "
-        "from the table rows. ID held-out pLDDT SF1 calibration "
+        "ID held-out pLDDT SF1 calibration "
         f"(n = {n_held_text}; {n_disjoint_text}/{n_total_text} "
         f"disjoint ID chains, {n_train_text} of {n_total_text} ID "
         f"proteins in pLDDT-train): ECE "
@@ -766,7 +764,9 @@ def _build_section_one(
     )
     bullets = render_callout(
         "Model & Scope Context",
-        _scope_context_bullets(provenance, n_proteins, diag),
+        _scope_context_bullets(
+            provenance, n_proteins, diag,
+            id_model=id_model, sm_std=sm_std),
     )
     content = table + bullets
     if length_extrap is not None:
@@ -1015,9 +1015,7 @@ def _sde_summary_table(
             tau_label = _tau_text(a.ref.tau)
         rows.append([
             tau_label,
-            _cell_pair(
-                a.quality.get("tm_mean"),
-                a.quality.get("tm_ens_medoid")),
+            fmt(a.quality.get("tm_ens_medoid"), 3),
             fmt(a.quality.get("lddt_ca_hard_mean"), 3),
             fmt(g.get("aleatoric_unbiased"), 3),
             fmt(g.get("epistemic_unbiased"), 3),
@@ -1034,7 +1032,7 @@ def _sde_summary_table(
         "Table 2 — Deep Ensemble SDE τ-Sweep — "
         f"M = {m_count} × K = {k_count}, {split_text}, N = {n_count}",
         [
-            "τ", "TM (Mean / Ens-Medoid)", "Hard lDDT-Cα",
+            "τ", "TM (Ens-Medoid)", "Hard lDDT-Cα",
             "Global Ale (Å²)", "Global Epi (Å²)",
             "Collinearity ρ (All-Res)", "All-Res ρ",
             "Local NLL [PI95]",
@@ -1042,7 +1040,8 @@ def _sde_summary_table(
         rows,
         note=(
             f"Table 2 reports the Deep Ensemble (M = {m_count} × "
-            f"K = {k_count}) on {split_text} (N = {n_count}). All values "
+            f"K = {k_count}) on {split_text} (N = {n_count}). TM is "
+            "Ens-Medoid (TM Mean appears in Figure 1a). All values "
             "use unbiased ANOVA estimators. Collinearity is All-Res "
             "ρ(local_epi, local_ale), matching Figure 1b; All-Res ρ is "
             "the residue-level Spearman ρ between predicted uncertainty "
@@ -1335,24 +1334,14 @@ def _shift_summary_table(
         ale = number(get_path(unc, "global_aleatoric", "median"))
         share = number(get_path(unc, "epistemic_share", "median"))
         sf1 = _plddt_rung_block(diag, key, "sf1")
-        plddt_res = _sf1_mean_plddt_res(sf1)
-        true_res = _sf1_mean_true_res(sf1)
         bias = _sf1_bias_res(sf1)
-        ece = _sf1_ece_res(sf1)
         if has_truth:
-            err_cell = (
+            prot_err_cell = (
                 f"{fmt(cal.get('across_protein_rho_epi_vs_tm_err'), 3)} / "
-                f"{fmt(cal.get('pooled_residue_rho_local_epi_vs_lddt_err'), 3)}"
-            )
-            plddt_err_cell = (
-                f"{fmt(_sf1_prot_err_rho(sf1), 3)} / "
-                f"{fmt(_sf1_all_err_rho(sf1), 3)}")
-            lddt_cell = f"{fmt(plddt_res, 3)} / {fmt(true_res, 3)}"
-            bias_cell = f"{signed(bias, 3)} / {fmt(ece, 3)}"
+                f"{fmt(_sf1_prot_err_rho(sf1), 3)}")
+            bias_cell = signed(bias, 3)
         else:
-            err_cell = "—"
-            plddt_err_cell = "—"
-            lddt_cell = f"{fmt(plddt_res, 3)} / —"
+            prot_err_cell = "—"
             bias_cell = "—"
         rows.append([
             f"{_rung_label(key, split)} ({profile.get('n', '—')})",
@@ -1360,9 +1349,7 @@ def _shift_summary_table(
             fmt(acc.get("lddt_ca_hard_mean"), 3) if has_truth else "—",
             f"{fmt(epi, 3)} / {fmt(ale, 3)}",
             f"{fmt(share, 1)}%" if np.isfinite(share) else "—",
-            err_cell,
-            plddt_err_cell,
-            lddt_cell,
+            prot_err_cell,
             bias_cell,
         ])
     id_pairs = ", ".join(sorted(_as_map(get_path(
@@ -1376,16 +1363,14 @@ def _shift_summary_table(
     note = (
         f"Rungs: {rung_desc}; OOD Shuffled is ground-truth-free. "
         "Global Epi / Ale are per-protein medians of unbiased ANOVA "
-        "estimators (Å²). Deep Error ρ: Prot = Spearman(global "
-        "epistemic, 1 − TM Mean) across proteins; All-Res = "
-        "Spearman(local epistemic, 1 − Hard lDDT) over pooled residues. "
-        "pLDDT Error ρ: Prot = Spearman(1 − mean pLDDT, 1 − TM Mean) "
-        "across proteins; All-Res = Spearman(1 − pLDDT_i, 1 − Hard "
-        "lDDT_i) over pooled residues. pLDDT / True lDDT are "
-        "residue-level pooled means on matched model_00 draws; pLDDT "
-        "Bias = pLDDT − True lDDT; 10-bin ECE over equal-width "
-        "[b/10, (b+1)/10) residue bins. Pairs stored in summary.json but "
-        "not plotted in Panel 2b: id_all "
+        "estimators (Å²). Protein Error ρ: Deep = Spearman(global "
+        "epistemic, 1 − TM Mean) across proteins; pLDDT SF1 = "
+        "Spearman(1 − mean pLDDT, 1 − TM Mean) across proteins. "
+        "pLDDT Bias = pLDDT − True Hard lDDT-Cα (residue-level pooled "
+        "mean on matched model_00 draws). Residue-level 10-bin ECE "
+        "appears in Figure 3c. Full metrics remain in "
+        "shift_ladder_summary.json and plddt_diagnostics/summary.json. "
+        "Pairs stored but not plotted in Panel 2b: id_all "
         f"[{id_pairs or '—'}]; valid_all [{valid_pairs or '—'}] under "
         "shift_ladder.ood_auroc and shift_ladder.ood_auroc_ci.")
     return render_summary_table(
@@ -1394,9 +1379,7 @@ def _shift_summary_table(
         [
             "Rung (N)", "Deep TM (Ens-Medoid)", "Deep Hard lDDT-Cα",
             "Global Epi / Ale (Å²)", "Epi Share (%)",
-            "Deep Error ρ (Prot / All-Res)",
-            "pLDDT Error ρ (Prot / All-Res)",
-            "pLDDT / True lDDT (res)", "pLDDT Bias / ECE (res)",
+            "Protein Error ρ (Deep / pLDDT)", "pLDDT Bias (res)",
         ],
         rows,
         note=note,
@@ -1649,6 +1632,12 @@ def _within_mean_rho(summary: Mapping[str, Any]) -> float:
     return float("nan")
 
 
+def _fold_selection(label: str, selection: str) -> str:
+    if label.endswith(")") and "(" in label:
+        return f"{label[:-1]} · {selection})"
+    return f"{label} ({selection})"
+
+
 def _master_benchmark_table(
     comparison: Mapping[str, Any],
     *,
@@ -1702,34 +1691,32 @@ def _master_benchmark_table(
             selection.get(key)
             or _SELECTION_LABELS.get(key, "—"))
         rows.append([
-            labels[key],
-            sel_label,
+            _fold_selection(labels[key], sel_label),
             tm_cell,
             fmt(protein_rho, 3),
-            f"{fmt(per_prot, 3)} / {fmt(all_res, 3)}",
+            fmt(s.get("auroc_tm50"), 3),
             fmt(retained, 3),
             fmt(fail_rate, 3),
-            fmt(s.get("auroc_tm50"), 3),
+            f"{fmt(per_prot, 3)} / {fmt(all_res, 3)}",
             _baseline_calibration_cell(comparison, key),
         ])
     note = (
         "Rows are compute-matched at "
         f"{oracle_draws} draws: Deep Ensemble M = {meta['deep_m']} × "
-        f"K = {meta['deep_k']}; Single-Model Spread "
-        f"K = {meta['single_k']}; Locked-Mask MC Dropout "
-        f"M = {meta['mc_m']} × K = {meta['mc_k']}; pLDDT SF1 "
-        f"K = {meta['plddt_k']}. Selection rule: Ens-Medoid, Medoid, "
-        "Ens-Medoid, and Argmax mean pLDDT respectively. TM Selected is "
-        "the selected draw's TM Mean; Oracle-"
+        f"K = {meta['deep_k']} · Ens-Medoid; Single-Model Spread "
+        f"K = {meta['single_k']} · Medoid; Locked-Mask MC Dropout "
+        f"M = {meta['mc_m']} × K = {meta['mc_k']} · Ens-Medoid; "
+        f"pLDDT SF1 K = {meta['plddt_k']} · Argmax mean pLDDT. "
+        "TM Selected is the selected draw's TM Mean; Oracle-"
         f"{oracle_draws} is the per-protein maximum TM across the same "
         "draws. Protein ρ = Spearman(protein uncertainty, 1 − TM Mean) "
-        "across proteins. Per-Prot Res ρ = mean per-protein residue "
-        "Spearman ρ(uncertainty, 1 − Hard lDDT); All-Res ρ = single "
-        "Spearman ρ over all residues pooled across proteins. Retained "
-        "TM @ 80% = mean TM Mean among the top-80% most confident "
-        "proteins; Fail Rate @ 80% = fraction with TM Mean < 0.5 among "
-        "the top-80% most confident proteins. AUROC (TM < 0.5) uses "
-        "TM Mean < 0.50 as the positive label. Calibration column: "
+        "across proteins. AUROC (TM < 0.5) uses TM Mean < 0.50 as the "
+        "positive label. Retained TM @ 80% = mean TM Mean among the "
+        "top-80% most confident proteins; Fail Rate @ 80% = fraction "
+        "with TM Mean < 0.5 among the top-80% most confident proteins. "
+        "Per-Prot Res ρ = mean per-protein residue Spearman "
+        "ρ(uncertainty, 1 − Hard lDDT); All-Res ρ = single Spearman ρ "
+        "over all residues pooled across proteins. Calibration column: "
         "distance-UQ rows show Local Gaussian NLL [raw 95% PI coverage] "
         "over pairs < 15 Å; the pLDDT row shows 10-bin residue ECE. "
         "pLDDT uncertainty = 1 − mean pLDDT averaged across "
@@ -1740,10 +1727,11 @@ def _master_benchmark_table(
         f"{oracle_draws} Draws, {split_text}, τ = 1.0, "
         f"N = {n_proteins}",
         [
-            "Method", "Selection",
+            "Method (Selection)",
             f"TM Selected (Oracle-{oracle_draws})", "Protein ρ",
-            "Res ρ (Per-Prot / All-Res)", "Retained TM @ 80%",
-            "Fail Rate @ 80%", "AUROC (TM < 0.5)", "Calibration",
+            "AUROC (TM < 0.5)", "Retained TM @ 80%",
+            "Fail Rate @ 80%", "Res ρ (Per-Prot / All-Res)",
+            "Calibration",
         ],
         rows,
         note=note,
@@ -1763,8 +1751,8 @@ def _stratified_benchmark_table(
     n_solved = int(raw_solved) if np.isfinite(raw_solved) else None
     n_unsolved = (
         int(raw_unsolved) if np.isfinite(raw_unsolved) else None)
-    solved_header = "Solved Per-Prot / All-Res ρ"
-    unsolved_header = "Unsolved Per-Prot / All-Res ρ"
+    solved_header = "Solved Per-Prot Res ρ"
+    unsolved_header = "Unsolved Per-Prot Res ρ"
     cohort_text = "Deep Ensemble TM Ens-Medoid ≥ 0.5"
     if n_solved is not None:
         solved_header += f" (n={n_solved})"
@@ -1783,16 +1771,13 @@ def _stratified_benchmark_table(
             continue
         rows.append([
             labels.get(key, key),
-            f"{fmt(s.get('within_res_rho_solved'), 3)} / "
-            f"{fmt(s.get('pooled_res_rho_solved'), 3)}",
-            f"{fmt(s.get('within_res_rho_unsolved'), 3)} / "
-            f"{fmt(s.get('pooled_res_rho_unsolved'), 3)}",
+            fmt(s.get("within_res_rho_solved"), 3),
+            fmt(s.get("within_res_rho_unsolved"), 3),
         ])
     note = (
         f"Shared cohort partition: {cohort_text}, identical paired "
         "proteins across methods. Per-Prot Res ρ = mean per-protein "
-        "residue Spearman ρ(uncertainty, 1 − Hard lDDT); All-Res ρ = "
-        "single Spearman ρ over all residues pooled across proteins.")
+        "residue Spearman ρ(uncertainty, 1 − Hard lDDT).")
     return render_summary_table(
         "Table 4b — Residue-ρ Stratification — Solved TM ≥ 0.5 vs. "
         f"Unsolved TM < 0.5, {_split_label(split)}",
@@ -1825,9 +1810,8 @@ def _paired_delta_table(
         ),
     )
     metrics = (
-        "tm_selected", "protein_rho", "within_res_rho_all",
-        "within_res_rho_solved", "all_res_rho",
-        "retained_tm_at_80", "auroc_tm50", "local_nll",
+        "tm_selected", "protein_rho", "auroc_tm50",
+        "within_res_rho_solved", "local_nll",
     )
     rows: list[list[str]] = []
     for comp_key, label in specs:
@@ -1838,20 +1822,19 @@ def _paired_delta_table(
             + [_delta_ci_cell(block_metrics.get(metric))
                for metric in metrics])
     note = (
-        "Paired protein-level bootstrap resamples paired proteins with "
-        "replacement (n_boot = 1,000, seed = 42), reports Δ = Deep "
-        "Ensemble − Baseline point differences with 95% percentile CIs, "
-        f"and defines pLDDT uncertainty as 1 − mean pLDDT averaged across "
-        f"K = {int(meta['plddt_k'])} draws (negative Δ Local NLL = lower "
-        "NLL for Deep Ensemble).")
+        "Paired protein-level bootstrap (Δ = Deep Ensemble − Baseline, "
+        "1,000 paired protein resamples, seed = 42, 95% percentile "
+        "CIs; pLDDT uncertainty = 1 − mean pLDDT averaged across "
+        f"K = {int(meta['plddt_k'])} draws) with additional paired CIs "
+        "(Δ Per-Prot Res ρ (All), Δ All-Res ρ, Δ Retained TM @ 80%, "
+        "Δ Fail Rate @ 80%) stored in comparison_summary.json.")
     return render_summary_table(
         "Table 4c — Paired-Bootstrap Deltas vs. Deep Ensemble — "
         "Deep − Baseline, 1,000 Protein Resamples, 95% CI",
         [
             "Baseline", "Δ TM Selected", "Δ Protein ρ",
-            "Δ Per-Prot Res ρ (All)", "Δ Per-Prot Res ρ (Solved)",
-            "Δ All-Res ρ", "Δ Retained TM @ 80%",
-            "Δ AUROC (TM < 0.5)", "Δ Local NLL",
+            "Δ AUROC (TM < 0.5)", "Δ Per-Prot Res ρ (Solved)",
+            "Δ Local NLL",
         ],
         rows,
         note=note,
